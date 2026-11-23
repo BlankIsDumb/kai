@@ -31,6 +31,10 @@ Better Auth with the SSO (OIDC) plugin.
 4. If a Keycloak SSO session is still alive (cookies `KEYCLOAK_SESSION`, `KEYCLOAK_IDENTITY`), step 2 redirects
    straight back to the callback with no form.
 - The user's account has **no OTP/2FA** (per the user, on both machines).
+- **Browserless password login works (verified live 2026-11-23).** The Keycloak cookies `AUTH_SESSION_ID`,
+  `KC_RESTART`, `KEYCLOAK_IDENTITY`, `KEYCLOAK_SESSION` and `KC_AUTH_SESSION_HASH` live on sso.kmitl.ac.th. The
+  site session cookie is `__Secure-better-auth.session_token`. With only the Keycloak cookies, the SSO round trip
+  re-issues a site session with no password (verified).
 - The user signs in with the **username/password form**. The Google/Microsoft buttons are the same university
   account, so kai doesn't support them.
 
@@ -97,8 +101,10 @@ The model has its own **per-thread** workspace, with tools `list_files`, `read_f
 `{path, fileId, versionId, version, size, created}`. `edit_file` presumably returns the same shape (unverified).
 
 ### 2.4 Downloading workspace files (verified)
-`GET /api/workspace/file?v=<versionId>` (cookies) returns the raw file content (verified: returned `hello from probe`).
-Optional `&inline=1`.
+`GET /api/workspace/file?v=<versionId>` (cookies) answers **302** to a pre-signed S3 URL on
+`https://hstd1.s3.kmitl.ac.th/aikmitl-media/workspace/…?X-Amz-Algorithm=…&X-Amz-Signature=…` (verified live).
+Fetching that URL with **no** cookies returns the raw content (`text/plain` for text files). Browsers follow the
+redirect transparently. Without cookies the endpoint answers 401. Optional `&inline=1`.
 
 ### 2.5 Uploads (from bundle, unverified)
 `POST /api/files/upload`, multipart `file` + `fileName`, returns `{ key }`. The chat composer reads text/code files
@@ -109,6 +115,9 @@ parts. Phase 2.
 
 ### 3.1 Calling convention
 - `GET /_serverFn/<64-hex id>`, headers `x-tsr-serverFn: true`, `accept: application/json`, plus cookies.
+- **Requires a same-origin hint (verified live):** without an `Origin`, `Referer` or `Sec-Fetch-Site` header the
+  server answers **403 Forbidden** (text/plain), even for GET. kai sends `Referer: https://ai.kmitl.ac.th/chat` on
+  every site request. An unknown function id answers `500 {"status":500,"unhandled":true,"message":"HTTPError"}`.
 - With arguments: add query `?payload=<JSON>`, where the JSON is **seroval** `toJSON` output of `{ data: <args> }`,
   shaped `{"t":<node>,"f":127,"m":[]}` (`fixtures/serverfn-payload-threadId.json`).
 - The response is `application/json` with header `x-tss-serialized: true`. The body is a seroval JSON node tree
@@ -138,7 +147,11 @@ Model ids seen in the estimates (2026-11-23): `claude-fable-5`, `claude-fable-5-
 `gpt-5-6-terra`, `gpt-5-mini`, `gpt-5-nano`, `gpt-6-1-sol`, `gpt-6-astra`, `gpt-6-luna`, `gpt-6-sol`, `grok-4.7`,
 `kimi-k3`, `perplexity/sonar-pro`.
 
-### 3.3 Discovery (designed, not built)
+### 3.3 Discovery (built; live-verified 2026-11-23)
+The site references **576** JS files transitively (diagram and editor libraries). Two library references
+(`/assets/elk-worker.min.js`, `/assets/elk-api.js`) 404. Every server function needed is in the main bundle or
+its direct references (depth 1), so kai crawls breadth-first, probes after each level, and stops once quota and
+estimates are found.
 1. `GET /chat` (HTML), and find the main module `<script type="module" src="/assets/index-<hash>.js">`. Its
    filename is the cache key.
 2. Download the main module plus every `assets/*.js` it references (about 140 files, roughly 1–2 MB total).
@@ -148,6 +161,8 @@ Model ids seen in the estimates (2026-11-23): `claude-fable-5`, `claude-fable-5-
    rights fail harmlessly. Only GET functions are probed, never POST.
 
 ## 4. Quota semantics (measured 2026-11-23)
+- **`combined` is the figure shown in the site's own top-left bar** (it read 99%, then 88% after the Opus test).
+  Its `resetAt` equals the daily reset. `weekly` is a separate bucket that stayed at 0% used.
 - `daily` resets at 02:00 UTC. `weekly.resetAt` was Sun 2026-11-29 17:00 UTC. `weekly.usedPercent` stayed 0
   all day while `daily` and `combined` moved, so `combined` behaves like the real weekly budget.
 - `combined` moves about 1/6 as much as `daily`, so the daily cap is about 1/6 of the weekly budget.

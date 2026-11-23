@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { checkPullPath, pullPath, writePulledFile } from '../util/files.js';
 import { KaiError, readObject } from '../errors.js';
+import { SITE } from '../auth/cookies.js';
 import type { Http } from './http.js';
 import type { ToolCall } from './sse.js';
 
@@ -31,7 +32,19 @@ export async function pullFiles(
       warn('Skipped unsafe workspace path: ' + JSON.stringify(path.path));
       continue;
     }
-    const response = await http.request('/api/workspace/file?' + new URLSearchParams({ v: version }), { signal });
+    const path0 = '/api/workspace/file?' + new URLSearchParams({ v: version });
+    let response = await http.request(path0, { signal });
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      // The site answers with a pre-signed object-storage link. Follow it once, without credentials.
+      const location = response.headers.get('location');
+      await response.body?.cancel();
+      if (!location) throw new KaiError('SITE_CHANGED', 'Workspace download redirected without a location.');
+      response = await http.storage(location, new URL(path0, SITE), signal);
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel();
+        throw new KaiError('SITE_CHANGED', 'Workspace storage redirected again; refusing to follow.');
+      }
+    }
     if (!response.ok) {
       await response.body?.cancel();
       throw new KaiError('API_ERROR', 'Workspace download failed (HTTP ' + response.status + ').');

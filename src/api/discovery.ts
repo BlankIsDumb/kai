@@ -10,6 +10,7 @@ export type Kind = typeof kinds[number];
 type Fns = Partial<Record<Kind, string>>;
 type Cache = { bundle: string; discoveredAt: number; checkedAt: number; fns: Fns };
 const hash = /^[0-9a-f]{64}$/;
+const maxCrawlDepth = 4;
 const asset = /^\/assets\/(?:[\w.-]+\/)*[\w.-]+\.js$/;
 
 export function classify(value: unknown): Kind | undefined {
@@ -103,6 +104,17 @@ export class Discovery {
     return this.http.text(response);
   }
 
+  /** Like read(), but a missing non-required asset returns undefined instead of failing discovery. */
+  private async readAsset(path: string, required: boolean) {
+    const response = await this.http.request(path);
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (!required && (response.status === 404 || response.status === 410)) return undefined;
+      throw new KaiError('SITE_CHANGED', 'Unable to load the site bundle (HTTP ' + response.status + ').');
+    }
+    return this.http.text(response);
+  }
+
   private serverFn(id: string, args?: unknown, signal?: AbortSignal, recover?: false) {
     if (!hash.test(id)) throw new KaiError('SITE_CHANGED', 'Invalid server-function identifier.');
     const suffix = args === undefined ? '' : '?' + new URLSearchParams({ payload: JSON.stringify(encodePayload({ data: args })) });
@@ -157,21 +169,31 @@ export class Discovery {
       return cache;
     }
 
-    const pending = new Set([main]);
+    // Crawl breadth-first, probing as we go. The server functions live in chunks the main bundle references
+    // directly (depth 1). Deeper levels (diagram and editor libraries, hundreds of files) are only read if the
+    // required functions are still missing. Missing non-main assets are skipped: some libraries reference
+    // optional worker files that the site does not serve.
     const visited = new Set<string>();
-    const candidates = new Set<string>();
-    while (pending.size) {
-      const batch = Array.from(pending);
-      pending.clear();
-      for (const path of batch) visited.add(path);
-      await limited(batch, async path => {
-        const js = await this.read(path);
-        for (const id of getCandidates(js)) candidates.add(id);
-        for (const ref of references(js, path)) if (!visited.has(ref)) pending.add(ref);
-      });
-    }
+    const probed = new Set<string>();
     const fns: Fns = {};
-    let unauthorized = await this.probeCandidates([...candidates], fns);
+    let unauthorized: string[] = [];
+    let frontier = [main];
+    for (let depth = 0; depth <= maxCrawlDepth && frontier.length; depth++) {
+      const next = new Set<string>();
+      const found = new Set<string>();
+      for (const path of frontier) visited.add(path);
+      await limited(frontier, async path => {
+        const js = await this.readAsset(path, path === main);
+        if (js === undefined) return;
+        for (const id of getCandidates(js)) found.add(id);
+        for (const ref of references(js, path)) if (!visited.has(ref)) next.add(ref);
+      });
+      const fresh = [...found].filter(id => !probed.has(id));
+      for (const id of fresh) probed.add(id);
+      unauthorized.push(...await this.probeCandidates(fresh, fns));
+      if (depth >= 1 && fns.quota && fns.estimates) break;
+      frontier = [...next];
+    }
     if ((!fns.quota || !fns.estimates) && unauthorized.length) {
       await this.http.recoverSession();
       unauthorized = await this.probeCandidates(unauthorized, fns);

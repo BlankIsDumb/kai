@@ -220,8 +220,11 @@ export async function manageCommand(
       enabled: economy?.enabled ?? null, allowedModelIds: economy?.allowedModelIds ?? [], fallbackModelId: economy?.fallbackModelId ?? null,
     } });
     else {
-      console.log(quotaBar('today', quota.daily));
-      console.log(quotaBar('week ', quota.combined));
+      // "combined" is the figure in the site's own top-left bar. It resets with the daily bucket;
+      // "weekly" is a separate bucket that has read 0% used so far (2026-11-23).
+      console.log(quotaBar('today   ', quota.daily));
+      console.log(quotaBar('site bar', quota.combined));
+      console.log(quotaBar('weekly  ', quota.weekly));
       console.log('Economy Mode: ' + (!economy ? 'unknown' : economy.enabled ? 'on' + (economy.title ? ' — ' + economy.title : '') : 'off'));
     }
     return 0;

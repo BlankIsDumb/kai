@@ -51,6 +51,11 @@ export class Output {
       this.needsNewline = !event.delta.endsWith('\n');
     }
     if (this.options.quiet) return;
+    // Keep status lines off the end of a streamed answer line (stdout and stderr share a terminal).
+    if (this.human && this.needsNewline && (event.type === 'warning' || event.type === 'tool' || event.type === 'pulled')) {
+      process.stdout.write('\n');
+      this.needsNewline = false;
+    }
     if (event.type === 'warning') diagnostic('kai: ' + event.message);
     if (this.human && event.type === 'tool') {
       const path = readObject(event.input)?.path ?? readObject(event.output)?.path;

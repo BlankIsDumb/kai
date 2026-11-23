@@ -4,6 +4,7 @@ import { authRequired, KaiError, readObject } from '../errors.js';
 
 type RequestOptions = RequestInit & { bearer?: boolean; chat?: boolean; recover?: false };
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
+const storageHost = /^[a-z0-9-]+\.s3\.kmitl\.ac\.th$/i;
 const userAgent = `kai-cli/${version} (node ${process.version}; ${process.platform})`;
 
 export class Http {
@@ -56,9 +57,11 @@ export class Http {
     const headers = new Headers(init.headers);
     const method = (init.method ?? 'GET').toUpperCase();
     headers.set('user-agent', userAgent);
-    if (method !== 'GET' && url.origin === SITE) {
-      if (!headers.has('origin')) headers.set('origin', SITE);
+    if (url.origin === SITE) {
+      // Server functions reject requests with no Origin/Referer/Sec-Fetch-Site (403, a CSRF check),
+      // even for GET. Verified live 2026-11-23. Send a same-origin Referer on every site request.
       if (!headers.has('referer')) headers.set('referer', SITE + '/chat');
+      if (method !== 'GET' && !headers.has('origin')) headers.set('origin', SITE);
     } else if (method === 'POST' && url.origin === SSO && !headers.has('origin')) {
       headers.set('origin', SSO);
     }
@@ -79,6 +82,31 @@ export class Http {
       }
       await this.session.save();
     }
+    return response;
+  }
+
+  /**
+   * Fetch a pre-signed object-storage URL that the site redirected to (workspace downloads 302 to
+   * https://<bucket-host>.s3.kmitl.ac.th/...?X-Amz-Signature=..., verified live 2026-11-23).
+   * Only https hosts under .s3.kmitl.ac.th are allowed. No cookies, bearer or referer are sent, and
+   * further redirects are refused. The signed URL itself is treated as a secret for error redaction.
+   */
+  async storage(location: string, base: URL, signal?: AbortSignal): Promise<Response> {
+    let url: URL;
+    try { url = new URL(location, base); } catch { throw new KaiError('SITE_CHANGED', 'The site returned an invalid download link.'); }
+    if (url.protocol !== 'https:' || url.username || url.password || !storageHost.test(url.hostname)) {
+      throw new KaiError('SITE_CHANGED', 'The site redirected a download to an unexpected host.');
+    }
+    this.hide(url.href);
+    this.hide(url.search);
+    const requestSignal = this.signal(signal);
+    let response: Response;
+    try {
+      response = await this.fetcher(url, { headers: { 'user-agent': userAgent }, signal: requestSignal, redirect: 'manual' });
+    } catch {
+      throw this.network(requestSignal);
+    }
+    this.responseSignals.set(response, requestSignal);
     return response;
   }
 

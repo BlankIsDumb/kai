@@ -1,0 +1,248 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
+import { appearsSwapped, sendChat } from '../api/chat.js';
+import { Discovery } from '../api/discovery.js';
+import { SiteData, type Quota } from '../api/data.js';
+import { ChatStream } from '../api/sse.js';
+import { pullFiles } from '../api/workspace.js';
+import { keychain } from '../auth/creds.js';
+import { Auth } from '../auth/session.js';
+import { loadConfig, preferences, validateEffort } from '../config.js';
+import { allSettledOrThrow, failure, KaiError } from '../errors.js';
+import { emptyResult, Output, type OutputOptions, type RequestResult } from '../output.js';
+import { paths } from '../paths.js';
+import { inlineFiles, inputGuard } from '../util/files.js';
+import { appendHistory, estimateCost, readHistory, round } from '../util/history.js';
+import { takeLock } from '../util/lock.js';
+import { assembleReview, verdict } from '../util/review.js';
+
+export type SharedOptions = OutputOptions & {
+  maxInput: number; lockWait: number; lock: boolean; force?: boolean;
+};
+export type AskOptions = {
+  model?: string; effort?: string; profile?: string; maxCost?: number; timeout: number; allowSwap?: boolean;
+  thread?: string; web?: boolean; file?: string[]; pull?: string;
+};
+export type ReviewOptions = AskOptions & {
+  brief: string; base: string; diff?: string; include?: string[]; diffOnly?: boolean; out?: string;
+  failOn: 'fail' | 'issues' | 'never';
+};
+
+function budgetGuard(
+  quota: Quota, estimate: { dailyPct: number }, maxCost: number | null,
+) {
+  const dailyBlocked = quota.daily.status !== 'available' || estimate.dailyPct > quota.daily.remainingPercent;
+  const combinedBlocked = quota.combined.status !== 'available';
+  if (dailyBlocked || combinedBlocked) {
+    const resets = [dailyBlocked ? quota.daily : undefined, combinedBlocked ? quota.combined : undefined]
+      .filter(bucket => bucket !== undefined).map(bucket => new Date(bucket.resetAt).toLocaleString());
+    throw new KaiError('BUDGET', 'Insufficient quota for an estimated ' + round(estimate.dailyPct) +
+      '% of the daily budget. Resets ' + [...new Set(resets)].join(' / ') + '.');
+  }
+  if (maxCost !== null && estimate.dailyPct > maxCost) {
+    throw new KaiError('BUDGET', 'Estimated daily cost ' + round(estimate.dailyPct) + '% exceeds the ' + maxCost + '% limit.');
+  }
+}
+
+async function measure(data: SiteData, before: Quota, result: RequestResult, signal: AbortSignal) {
+  for (let i = 0; i < 3; i++) {
+    await delay(3000, undefined, { signal });
+    const after = await data.quota(true);
+    result.quota.after = after;
+    const combined = after.combined.usedPercent - before.combined.usedPercent;
+    if (combined === 0) continue;
+    result.cost = { dailyPct: round(after.daily.usedPercent - before.daily.usedPercent), combinedPct: round(combined) };
+    return;
+  }
+}
+
+async function promptFromArgs(words: string[], signal: AbortSignal) {
+  if (words.length && !(words.length === 1 && words[0] === '-')) return words.join(' ');
+  const chunks: Buffer[] = [];
+  const interrupt = () => process.stdin.destroy(new Error('Interrupted'));
+  signal.addEventListener('abort', interrupt, { once: true });
+  try {
+    signal.throwIfAborted();
+    for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks).toString('utf8');
+  } finally {
+    signal.removeEventListener('abort', interrupt);
+  }
+}
+
+async function saveReview(options: ReviewOptions, result: RequestResult, chars: number) {
+  if (!options.out) return;
+  const path = resolve(options.out);
+  const cost = result.cost ? result.cost.dailyPct + '% day / ' + result.cost.combinedPct + '% week' : 'n/a';
+  const fields = {
+    Date: new Date().toISOString(), Model: result.model, 'Model used': result.modelUsed, Effort: result.effort,
+    Base: result.base, Files: result.files?.length, 'Prompt size': chars, Cost: cost,
+    Thread: result.threadId, Verdict: result.verdict, Truncated: result.truncated,
+  };
+  const header = Object.entries(fields).map(([name, value]) =>
+    '- ' + name + ': ' + String(value ?? 'n/a').replace(/[\r\n]/g, ' ')).join('\n');
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, '# kai review\n\n' + header + '\n\n' + result.text + '\n', 'utf8');
+  result.out = options.out;
+}
+
+export async function runRequest(
+  shared: SharedOptions, options: AskOptions, words: string[], runSignal: AbortSignal, review?: ReviewOptions,
+) {
+  const output = new Output(shared);
+  const result = emptyResult(!!review);
+  result.threadId = options.thread ?? null;
+  if (review) result.base = review.base;
+  const start = performance.now();
+  const duration = () => round((performance.now() - start) / 1000);
+  const storage = paths();
+  const lockLost = new AbortController();
+  const signal = AbortSignal.any([runSignal, lockLost.signal]);
+  let release: (() => Promise<void>) | undefined;
+  let sent = false;
+  let chars = 0;
+  let raw: number | null = null;
+  let requestError: KaiError | undefined;
+  let auth: Auth | undefined;
+  const warn = (message: string) => {
+    message = auth?.http.redact(message) ?? message;
+    result.warnings.push(message);
+    output.event({ type: 'warning', message });
+  };
+  const stream = new ChatStream(event => output.event(event), message => auth?.http.redact(message) ?? message);
+  const copyStream = () => {
+    result.text = stream.text;
+    result.threadId = stream.threadId ?? result.threadId;
+    result.modelUsed = stream.modelUsed;
+    result.finishReason = stream.finishReason;
+    result.toolCalls = stream.toolCalls;
+    result.truncated = stream.finishReason === 'length';
+  };
+
+  try {
+    if (shared.json && shared.streamJson) throw new KaiError('USAGE', 'Choose either --json or --stream-json.');
+    const config = await loadConfig(storage.configFile);
+    const selected = preferences(config, options.profile ?? (review ? 'reviewer' : undefined), {
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...(options.effort !== undefined ? { effort: validateEffort(options.effort) } : {}),
+      ...(options.maxCost !== undefined ? { maxCost: options.maxCost } : {}),
+      ...(options.web !== undefined ? { web: options.web } : {}),
+    });
+    result.model = selected.model;
+    result.effort = selected.effort;
+    if (!selected.model.trim()) throw new KaiError('USAGE', 'Model must be a nonempty string.');
+    output.event({ type: 'start', model: selected.model, effort: selected.effort });
+
+    let prompt: string;
+    if (review) {
+      const assembled = await assembleReview(review, process.cwd(), signal);
+      prompt = assembled.prompt;
+      result.files = assembled.files;
+    } else {
+      prompt = await promptFromArgs(words, signal);
+      if (!prompt.trim()) throw new KaiError('USAGE', 'A prompt is required.');
+      prompt = await inlineFiles(prompt, options.file ?? []);
+    }
+    chars = prompt.length;
+    inputGuard(prompt, shared.maxInput, !!review);
+
+    if (shared.lock) release = await takeLock(storage.lock, shared.lockWait, signal, error => lockLost.abort(error));
+    auth = new Auth(storage, config, keychain, signal, warn);
+    await auth.ensure();
+    const data = new SiteData(new Discovery(storage.endpoints, auth.http, warn));
+    const [quota, estimates, economy, history] = await allSettledOrThrow([
+      data.quota(), data.estimates(), data.economy(), readHistory(storage.history),
+    ] as const);
+    result.quota.before = quota;
+    if (economy?.enabled && !economy.allowedModelIds.includes(selected.model)) {
+      const message = 'Economy Mode may swap ' + selected.model +
+        (economy.fallbackModelId ? ' to ' + economy.fallbackModelId : '') + '.';
+      if (!options.allowSwap) throw new KaiError('MODEL_SWAP', message);
+      warn(message);
+    }
+    const modelEstimate = Object.hasOwn(estimates, selected.model) ? estimates[selected.model] : undefined;
+    if (!modelEstimate) throw new KaiError('USAGE', 'Unknown model. Valid ids: ' + Object.keys(estimates).sort().join(', '));
+    const estimated = estimateCost(chars, modelEstimate.weeklyPercentPer100kTokens, history, selected.model);
+    raw = estimated.raw;
+    result.estimate = { dailyPct: estimated.dailyPct, combinedPct: estimated.combinedPct };
+    if (!shared.force) budgetGuard(quota, estimated, selected.maxCost);
+
+    sent = true;
+    await sendChat(auth.http, stream, {
+      model: selected.model, effort: selected.effort, prompt,
+      thread: review ? undefined : options.thread, web: !review && selected.web,
+    }, options.timeout);
+    copyStream();
+
+    if (result.truncated) warn('The response was truncated (finish reason: length).');
+    if (result.modelUsed && appearsSwapped(selected.model, result.modelUsed)) {
+      warn('The site used ' + result.modelUsed + ' for a request to ' + selected.model + '.');
+    }
+
+    if (options.pull && !review) {
+      try {
+        await pullFiles(auth.http, options.pull, stream.toolOutputs, warn, file => {
+          result.pulled.push(file);
+          output.event({ type: 'pulled', ...file });
+        });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        requestError = failure(error);
+        if (result.truncated) warn(requestError.message);
+      }
+    }
+    try {
+      await measure(data, quota, result, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      warn('Could not measure the settled quota: ' + failure(error).message);
+    }
+    if (review) {
+      result.verdict = verdict(result.text);
+      if (result.verdict === 'UNKNOWN') warn('The review did not contain a parseable verdict.');
+      try {
+        await saveReview(review, result, chars);
+      } catch {
+        requestError = new KaiError('USAGE', 'Could not write the review output file.');
+        if (result.truncated) warn(requestError.message);
+      }
+      if (!requestError && review.failOn !== 'never' &&
+          (result.verdict === 'FAIL' || (review.failOn === 'issues' && result.verdict === 'PASS WITH ISSUES'))) {
+        requestError = new KaiError('REVIEW_FAIL', 'Review verdict: ' + result.verdict + '.');
+      }
+    }
+
+    if (result.truncated) requestError = new KaiError('TRUNCATED', 'The response was truncated.');
+  } catch (error) {
+    copyStream();
+    requestError = failure(lockLost.signal.aborted && !runSignal.aborted ? lockLost.signal.reason : error, runSignal);
+  } finally {
+    if (runSignal.aborted) requestError = failure(undefined, runSignal);
+    result.durationSec = duration();
+    try {
+      if (sent && result.model && result.effort) {
+        await appendHistory(storage.history, {
+          ts: new Date().toISOString(), cmd: review ? 'review' : 'ask', model: result.model, effort: result.effort,
+          modelUsed: result.modelUsed, threadId: result.threadId, promptChars: chars, estimatedCombinedPctRaw: raw,
+          estimatedCombinedPct: result.estimate.combinedPct, cost: result.cost, durationSec: result.durationSec,
+          finishReason: result.finishReason, ok: !requestError, ...(requestError ? { errorCode: requestError.code } : {}),
+        });
+      }
+    } catch {
+      warn('Could not append to request history.');
+    } finally {
+      try { await release?.(); } catch { warn('Could not release the request lock cleanly.'); }
+    }
+  }
+
+  if (runSignal.aborted) requestError = failure(undefined, runSignal);
+  result.ok = !requestError;
+  result.error = requestError
+    ? { code: requestError.code, message: auth?.http.redact(requestError.message) ?? requestError.message }
+    : null;
+  output.finish(result);
+  return requestError?.exitCode ?? 0;
+}
+

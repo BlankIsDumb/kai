@@ -1,0 +1,38 @@
+import envPaths from 'env-paths';
+import { join, resolve, dirname } from 'node:path';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+
+export function paths() {
+  const override = process.env.KAI_HOME;
+  const system = envPaths('kai', { suffix: '' });
+  const config = override ? resolve(override) : system.config;
+  const data = override ? resolve(override) : system.data;
+  return {
+    config, data,
+    configFile: join(config, 'config.json'),
+    session: join(data, 'session.json'),
+    browserProfile: join(data, 'browser-profile'),
+    endpoints: join(data, 'endpoints.json'),
+    history: join(data, 'history.jsonl'),
+    lock: join(data, 'kai.lock'),
+  };
+}
+
+export type Paths = ReturnType<typeof paths>;
+
+export async function writeAtomic(path: string, text: string, mode = 0o600) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = path + '.' + randomUUID() + '.tmp';
+  try {
+    await writeFile(temp, text, { encoding: 'utf8', mode, flag: 'wx' });
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+export function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+}
+

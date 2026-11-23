@@ -1,0 +1,153 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { afterEach, expect, test, vi } from 'vitest';
+import { getConfig, loadConfig, preferences, saveConfig, setConfig } from '../src/config.js';
+import { KaiError, type ErrorCode } from '../src/errors.js';
+import { paths } from '../src/paths.js';
+import { inlineFiles, pullPath } from '../src/util/files.js';
+import { estimateCost } from '../src/util/history.js';
+import { assembleReview, diffPaths, runGit, verdict } from '../src/util/review.js';
+import { takeLock } from '../src/util/lock.js';
+
+const scratch: string[] = [];
+async function tmp() {
+  await mkdir('.tmp-test', { recursive: true });
+  const path = await mkdtemp(resolve('.tmp-test', 'local-'));
+  scratch.push(path);
+  vi.stubEnv('KAI_HOME', path);
+  return path;
+}
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await Promise.all(scratch.splice(0).map(path => rm(path, { force: true, recursive: true })));
+});
+
+test('config get/set/list, built-in profiles, precedence and effort validation', async () => {
+  const home = await tmp();
+  const { configFile } = paths();
+  expect(configFile).toBe(join(home, 'config.json'));
+  const config = await loadConfig(configFile);
+  expect(getConfig(config, 'defaults.model')).toBe('gpt-6-1-sol');
+  expect(getConfig(config, 'profiles.reviewer.effort')).toBe('high');
+  setConfig(config, 'defaults.web', 'true');
+  setConfig(config, 'defaults.maxCost', '2');
+  setConfig(config, 'profiles.cheap.effort', '"medium"');
+  setConfig(config, 'profiles.reviewer.model', 'another');
+  await saveConfig(configFile, config);
+  expect(JSON.parse(await readFile(configFile, 'utf8'))).toEqual(config);
+  expect(preferences(await loadConfig(configFile), 'reviewer', { effort: 'low', web: false })).toEqual({
+    model: 'another', effort: 'low', maxCost: 2, web: false,
+  });
+  expect(() => setConfig(config, 'profiles.reviewer.effort', 'max')).toThrow(KaiError);
+  expect(() => setConfig(config, 'auth.password', 'fake')).toThrow(KaiError);
+});
+
+test('text files are inlined in order and binary files are rejected', async () => {
+  const root = await tmp();
+  await mkdir(join(root, 'nested'));
+  await writeFile(join(root, 'nested', 'a.txt'), 'test\n');
+  await writeFile(join(root, 'b.txt'), 'hi');
+  expect(await inlineFiles('prompt', [join('nested', 'a.txt'), 'b.txt'], root)).toBe(
+    'prompt\n\n<file path="nested/a.txt">\ntest\n\n</file>\n\n<file path="b.txt">\nhi\n</file>',
+  );
+  await writeFile(join(root, 'looks.txt'), Buffer.from([0, 1]));
+  await writeFile(join(root, 'looks.PDF'), 'text');
+  for (const path of ['looks.txt', 'looks.PDF']) {
+    await expect(inlineFiles('prompt', [path], root)).rejects.toMatchObject({ code: 'USAGE' });
+  }
+});
+
+test('rejects workspace path escapes on Windows and macOS', async () => {
+  const root = await tmp();
+  for (const path of ['../x', '/x', 'C:\\x', 'C:x', 'a\\..\\..\\x', '\\\\host\\share\\file', 'foo:stream', 'nul.txt']) {
+    expect(pullPath(root, path)).toBeUndefined();
+  }
+  expect(pullPath(root, 'a\\b\\..\\c.txt')).toEqual({
+    path: 'a/c.txt', target: join(root, 'a', 'c.txt'), parts: ['a', 'c.txt'],
+  });
+});
+
+test('models and budgets use fallback values and historical medians', () => {
+  expect(estimateCost(400000, 2, [], 'm')).toEqual({ raw: 2, combinedPct: 10, dailyPct: 60 });
+  const row = (combinedPct: number, dailyPct: number, model = 'm', ok = true) => ({
+    model, ok, estimatedCombinedPctRaw: 1, cost: { dailyPct, combinedPct },
+  });
+  const history = Array.from({ length: 10 }, (_, i) => row(i + 1, (i + 1) * 7));
+  expect(estimateCost(400000, 2, [row(1, 7), ...history, row(99, 693, 'other'), row(9999, 1, 'm', false)], 'm'))
+    .toEqual({ raw: 2, combinedPct: 11, dailyPct: 77 });
+  expect(estimateCost(400000, 2, [row(0, 0)], 'm')).toEqual({ raw: 2, combinedPct: 10, dailyPct: 60 });
+});
+
+test.each([
+  ['VERDICT: PASS', 'PASS'], ['preamble\n**Verdict:** pass with issues\nVERDICT: FAIL', 'PASS WITH ISSUES'],
+  ['**VERDICT**: FAIL', 'FAIL'], ['No verdict here.', 'UNKNOWN'],
+])('parses the first verdict in %s', (value, expected) => expect(verdict(value)).toBe(expected));
+
+test('assembles review diff and current content from a temp Git repository', async context => {
+  try { await runGit(process.cwd(), ['--version']); } catch { return context.skip('Git is unavailable on PATH.'); }
+  const dir = await tmp();
+  await runGit(dir, ['init', '-q']);
+  await writeFile(join(dir, 'brief.md'), 'Requirement');
+  await writeFile(join(dir, 'tracked.txt'), 'old\nkeep\n');
+  await writeFile(join(dir, 'ignored.txt'), 'ignored');
+  await writeFile(join(dir, '.gitignore'), 'brief.md\nignored.txt\n');
+  await runGit(dir, ['add', '.gitignore', 'tracked.txt']);
+  await runGit(dir, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'base']);
+  await writeFile(join(dir, 'tracked.txt'), 'new\nkeep\n');
+  await runGit(dir, ['add', 'tracked.txt']);
+  await writeFile(join(dir, 'tracked.txt'), 'new again\nkeep\n');
+  await writeFile(join(dir, 'untracked.txt'), 'extra\n');
+  await writeFile(join(dir, 'binary.png'), Buffer.from([0, 1]));
+  const result = await assembleReview({ brief: 'brief.md', base: 'HEAD' }, dir);
+  expect(result.files).toEqual(['tracked.txt', 'untracked.txt']);
+  expect(result.prompt).toContain('# BRIEF\nRequirement\n\n# DIFF');
+  expect(result.prompt).toContain('-old');
+  expect(result.prompt).toContain('+new again');
+  expect(result.prompt).toContain('+++ b/untracked.txt');
+  expect(result.prompt).toContain('+extra');
+  expect(result.prompt).toContain('<file path="tracked.txt">\nnew again\nkeep\n\n</file>');
+  expect(result.prompt).toContain('<file path="untracked.txt">\nextra\n\n</file>');
+  expect(result.prompt).not.toContain('ignored.txt');
+});
+
+test('uses an explicit patch verbatim outside Git and includes its changed text files', async () => {
+  const dir = await tmp();
+  // The sandbox puts scratch directories under the checkout. A Git discovery boundary
+  // keeps this fixture independent of the real work tree.
+  await writeFile(join(dir, '.git'), 'gitdir: nonexistent\n');
+  const patch = '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n';
+  await writeFile(join(dir, 'patch'), patch);
+  await writeFile(join(dir, 'a.txt'), 'new\n');
+  await writeFile(join(dir, 'brief'), 'Requirement');
+  const result = await assembleReview({ brief: 'brief', base: 'HEAD', diff: 'patch' }, dir);
+  expect(diffPaths(patch)).toEqual(['a.txt']);
+  expect(result.files).toEqual(['a.txt']);
+  expect(result.prompt).toContain('# DIFF\n' + patch + '\n\n# FULL FILES');
+});
+
+test('maps all documented error codes', () => {
+  const expected: Record<ErrorCode, number> = {
+    USAGE: 1, API_ERROR: 1, INTERNAL: 1, AUTH_REQUIRED: 2, AUTH_BAD_CREDENTIALS: 2, AUTH_FAILED: 2,
+    AUTH_UNEXPECTED_PAGE: 2, BUDGET: 3, QUOTA: 4, MODEL_SWAP: 5, TRUNCATED: 6, SITE_CHANGED: 7, NETWORK: 8,
+    REVIEW_FAIL: 10, INTERRUPTED: 130,
+  };
+  for (const [code, exitCode] of Object.entries(expected)) {
+    expect(new KaiError(code as ErrorCode, 'fixture').exitCode).toBe(exitCode);
+  }
+});
+
+test('a second request can acquire the lock only after release', async () => {
+  await tmp();
+  const { lock } = paths();
+  const { signal } = new AbortController();
+  const compromised = (error: KaiError) => { throw error; };
+  const release = await takeLock(lock, 0, signal, compromised);
+  try {
+    await expect(takeLock(lock, 0, signal, compromised)).rejects.toMatchObject({ code: 'USAGE' });
+  } finally {
+    await release();
+  }
+  await (await takeLock(lock, 0, signal, compromised))();
+});
+

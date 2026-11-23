@@ -1,0 +1,129 @@
+#!/usr/bin/env node
+import { Command, CommanderError, InvalidArgumentError, Option } from 'commander';
+import { configCommand, manageCommand } from './commands/manage.js';
+import { runRequest, type AskOptions, type ReviewOptions, type SharedOptions } from './commands/request.js';
+import { failure, KaiError } from './errors.js';
+import { emptyResult, Output } from './output.js';
+
+function numeric(label: string, min: number, max = Number.MAX_SAFE_INTEGER, integer = false) {
+  return (input: string) => {
+    const value = Number(input);
+    if (!input.trim() || !Number.isFinite(value) || value < min || value > max ||
+        (integer && !Number.isInteger(value))) {
+      throw new InvalidArgumentError(label + ' must be ' + (integer ? 'an integer' : 'a number') +
+        ' between ' + min + ' and ' + max + '.');
+    }
+    return value;
+  };
+}
+
+const collect = (value: string, previous: string[] = []) => [...previous, value];
+const run = new AbortController();
+const interrupt = () => { run.abort(); };
+process.on('SIGINT', interrupt);
+
+const program = new Command()
+  .name('kai')
+  .description('Unofficial command-line client for KMITL AI chat')
+  .showHelpAfterError(false)
+  .exitOverride()
+  .configureHelp({ showGlobalOptions: true })
+  .configureOutput({ writeErr: () => {} })
+  .option('--json', 'print JSON')
+  .option('--stream-json', 'stream NDJSON events for ask')
+  .option('--quiet', 'suppress stderr diagnostics')
+  .option('--max-input <chars>', 'maximum assembled prompt size', numeric('Maximum input', 1, undefined, true), 600_000)
+  .option('--lock-wait <sec>', 'seconds to wait for the request lock', numeric('Lock wait', 0), 600)
+  .option('--no-lock', 'skip the request lock')
+  .option('--force', 'skip the cost and quota guards');
+
+function requestOptions(command: Command) {
+  return command
+    .option('-m, --model <id>', 'requested model')
+    .addOption(new Option('-e, --effort <level>', 'reasoning effort').choices(['low', 'medium', 'high']))
+    .option('-p, --profile <name>', 'use a config profile')
+    .option('--max-cost <pct>', 'maximum estimated percent of the daily budget', numeric('Max cost', 0))
+    .option('--allow-swap', 'permit an Economy Mode swap')
+    .option('--timeout <sec>', 'chat stream timeout', numeric('Timeout', 1, 2_147_483, true), 900);
+}
+
+requestOptions(program.command('ask [prompt...]').description('Send a prompt and stream the answer'))
+  .option('-f, --file <path>', 'inline a text file (repeatable)', collect)
+  .option('--thread <id>', 'continue a thread')
+  .option('--web', 'enable the web_search tool')
+  .option('--no-web', 'disable web search from the selected config')
+  .option('--pull <dir>', 'download files written by workspace tools')
+  .action(async (words: string[], options: AskOptions, command: Command) => {
+    process.exitCode = await runRequest(command.optsWithGlobals<SharedOptions>(), options, words, run.signal);
+  });
+
+requestOptions(program.command('review').description('Check a patch against a brief using the reviewer profile'))
+  .requiredOption('--brief <file>', 'requirements for the review')
+  .option('--base <git-ref>', 'git diff base', 'HEAD')
+  .option('--diff <patch-file>', 'use a supplied patch')
+  .option('--include <path>', 'include another text file (repeatable)', collect)
+  .option('--diff-only', 'omit full file blocks')
+  .option('--out <file>', 'save the review to Markdown')
+  .addOption(new Option('--fail-on <level>', 'which verdicts set exit code 10').choices(['fail', 'issues', 'never']).default('fail'))
+  .action(async (options: ReviewOptions, command: Command) => {
+    const shared = command.optsWithGlobals<SharedOptions>();
+    if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
+    process.exitCode = await runRequest(shared, options, [], run.signal, options);
+  });
+
+function manage(command: Command) {
+  return command.action(async (_options: unknown, cmd: Command) => {
+    const options = cmd.optsWithGlobals<Parameters<typeof manageCommand>[1]>();
+    if (options.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
+    process.exitCode = await manageCommand(cmd.name(), options, run.signal);
+  });
+}
+
+manage(program.command('login').description('Sign in to your university account')
+  .option('--save', 'save credentials to the OS keychain')
+  .option('--browser', 'use Playwright as a fallback')
+  .option('--headed', 'show the browser'));
+manage(program.command('logout').description('Clear local session cookies')
+  .option('--forget', 'also remove saved credentials'));
+manage(program.command('status').description('Check your session and show local paths'));
+manage(program.command('quota').description('Show remaining daily and weekly quota'));
+manage(program.command('models').description('List model costs')
+  .addOption(new Option('--sort <order>', 'sort rows').choices(['cost', 'name']).default('name')));
+manage(program.command('doctor').description('Check local setup and site compatibility')
+  .option('--rediscover', 'force rediscovery of server functions'));
+
+const config = program.command('config').description('Get, set or list user preferences');
+config.command('get <key>').description('Read a dot-path value')
+  .action(async (key: string) => { process.exitCode = await configCommand('get', key); });
+config.command('set <key> <value>').description('Set a dot-path value, accepting JSON or a string')
+  .action(async (key: string, value: string) => { process.exitCode = await configCommand('set', key, value); });
+config.command('list').description('Print the effective config')
+  .action(async () => { process.exitCode = await configCommand('list'); });
+
+const args = process.argv.slice(2);
+try {
+  if (args.length === 0) program.outputHelp();
+  else await program.parseAsync(process.argv);
+} catch (cause) {
+  if (!(cause instanceof CommanderError && cause.exitCode === 0)) {
+    // Commander can reject before an action runs. Preserve machine output even for parse-time errors.
+    const flags = args.slice(0, args.includes('--') ? args.indexOf('--') : undefined);
+    const output = new Output({
+      json: flags.includes('--json'), streamJson: flags.includes('--stream-json'), quiet: flags.includes('--quiet'),
+    });
+    const error = cause instanceof CommanderError ? new KaiError('USAGE', cause.message.replace(/^error: /, ''))
+      : failure(cause, run.signal);
+    const command = program.args[0] ?? flags.find(arg => arg === 'ask' || arg === 'review');
+    if (command === 'ask' || command === 'review') {
+      const result = emptyResult(command === 'review');
+      result.error = { code: error.code, message: error.message };
+      output.finish(result);
+    } else {
+      output.fail(error);
+    }
+    process.exitCode = error.exitCode;
+  }
+} finally {
+  process.off('SIGINT', interrupt);
+}
+

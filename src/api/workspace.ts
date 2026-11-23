@@ -1,0 +1,47 @@
+import { resolve } from 'node:path';
+import { checkPullPath, pullPath, writePulledFile } from '../util/files.js';
+import { KaiError, readObject } from '../errors.js';
+import type { Http } from './http.js';
+import type { ToolCall } from './sse.js';
+
+export type Pulled = { path: string; bytes: number };
+
+export async function pullFiles(
+  http: Http, dir: string, calls: ToolCall[], warn: (message: string) => void,
+  onWrite: (file: Pulled) => void, signal?: AbortSignal,
+) {
+  const root = resolve(dir);
+  type SafePath = NonNullable<ReturnType<typeof pullPath>>;
+  const versions = new Map<string, { path: SafePath; version: string }>();
+  for (const call of calls) {
+    if (call.name !== 'write_file' && call.name !== 'edit_file') continue;
+    const output = readObject(call.output);
+    if (typeof output?.versionId !== 'string' || !output.versionId || typeof output.path !== 'string') continue;
+    const path = pullPath(root, output.path);
+    if (!path) {
+      warn('Skipped unsafe workspace path: ' + JSON.stringify(output.path));
+      continue;
+    }
+    const key = process.platform === 'win32' || process.platform === 'darwin' ? path.path.toLowerCase() : path.path;
+    versions.set(key, { path, version: output.versionId });
+  }
+  for (const { path, version } of versions.values()) {
+    if (!await checkPullPath(root, path)) {
+      warn('Skipped unsafe workspace path: ' + JSON.stringify(path.path));
+      continue;
+    }
+    const response = await http.request('/api/workspace/file?' + new URLSearchParams({ v: version }), { signal });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new KaiError('API_ERROR', 'Workspace download failed (HTTP ' + response.status + ').');
+    }
+    const content = new Uint8Array(await http.body(response, () => response.arrayBuffer()));
+    if (!await checkPullPath(root, path)) {
+      warn('Skipped unsafe workspace path: ' + JSON.stringify(path.path));
+      continue;
+    }
+    await writePulledFile(path.target, content);
+    onWrite({ path: path.path, bytes: content.byteLength });
+  }
+}
+

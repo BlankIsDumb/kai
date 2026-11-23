@@ -196,7 +196,7 @@ Function ids are as of 2026-11-23, and these server functions **take arguments**
 | List threads (recent first) | `94ddffffd2` | `{ numItems, cursor? }` (the cursor is `continueCursor` from the previous page; omit it for page 1) | `{ page: Thread[], isDone, continueCursor }` |
 | Get one thread | `dc396efe00` | `{ threadId }` | `Thread`, or **`null`** for an unknown or foreign id (HTTP 200, no error) |
 | Thread messages (all of them, no paging) | `1b638e8ca6` | `{ threadId }` | `Message[]`, oldest first |
-| Search threads (by title) | `5a19abd1eb` | `{ query, numItems }` | `{ page: Thread[], isDone, continueCursor }`. No match gives an empty `page` |
+| Search threads (by title; **`query` is required**: without it the call returns an error node) | `5a19abd1eb` | `{ query, numItems, cursor? }` (paging works like the list; matching is case-insensitive, anywhere in the title) | `{ page: Thread[], isDone, continueCursor }`. No match gives an empty `page` |
 
 - `Thread` = `{ id, authorId, title, createdAt, updatedAt (ms), streamStartedAt, isLive, currentStreamId, pinned,
   projectId, modelGroup ("text"), tutorMode }`. The site generates titles automatically ("File Writing Test").

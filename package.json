@@ -1,0 +1,29 @@
+{
+  "name": "kai-cli",
+  "version": "0.1.0",
+  "description": "Unofficial command-line client for the KMITL AI chat (ai.kmitl.ac.th), for humans and agents",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "kai": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@inquirer/prompts": "^8.8.1",
+    "@napi-rs/keyring": "^2.1.2",
+    "commander": "^15.1.0",
+    "env-paths": "^4.0.0",
+    "picocolors": "^1.1.1",
+    "playwright-core": "^1.65.1",
+    "proper-lockfile": "^4.1.2",
+    "seroval": "^1.8.2",
+    "tough-cookie": "^6.1.0"
+  }
+}

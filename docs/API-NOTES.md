@@ -31,7 +31,8 @@ Better Auth with the SSO (OIDC) plugin.
 4. If a Keycloak SSO session is still alive (cookies `KEYCLOAK_SESSION`, `KEYCLOAK_IDENTITY`), step 2 redirects
    straight back to the callback with no form.
 - The user's account has **no OTP/2FA** (per the user, on both machines).
-- Which button the user actually uses (password form vs Google vs Microsoft) is **not yet confirmed**.
+- The user signs in with the **username/password form**. The Google/Microsoft buttons are the same university
+  account, so kai doesn't support them.
 
 ### 1.2 Session (verified)
 - `GET /api/auth/get-session` with the session cookie returns

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { SITE, SessionStore } from '../src/auth/cookies.js';
-import { runRequest, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
+import { runRequest, setTerminalCheck, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
 import { emptyResult, Output } from '../src/output.js';
 import { paths } from '../src/paths.js';
 import { takeLock } from '../src/util/lock.js';
@@ -222,4 +222,24 @@ test('uses the reviewer profile, writes a report and maps the verdict to exit 10
   expect(chats).toEqual([expect.objectContaining({ enabledTools: [] })]);
   expect(await readFile(out, 'utf8')).toContain('- Verdict: FAIL\n- Truncated: false\n\n' + reviewText);
   expect(JSON.parse(await readFile(storage.history, 'utf8'))).toMatchObject({ cmd: 'review', errorCode: 'REVIEW_FAIL' });
+});
+
+test('a bare ask in an interactive terminal fails fast with USAGE instead of waiting for stdin', async () => {
+  await mkdir('.tmp-test', { recursive: true });
+  const home = await mkdtemp(join('.tmp-test', 'bare-ask-'));
+  vi.stubEnv('KAI_HOME', home);
+  const fetcher = vi.spyOn(globalThis, 'fetch');
+  setTerminalCheck(() => true);
+  try {
+    const response = await capture(() => runRequest(shared, ask, [], signal()));
+    expect(response.exit).toBe(1);
+    expect(response.events.at(-1)).toMatchObject({ ok: false, error: { code: 'USAGE' } });
+    expect(response.events.at(-1).error.message).toContain('A prompt is required');
+    expect(fetcher).not.toHaveBeenCalled();
+  } finally {
+    setTerminalCheck(() => process.stdin.isTTY === true);
+    vi.unstubAllEnvs();
+    fetcher.mockRestore();
+    await rm(home, { recursive: true, force: true });
+  }
 });

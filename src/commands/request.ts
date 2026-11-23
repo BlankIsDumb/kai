@@ -58,8 +58,17 @@ async function measure(data: SiteData, before: Quota, result: RequestResult, sig
   }
 }
 
+/** Overridable in tests. */
+export let isTerminal = () => process.stdin.isTTY === true;
+export function setTerminalCheck(check: () => boolean) { isTerminal = check; }
+
 async function promptFromArgs(words: string[], signal: AbortSignal) {
   if (words.length && !(words.length === 1 && words[0] === '-')) return words.join(' ');
+  // With no prompt at all and nothing piped in, reading stdin would silently wait for typed input.
+  // An explicit "-" still reads from a terminal (finish with Ctrl-D, or Ctrl-Z then Enter on Windows).
+  if (!words.length && isTerminal()) {
+    throw new KaiError('USAGE', 'A prompt is required: kai ask "your question", or pipe it in (… | kai ask).');
+  }
   const chunks: Buffer[] = [];
   const interrupt = () => process.stdin.destroy(new Error('Interrupted'));
   signal.addEventListener('abort', interrupt, { once: true });

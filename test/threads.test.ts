@@ -10,7 +10,7 @@ import { SessionStore, SITE } from '../src/auth/cookies.js';
 import { listCommand, showCommand } from '../src/commands/threads.js';
 import { paths } from '../src/paths.js';
 import { historyJson, relativeTime, renderHistory, renderMessages } from '../src/render/history.js';
-import { ChatReferences, readListCache } from '../src/util/chatref.js';
+import { ChatReferences, newChatList, readListCache } from '../src/util/chatref.js';
 import { exactUsage } from '../src/util/history.js';
 
 const id = (digit: string) => digit.repeat(64);
@@ -42,7 +42,9 @@ async function result<T>(name: string): Promise<T> {
   return (decodeServerFn(JSON.parse(await fixture(name))) as { result: T }).result;
 }
 
-async function fakeSite({ single = false, empty = false, extraChats = 0 } = {}) {
+type StaleReply = 404 | 'malformed' | 'unknown-id' | 'ordinary-500';
+
+async function fakeSite({ single = false, empty = false, extraChats = 0, requireQuery = false } = {}) {
   const storage = await tmp();
   const [recent, search, messages, workspace, quota, estimates, economy] = await Promise.all([
     result<{ page: Thread[] }>('thread-list'), result<{ page: Thread[] }>('thread-search'),
@@ -55,7 +57,8 @@ async function fakeSite({ single = false, empty = false, extraChats = 0 } = {}) 
   session.setToken('header.' + Buffer.from(JSON.stringify({ exp: Date.now() / 1000 + 10_000 })).toString('base64url') + '.signature');
   await session.save();
   const requests: { path: string; args?: { numItems?: number; query?: string; threadId?: string; cursor?: string } }[] = [];
-  let stale: 404 | 'malformed' | undefined;
+  let stale: StaleReply | undefined;
+  let blockedProbe: 401 | 403 | 'network' | undefined;
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
     const path = url.pathname;
@@ -76,16 +79,29 @@ async function fakeSite({ single = false, empty = false, extraChats = 0 } = {}) 
     if (hash === ids.estimates) return new Response(estimates);
     if (hash === ids.economy) return new Response(economy);
     if (hash === ids.settings) return response({ defaultModelId: 'm', coreAIProviders: {} });
-    if (stale && hash === ids.messages) return stale === 404 ? new Response(null, { status: 404 }) : response({ messages });
+    if (stale && hash === ids.messages) {
+      if (stale === 404) return new Response(null, { status: 404 });
+      if (stale === 'malformed') return response({ messages });
+      return Response.json({ status: 500, unhandled: stale === 'unknown-id', message: 'HTTPError' }, { status: 500 });
+    }
     if (args?.numItems !== undefined && (hash === ids.threadList || hash === ids.threadSearch)) {
+      if (hash === ids.threadSearch && requireQuery && args.query === undefined) {
+        return Response.json(toJSON({ result: undefined, error: new Error('query is required') }).t);
+      }
       const source = empty ? [] : hash === ids.threadList || args.query === undefined ? recent.page
-        : args.query === 'Beat' ? search.page : [];
+        : args.query.toLowerCase() === 'beat' ? search.page
+          : recent.page.map(thread => ({ ...thread, title: thread.title.toLowerCase() }))
+            .filter(thread => thread.title.includes(args.query!.toLowerCase()));
       const offset = Number(args.cursor ?? 0);
       const end = offset + args.numItems;
       return response({ page: source.slice(offset, end), isDone: end >= source.length,
         continueCursor: end >= source.length ? '' : String(end) });
     }
     if (args?.threadId !== undefined) {
+      if (hash === ids.thread && blockedProbe) {
+        if (blockedProbe === 'network') throw new TypeError('Connection failed');
+        return new Response(null, { status: blockedProbe });
+      }
       if (hash === ids.thread) return response([...recent.page, ...search.page].find(thread => thread.id === args.threadId) ?? null);
       if (hash === messagesId) return response(messages.map(message => ({ ...message, threadId: args.threadId })));
       if (hash === ids.workspaceFiles) return response(workspace);
@@ -93,9 +109,11 @@ async function fakeSite({ single = false, empty = false, extraChats = 0 } = {}) 
     return new Response(null, { status: 500 });
   });
   const warn = vi.fn();
-  const discovery = () => new Discovery(storage.endpoints, new Http(session, signal(), fetcher), warn);
-  return { discovery, storage, requests, warn, fileChat, fetcher, recent: recent.page, search: search.page,
-    redeploy: (failure: 404 | 'malformed') => { stale = failure; } };
+  const http = () => new Http(session, signal(), fetcher);
+  const discovery = () => new Discovery(storage.endpoints, http(), warn);
+  return { discovery, http, storage, requests, warn, fileChat, fetcher, recent: recent.page, search: search.page,
+    redeploy: (failure: StaleReply) => { stale = failure; },
+    blockProbe: (failure: typeof blockedProbe) => { blockedProbe = failure; } };
 }
 
 test('lazily classifies all thread kinds, ignores a 500 and reuses the on-disk results without probes', async () => {
@@ -140,17 +158,70 @@ test('one list candidate leaves search unavailable and warns once', async () => 
   expect(requests).toHaveLength(calls);
 });
 
-test('an empty account reports no chats without guessing ambiguous endpoint IDs', async () => {
-  const { discovery, requests, fileChat } = await fakeSite({ empty: true });
+test('finds search that requires a query using the longest Unicode word from the first usable title', async () => {
+  const { discovery, requests, recent, warn } = await fakeSite({ requireQuery: true });
+  recent[0] = { ...recent[0]!, title: '42 AI' };
+  recent[1] = { ...recent[1]!, title: 'déjà PÂTISSERIE' };
+  const instance = discovery();
+  const threads = new Threads(instance);
+  await threads.listThreads({ numItems: 3 });
+  expect((await instance.endpoints()).fns.threadSearch).toBe(ids.threadSearch);
+  expect(requests.filter(({ path }) => path.endsWith(ids.threadSearch)).map(({ args }) => args)).toEqual([
+    undefined, { numItems: 2 }, { threadId: recent[0]!.id }, { query: 'PÂTISSERIE', numItems: 2 },
+  ]);
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test.each([undefined, 1])('upgrades a completed v1 probe exactly once (version %s)', async threadProbeVersion => {
+  const { storage, discovery, recent, requests } = await fakeSite({ requireQuery: true });
+  const base = await discovery().endpoints();
+  const fns = { ...base.fns, threadList: ids.threadList, messages: ids.messages, thread: ids.thread };
+  await writeFile(storage.endpoints, JSON.stringify({ ...base, fns, threadProbed: true, threadProbeVersion }));
+  requests.length = 0;
+  await new Threads(discovery()).getThread(recent[0]!.id);
+  expect((await getCachedEndpoints(storage.endpoints))).toMatchObject({
+    fns: { ...fns, threadSearch: ids.threadSearch }, threadProbeVersion: 2, threadProbed: true,
+  });
+  expect(requests.filter(({ path, args }) => path.endsWith(ids.threadSearch) && args?.query === 'Confirmation')).toHaveLength(1);
+  expect(requests.filter(({ args }) => !args)).toEqual([]);
+  requests.length = 0;
+  await new Threads(discovery()).getThread(recent[0]!.id);
+  expect(requests).toEqual([{ path: '/_serverFn/' + ids.thread, args: { threadId: recent[0]!.id } }]);
+});
+
+test.each([401, 403, 'network'] as const)('retries unresolved kinds after a failed probe (%s)', async failed => {
+  const { storage, discovery, fileChat, blockProbe, requests } = await fakeSite({ requireQuery: true });
+  blockProbe(failed);
+  await new Threads(discovery()).listThreads({ numItems: 3 });
+  const incomplete = await getCachedEndpoints(storage.endpoints);
+  expect(incomplete).toMatchObject({ threadProbeVersion: 2, fns: { threadList: ids.threadList, threadSearch: ids.threadSearch } });
+  expect(incomplete?.threadProbed).toBeUndefined();
+  expect(incomplete?.fns.thread).toBeUndefined();
+
+  blockProbe(undefined);
+  requests.length = 0;
+  expect(await new Threads(discovery()).getThread(fileChat.id)).toEqual(fileChat);
+  expect(requests.some(({ path, args }) => path.endsWith(ids.thread) && args?.numItems === 2)).toBe(true);
+  expect(requests.some(({ path }) => path.endsWith(ids.threadSearch) || path.endsWith(ids.messages))).toBe(false);
+  expect(await getCachedEndpoints(storage.endpoints)).toMatchObject({ threadProbed: true, fns: { thread: ids.thread } });
+});
+
+test.each([false, true])('an empty account reports no chats or search matches (requires query: %s)', async requireQuery => {
+  const { discovery, requests, fileChat, fetcher, storage } = await fakeSite({ empty: true, requireQuery });
   const threads = new Threads(discovery());
   expect(await threads.listThreads({ numItems: 20 })).toEqual({ page: [], isDone: true, cursor: null });
   for (const fn of [threads.getThread.bind(threads), threads.getMessages.bind(threads)]) {
     await expect(fn(fileChat.id)).rejects.toMatchObject({ exitCode: 1, message: 'No chats yet; start one first.' });
   }
+  vi.stubGlobal('fetch', fetcher);
+  expect(await capture(() => listCommand({ limit: 20, search: 'Beat' }, signal()))).toEqual({
+    exit: 0, stdout: 'No chats match "Beat".\n', stderr: '',
+  });
+  expect((await getCachedEndpoints(storage.endpoints))?.fns.threadSearch).toBeUndefined();
   expect(requests.some(({ args }) => args?.threadId)).toBe(false);
 });
 
-test.each([404, 'malformed'] as const)('repairs cached thread functions after a %s result', async failure => {
+test.each([404, 'malformed', 'unknown-id'] as const)('repairs cached thread functions after a %s result', async failure => {
   const { discovery, requests, fileChat, redeploy } = await fakeSite();
   await new Threads(discovery()).getMessages(fileChat.id);
   requests.length = 0;
@@ -160,6 +231,33 @@ test.each([404, 'malformed'] as const)('repairs cached thread functions after a 
   expect(requests[0]?.path).toBe('/_serverFn/' + ids.messages);
   expect(requests.filter(({ path }) => path === '/chat')).toHaveLength(1);
   expect((await instance.endpoints()).fns.messages).toBe(id('8'));
+});
+
+test('an ordinary HTTP 500 does not rediscover cached thread functions', async () => {
+  const { discovery, requests, fileChat, redeploy } = await fakeSite();
+  await new Threads(discovery()).getMessages(fileChat.id);
+  requests.length = 0;
+  redeploy('ordinary-500');
+  await expect(new Threads(discovery()).getMessages(fileChat.id)).rejects.toMatchObject({
+    code: 'API_ERROR', message: 'Server function failed (HTTP 500).',
+  });
+  expect(requests).toEqual([{ path: '/_serverFn/' + ids.messages, args: { threadId: fileChat.id } }]);
+});
+
+test('thread-triggered rediscovery reports an unauthorized quota probe without session recovery', async () => {
+  const { storage, http, fileChat, fetcher, requests, discovery } = await fakeSite();
+  const { candidates: _candidates, ...legacy } = await discovery().endpoints();
+  await writeFile(storage.endpoints, JSON.stringify(legacy));
+  requests.length = 0;
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((input, init) => new URL(String(input)).pathname.endsWith(ids.quota)
+    ? Promise.resolve(new Response(null, { status: 401 })) : transport(input, init));
+  const client = http();
+  const recover = vi.spyOn(client, 'recoverSession');
+  await expect(new Threads(new Discovery(storage.endpoints, client)).getThread(fileChat.id))
+    .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+  expect(recover).not.toHaveBeenCalled();
+  expect(requests.filter(({ path }) => path === '/chat')).toHaveLength(1);
 });
 
 test('a legacy endpoints cache is still usable for quota and upgrades on the first thread lookup', async () => {
@@ -234,6 +332,57 @@ test('search pagination rejects a repeated cursor and preserves the previous num
   expect(await readListCache(listCache)).toEqual(previous);
 });
 
+test.each(['recent', 'missing', 'stale'] as const)('number resolution refuses a replacement during a fetch (%s)', async initial => {
+  const { storage, recent, search } = await fakeSite();
+  const getThread = vi.fn();
+  const searchThreads = vi.fn(async () => ({ page: [search[0]!], isDone: true, cursor: null }));
+  const listThreads = vi.fn();
+  const refs = new ChatReferences({ listThreads, searchThreads, getThread }, storage.listCache);
+  const replacement = new ChatReferences({ listThreads, searchThreads, getThread }, storage.listCache);
+  if (initial !== 'missing') await writeFile(storage.listCache, JSON.stringify({
+    mode: 'recent', query: null, generation: 'A', cursor: '1', isDone: false,
+    savedAt: new Date(Date.now() - (initial === 'stale' ? 25 * 60 * 60 * 1000 : 0)).toISOString(),
+    items: [{ n: 1, ...recent[0] }],
+  }));
+  let replacementContents: string | undefined;
+  listThreads.mockImplementation(async () => {
+    await replacement.pageList(newChatList('Beat'), 1);
+    replacementContents = await readFile(storage.listCache, 'utf8');
+    return { page: [recent[1]!], isDone: true, cursor: null };
+  });
+  const n = initial === 'recent' ? '2' : '1';
+  await expect(refs.resolveChat(n)).rejects.toMatchObject({
+    code: 'USAGE', message: `The chat list changed while resolving #${n}. Run kai list again.`,
+  });
+  expect(getThread).not.toHaveBeenCalled();
+  expect(await readFile(storage.listCache, 'utf8')).toBe(replacementContents);
+  expect(await readListCache(storage.listCache)).toMatchObject({ mode: 'search', generation: expect.any(String) });
+  expect((await readListCache(storage.listCache))?.generation).not.toBe('A');
+});
+
+test('list --more prints fetched rows and a warning when a replacement wins the cache race', async () => {
+  const { storage, fetcher, recent, search } = await fakeSite();
+  vi.stubGlobal('fetch', fetcher);
+  await capture(() => listCommand({ limit: 1, json: true }, signal()));
+  const first = await readListCache(storage.listCache);
+  const replacement = new ChatReferences({ listThreads: vi.fn(), getThread: vi.fn(),
+    searchThreads: async () => ({ page: [search[0]!], isDone: true, cursor: null }),
+  }, storage.listCache);
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => {
+    if (new URL(String(input)).pathname.endsWith(ids.threadList)) await replacement.pageList(newChatList('Beat'), 1);
+    return transport(input, init);
+  });
+
+  const more = await capture(() => listCommand({ limit: 1, more: true, json: true }, signal()));
+  expect(more.exit).toBe(0);
+  expect(JSON.parse(more.stdout)).toMatchObject({ mode: 'recent', items: [{ n: 2, id: recent[1]!.id }] });
+  expect(more.stderr).toContain('The cache was not updated.');
+  const saved = await readListCache(storage.listCache);
+  expect(saved).toMatchObject({ mode: 'search', items: [{ n: 1, id: search[0]!.id }] });
+  expect(saved?.generation).not.toBe(first?.generation);
+});
+
 test('history fixture renders tools, exact cost and only the requested messages', async () => {
   const messages = await result<Message[]>('thread-messages-tools');
   const { page } = await result<{ page: Thread[] }>('thread-list');
@@ -247,7 +396,9 @@ test('history fixture renders tools, exact cost and only the requested messages'
     '· write_file notes/hello.txt', '· write_file calc.py', '· present_files notes/hello.txt, calc.py', 'Done.',
   ]);
   const last = renderHistory(thread, messages, { now, limit: 1 });
-  expect(last[1]).toBe('… 1 earlier messages hidden (use --history or --all)');
+  expect(last[1]).toBe('… 1 earlier message hidden (use --history or --all)');
+  expect(renderHistory(thread, messages.slice(0, 1), { now })[0]).toContain(' · 1 message · ');
+  expect(renderHistory(thread, [...messages, messages[0]!], { now, limit: 1 })[1]).toContain('2 earlier messages hidden');
   expect(last.join('\n')).not.toMatch(/you ·|turn_context/);
   expect(historyJson(thread, messages)).toMatchObject({ thread, total: 2, shown: 2, messages: [
     { id: messages[0]!.id, role: 'user', createdAt: new Date(messages[0]!.createdAt).toISOString(), model: null, usd: null,
@@ -320,8 +471,11 @@ test('list and show commands share the numbered search cache and write no reques
   }] });
   const searched = await capture(() => listCommand({ ...opts, search: 'Beat' }, signal()));
   expect(JSON.parse(searched.stdout)).toMatchObject({ mode: 'search', query: 'Beat', items: [{ n: 1, id: search[0]!.id }], more: true });
+  const generation = (await readListCache(storage.listCache))?.generation;
+  expect(generation).toEqual(expect.any(String));
   const continued = await capture(() => listCommand({ ...opts, more: true }, signal()));
   expect(JSON.parse(continued.stdout)).toMatchObject({ mode: 'search', query: 'Beat', items: [{ n: 2, id: search[1]!.id }], more: false });
+  expect((await readListCache(storage.listCache))?.generation).toBe(generation);
   expect((await capture(() => listCommand({ limit: 1, more: true }, signal()))).stdout).toBe('No more chats.\n');
   const shown = await capture(() => showCommand('2', { history: 1, json: true }, signal()));
   expect(shown.exit).toBe(0);
@@ -346,31 +500,73 @@ test('list fills a large limit without skipping rows, then continues numbering o
   expect((await readListCache(storage.listCache))?.items).toHaveLength(84);
 });
 
-test('human list fits the title to the terminal width and keeps the full ID and plain NO_COLOR output', async () => {
+test.each([40, 120])('human list fits terminal width %s and keeps the full ID and plain NO_COLOR output', async width => {
   const { fetcher, recent } = await fakeSite();
   vi.stubGlobal('fetch', fetcher);
   vi.stubEnv('NO_COLOR', '');
-  recent[0] = { ...recent[0]!, title: 'Longest title in the entire chat list', pinned: true, isLive: true };
+  recent[0] = { ...recent[0]!, title: 'Longest title in the entire chat list '.repeat(4), pinned: true, isLive: true };
   const stdout = process.stdout;
   const tty = Object.getOwnPropertyDescriptor(stdout, 'isTTY');
   const columns = Object.getOwnPropertyDescriptor(stdout, 'columns');
-  Object.defineProperties(stdout, { isTTY: { configurable: true, value: true }, columns: { configurable: true, value: 53 } });
+  Object.defineProperties(stdout, { isTTY: { configurable: true, value: true }, columns: { configurable: true, value: width } });
   try {
     const list = await capture(() => listCommand({ limit: 1 }, signal()));
-    const [header, row] = list.stdout.trimEnd().split('\n');
-    expect(header).toMatch(/^  #  updated +title +id$/u);
+    const [header, row, second] = list.stdout.trimEnd().split('\n');
     expect(row).toContain('● ★ ');
-    expect(row).toContain('…  ' + recent[0].id);
-    expect(row).toHaveLength(53);
+    expect(row).toHaveLength(width);
+    if (width < 70) {
+      expect(header).toMatch(/^  #  updated +title$/u);
+      expect(row).toMatch(/…$/u);
+      expect(second).toBe('     ' + recent[0].id);
+    } else {
+      expect(header).toMatch(/^  #  updated +title +id$/u);
+      expect(row).toContain('…  ' + recent[0].id);
+      expect(second).toBeUndefined();
+    }
     expect(list.stderr).toBe('More: kai list --more\n');
     const history = await capture(() => showCommand('1', { history: 1 }, signal()));
-    expect(history.stdout).toContain('1 earlier messages hidden');
+    expect(history.stdout).toContain('1 earlier message hidden');
     expect(history.stdout).not.toContain('\x1b');
   } finally {
     if (tty) Object.defineProperty(stdout, 'isTTY', tty);
     else Reflect.deleteProperty(stdout, 'isTTY');
     if (columns) Object.defineProperty(stdout, 'columns', columns);
     else Reflect.deleteProperty(stdout, 'columns');
+  }
+});
+
+test.each([true, false])('show strips controls and redacts before clipping, with raw controls in JSON (TTY: %s)', async tty => {
+  const { fetcher, fileChat, recent } = await fakeSite();
+  const password = 'fixture:secret-across-the-clip';
+  vi.stubEnv('KAI_PASSWORD', password);
+  vi.stubEnv('NO_COLOR', undefined);
+  vi.stubGlobal('fetch', fetcher);
+  recent[2] = { ...fileChat, title: 'Chat\x1b[31mTitle\x1b[0m\x00' };
+  const text = 'Visible\x1b]0;OSC-window-title\x07\x1b[2J\b\ttext\n' + 'x'.repeat(990) + password + 'x'.repeat(3100);
+  const reasoning = 'First\x1b]8;;https://example.test/OSC-link\x1b\\ second\x1b[?25l\nthird\x1d';
+  const [, assistant] = await result<Message[]>('thread-messages-tools');
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => new URL(String(input)).pathname.endsWith(ids.messages)
+    ? response([{ ...assistant!, parts: [{ type: 'reasoning', text: reasoning }, { type: 'text', text }] }])
+    : transport(input, init));
+  const previous = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: tty });
+  try {
+    const human = await capture(() => showCommand(fileChat.id, { history: 1, reasoning: true }, signal()));
+    const plain = tty ? human.stdout.replace(/\x1b\[(?:1|2|22)m/g, '') : human.stdout;
+    if (tty) expect(human.stdout).toContain('\x1b[1m');
+    expect(plain).toContain('ChatTitle');
+    expect(plain).toContain('Visible\ttext\n');
+    expect(plain).toContain('  First second\n  third');
+    expect(plain).toContain('[redacted]');
+    expect(plain).not.toMatch(/\x1b|\x00|\x07|\x08|\x1d|OSC-|fixture:se/);
+    const machine = await capture(() => showCommand(fileChat.id, { history: 1, reasoning: true, json: true }, signal()));
+    expect(JSON.parse(machine.stdout)).toMatchObject({ thread: { title: recent[2]!.title },
+      messages: [{ text: text.replace(password, '[redacted]'), reasoning }],
+    });
+  } finally {
+    if (previous) Object.defineProperty(process.stdout, 'isTTY', previous);
+    else Reflect.deleteProperty(process.stdout, 'isTTY');
   }
 });
 

@@ -43,6 +43,8 @@ export class SessionStore {
     private readonly requestLockPath?: string,
   ) {}
 
+  get loadedEpoch() { return this.expectedEpoch; }
+
   private async readLogoutEpoch() {
     if (!this.requestLockPath) return '';
     try { return await readFile(this.requestLockPath, 'utf8'); }
@@ -115,6 +117,12 @@ export class SessionStore {
   save() {
     if (this.savingPaused || this.cleared) return Promise.resolve();
     return this.saveSnapshot();
+  }
+
+  saveAfterRelogin() {
+    // A verified sign-in can replace the account. Other commands use the epoch to
+    // distinguish that from a routine cookie or token refresh.
+    return this.saveSnapshot(randomUUID());
   }
 
   private saveSnapshot(newEpoch?: string) {

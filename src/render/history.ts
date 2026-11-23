@@ -3,7 +3,7 @@ import { readObject } from '../errors.js';
 import { formatUsd } from '../util/history.js';
 
 type Style = { bold(text: string): string; dim(text: string): string };
-type RenderOptions = { full?: boolean; reasoning?: boolean; now?: Date; style?: Style };
+type RenderOptions = { full?: boolean; reasoning?: boolean; now?: Date; style?: Style; redact?: (text: string) => string };
 const plain: Style = { bold: text => text, dim: text => text };
 const pad = (value: number) => String(value).padStart(2, '0');
 const localDate = (date: Date) => date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
@@ -11,6 +11,17 @@ const localClock = (date: Date) => pad(date.getHours()) + ':' + pad(date.getMinu
 const oneLine = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
 const usd = (message: Message) => message.metadata?.usdMicros == null ? null : message.metadata.usdMicros / 1e6;
 const model = (message: Message) => message.metadata?.modelName ?? message.metadata?.modelId ?? message.modelId ?? null;
+
+function cleanContent(text: string, redact: RenderOptions['redact']) {
+  const safe = redact?.(text) ?? text;
+  // Strip complete CSI and OSC sequences before removing individual control characters.
+  const plain = safe.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+  return plain === safe ? plain : redact?.(plain) ?? plain;
+}
+
+function messageCount(count: number) {
+  return count === 1 ? 'message' : 'messages';
+}
 
 export function relativeTime(timestamp: number, now = new Date()): string {
   const minutes = Math.floor((now.getTime() - timestamp) / 60_000);
@@ -38,13 +49,13 @@ function partText(parts: MessagePart[], type: 'text' | 'reasoning') {
   return parts.flatMap(part => part.type === type && typeof part.text === 'string' && part.text ? [part.text] : []).join('\n');
 }
 
-function toolLine(part: MessagePart) {
+function toolLine(part: MessagePart, redact: RenderOptions['redact']) {
   const input = readObject(part.input);
   const paths = input?.paths;
   const arg = typeof input?.path === 'string' ? input.path
     : Array.isArray(paths) && paths.every(path => typeof path === 'string') ? paths.join(', ') : '';
   const state = typeof part.state === 'string' && part.state !== 'output-available' ? ' (' + part.state + ')' : '';
-  return oneLine('· ' + part.type.slice('tool-'.length) + (arg ? ' ' + arg : '') + state);
+  return oneLine(cleanContent('· ' + part.type.slice('tool-'.length) + (arg ? ' ' + arg : '') + state, redact));
 }
 
 export function renderMessages(messages: Message[], options: RenderOptions = {}): string[] {
@@ -55,7 +66,7 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
     const date = new Date(message.createdAt);
     const time = (localDate(date) === localDate(now) ? '' : localDate(date) + ' ') + localClock(date);
     const user = message.role === 'user';
-    const header = [user ? 'you' : oneLine(model(message) ?? 'assistant'), time];
+    const header = [user ? 'you' : oneLine(cleanContent(model(message) ?? 'assistant', options.redact)), time];
     if (!user) {
       const amount = usd(message);
       if (amount !== null) header.push(formatUsd(amount));
@@ -64,11 +75,12 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
     lines.push(bold('── ' + header.join(' · ') + ' ──'));
     for (const part of message.parts) {
       if (part.type === 'text' && typeof part.text === 'string' && part.text) {
-        lines.push(...visibleText(part.text, options.full, dim));
+        lines.push(...visibleText(cleanContent(part.text, options.redact), options.full, dim));
       } else if (!user && part.type.startsWith('tool-')) {
-        lines.push(dim(toolLine(part)));
-      } else if (!user && options.reasoning && part.type === 'reasoning' && typeof part.text === 'string' && part.text.trim()) {
-        lines.push(dim('  ' + part.text.replaceAll('\n', '\n  ')));
+        lines.push(dim(toolLine(part, options.redact)));
+      } else if (!user && options.reasoning && part.type === 'reasoning' && typeof part.text === 'string') {
+        const reasoning = cleanContent(part.text, options.redact);
+        if (reasoning.trim()) lines.push(dim('  ' + reasoning.replaceAll('\n', '\n  ')));
       }
     }
     if (!user && message.metadata?.incomplete === true) lines.push(dim('(cut off at the output limit)'));
@@ -79,10 +91,12 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
 export function renderHistory(thread: Thread, messages: Message[], options: RenderOptions & { limit?: number } = {}) {
   const { bold, dim } = options.style ?? plain;
   const shown = options.limit === undefined ? messages : messages.slice(-options.limit);
-  const lines = [bold(oneLine(thread.title + ' · ' + thread.id) + ' · ' + messages.length + ' messages · updated ' +
-    relativeTime(thread.updatedAt, options.now))];
+  const title = oneLine(cleanContent(thread.title, options.redact));
+  const id = oneLine(cleanContent(thread.id, options.redact));
+  const lines = [bold(title + ' · ' + id + ' · ' + messages.length + ' ' + messageCount(messages.length) +
+    ' · updated ' + relativeTime(thread.updatedAt, options.now))];
   const hidden = messages.length - shown.length;
-  if (hidden) lines.push(dim('… ' + hidden + ' earlier messages hidden (use --history or --all)'));
+  if (hidden) lines.push(dim('… ' + hidden + ' earlier ' + messageCount(hidden) + ' hidden (use --history or --all)'));
   return lines.concat(renderMessages(shown, options));
 }
 

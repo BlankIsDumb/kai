@@ -34,6 +34,11 @@ export class Auth {
     return this.loaded ??= this.store.load();
   }
 
+  reload() {
+    this.loaded = this.store.load();
+    return this.loaded;
+  }
+
   credentials() {
     return storedCredentials(this.config.auth.username, this.keychain, this.warn);
   }
@@ -122,7 +127,7 @@ export class Auth {
       }
       if (!session) throw new KaiError('AUTH_FAILED', 'The site did not establish a session.');
       this.store.jwt = null;
-      await this.store.save();
+      await this.store.saveAfterRelogin();
       if (used) await clearRejectedCredentials(this.paths.credsRejected);
     } catch (error) {
       if (signal.aborted && !(error instanceof KaiError)) throw this.http.network(signal);

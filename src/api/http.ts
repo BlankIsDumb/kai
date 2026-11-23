@@ -20,7 +20,9 @@ export class Http {
     readonly session: SessionStore,
     private readonly runSignal: AbortSignal,
     private readonly fetcher: typeof fetch = fetch,
-  ) {}
+  ) {
+    this.hide(process.env.KAI_PASSWORD);
+  }
 
   hide(secret: string | undefined) {
     if (secret) this.secrets.add(secret);

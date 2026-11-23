@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-import { Command, CommanderError, InvalidArgumentError, Option } from 'commander';
+import { Command, CommanderError, Help, InvalidArgumentError, Option } from 'commander';
+import { Http } from './api/http.js';
+import { SessionStore } from './auth/cookies.js';
 import { configCommand, manageCommand } from './commands/manage.js';
 import { runRequest, type AskOptions, type ReviewOptions, type SharedOptions } from './commands/request.js';
 import { listCommand, showCommand } from './commands/threads.js';
 import { failure, KaiError } from './errors.js';
 import { emptyResult, Output } from './output.js';
+import { paths } from './paths.js';
 
 function numeric(label: string, min: number, max = Number.MAX_SAFE_INTEGER, integer = false) {
   return (input: string) => {
@@ -31,18 +34,51 @@ const program = new Command()
   .description('Unofficial command-line client for KMITL AI chat')
   .showHelpAfterError(false)
   .exitOverride()
-  .configureHelp({ showGlobalOptions: true })
-  .configureOutput({ writeErr: () => {} })
-  .option('--json', 'print JSON')
-  .option('--stream-json', 'stream NDJSON events for ask')
-  .option('--quiet', 'suppress stderr diagnostics');
+  .enablePositionalOptions()
+  .configureHelp({
+    showGlobalOptions: true,
+    subcommandTerm(command) {
+      const term = Help.prototype.subcommandTerm(command);
+      return command.options.some(option => !option.hidden) ? term : term.replace(' [options]', '');
+    },
+  })
+  .configureOutput({ writeErr: () => {} });
+
+const outputFlags = [
+  ['--json', 'print JSON'], ['--stream-json', 'stream NDJSON events for ask'], ['--quiet', 'suppress stderr diagnostics'],
+] as const;
+for (const [flags, description] of outputFlags) program.option(flags, description);
+
+const lockWaitOption = () => new Option('--lock-wait <sec>', 'seconds to wait for the request lock')
+  .argParser(numeric('Lock wait', 0));
+
+function requestCompatibilityOptions(command: Command, hidden = false) {
+  const maxInput = new Option('--max-input <chars>', 'maximum assembled prompt size')
+    .argParser(numeric('Maximum input', 1, undefined, true));
+  const lockWait = lockWaitOption();
+  if (!hidden) {
+    maxInput.default(600_000);
+    lockWait.default(600);
+  }
+  for (const option of [maxInput, lockWait, new Option('--no-lock', 'skip the request lock'),
+    new Option('--force', 'skip the cost and quota guards')]) {
+    command.addOption(hidden ? option.hideHelp() : option);
+  }
+  return command;
+}
+requestCompatibilityOptions(program, true);
+
+function sharedOptions(command: Command) {
+  const options = command.optsWithGlobals<SharedOptions>();
+  // Commander gives globals priority. An explicit command option should take precedence here.
+  for (const key of ['maxInput', 'lockWait', 'lock', 'force'] as const) {
+    if (command.getOptionValueSource(key) === 'cli') Object.assign(options, { [key]: command.getOptionValue(key) });
+  }
+  return options;
+}
 
 function requestOptions(command: Command) {
-  return command
-    .option('--max-input <chars>', 'maximum assembled prompt size', numeric('Maximum input', 1, undefined, true), 600_000)
-    .option('--lock-wait <sec>', 'seconds to wait for the request lock', numeric('Lock wait', 0), 600)
-    .option('--no-lock', 'skip the request lock')
-    .option('--force', 'skip the cost and quota guards')
+  return requestCompatibilityOptions(command)
     .option('-m, --model <id>', 'requested model')
     .addOption(new Option('-e, --effort <level>', 'reasoning effort').choices(['low', 'medium', 'high']))
     .option('-p, --profile <name>', 'use a config profile')
@@ -58,7 +94,7 @@ requestOptions(program.command('ask [prompt...]').description('Send a prompt and
   .option('--no-web', 'disable web search from the selected config')
   .option('--pull <dir>', 'download files written by workspace tools')
   .action(async (words: string[], options: AskOptions, command: Command) => {
-    process.exitCode = await runRequest(command.optsWithGlobals<SharedOptions>(), options, words, run.signal);
+    process.exitCode = await runRequest(sharedOptions(command), options, words, run.signal);
   });
 
 requestOptions(program.command('review').description('Check a patch against a brief using the reviewer profile'))
@@ -70,7 +106,7 @@ requestOptions(program.command('review').description('Check a patch against a br
   .option('--out <file>', 'save the review to Markdown')
   .addOption(new Option('--fail-on <level>', 'which verdicts set exit code 10').choices(['fail', 'issues', 'never']).default('fail'))
   .action(async (options: ReviewOptions, command: Command) => {
-    const shared = command.optsWithGlobals<SharedOptions>();
+    const shared = sharedOptions(command);
     if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
     process.exitCode = await runRequest(shared, options, [], run.signal, options);
   });
@@ -102,6 +138,7 @@ rejectStreamJson(program.command('show <chat>').description("Print a chat's hist
 function manage(command: Command) {
   return command.action(async (_options: unknown, cmd: Command) => {
     const options = cmd.optsWithGlobals<Parameters<typeof manageCommand>[1]>();
+    if (cmd.getOptionValueSource('lockWait') === 'cli') options.lockWait = cmd.getOptionValue('lockWait');
     if (options.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
     process.exitCode = await manageCommand(cmd.name(), options, run.signal);
   });
@@ -112,6 +149,7 @@ manage(program.command('login').description('Sign in to your university account'
   .option('--browser', 'use Playwright as a fallback')
   .option('--headed', 'show the browser'));
 manage(program.command('logout').description('Clear local session cookies')
+  .addOption(lockWaitOption())
   .option('--forget', 'also remove saved credentials'));
 manage(program.command('status').description('Check your session and show local paths'));
 manage(program.command('quota').description('Show remaining daily and weekly quota'));
@@ -121,16 +159,23 @@ manage(program.command('doctor').description('Check local setup and site compati
   .option('--rediscover', 'force rediscovery of server functions'));
 
 const config = program.command('config').description('Get, set or list user preferences')
+  .enablePositionalOptions(false)
   .hook('preAction', (_config, command) => {
     if (command.optsWithGlobals().streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
   });
-const configJson = () => program.opts<{ json?: boolean }>().json === true;
+const configJson = () => config.optsWithGlobals<{ json?: boolean }>().json === true;
 config.command('get <key>').description('Read a dot-path value')
   .action(async (key: string) => { process.exitCode = await configCommand('get', configJson(), key); });
 config.command('set <key> <value>').description('Set a dot-path value, accepting JSON or a string')
   .action(async (key: string, value: string) => { process.exitCode = await configCommand('set', configJson(), key, value); });
 config.command('list').description('Print the effective config')
   .action(async () => { process.exitCode = await configCommand('list', configJson()); });
+
+// Positional parsing leaves options after the verb to that command. Keep output flags
+// available there too, with their help coming from the global options only.
+for (const command of program.commands) {
+  for (const [flags, description] of outputFlags) command.addOption(new Option(flags, description).hideHelp());
+}
 
 const args = process.argv.slice(2);
 try {
@@ -143,9 +188,15 @@ try {
     const output = new Output({
       json: flags.includes('--json'), streamJson: flags.includes('--stream-json'), quiet: flags.includes('--quiet'),
     });
-    const error = cause instanceof CommanderError ? new KaiError('USAGE', cause.message.replace(/^error: /, ''))
+    let error = cause instanceof CommanderError ? new KaiError('USAGE', cause.message.replace(/^error: /, ''))
       : failure(cause, run.signal);
     const command = program.args[0] ?? flags.find(arg => arg === 'ask' || arg === 'review');
+    // An unknown option can echo user input before list or show creates its HTTP client.
+    if (cause instanceof CommanderError && (command === 'list' || command === 'show')) {
+      const session = new SessionStore(paths().session);
+      await session.load(false).catch(() => {});
+      error = new KaiError(error.code, new Http(session, run.signal).redact(error.message));
+    }
     if (command === 'ask' || command === 'review') {
       const result = emptyResult(command === 'review');
       result.error = { code: error.code, message: error.message };

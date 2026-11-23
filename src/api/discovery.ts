@@ -11,21 +11,42 @@ export type Kind = typeof kinds[number];
 type ThreadKind = typeof threadKinds[number];
 type Fns = Partial<Record<Kind | ThreadKind, string>>;
 type Cache = {
-  bundle: string; discoveredAt: number; checkedAt: number; fns: Fns; candidates?: string[]; threadProbed?: true;
+  bundle: string; discoveredAt: number; checkedAt: number; fns: Fns; candidates?: string[];
+  threadProbed?: true; threadProbeVersion?: number;
 };
-type ThreadProbe = { empty: boolean; exhausted: boolean; singleList: boolean };
+type ThreadProbe = { empty: boolean; exhausted: boolean; singleList: boolean; failed: boolean };
+type DiscoveryOptions = { recover: boolean };
+const threadProbeVersion = 2;
 const hash = /^[0-9a-f]{64}$/;
 const maxCrawlDepth = 4;
 const asset = /^\/assets\/(?:[\w.-]+\/)*[\w.-]+\.js$/;
 const searchUnavailable = 'Chat search is unavailable on this site version.';
 
+function probeThread(value: unknown): value is { id: string; title: string; updatedAt: number } {
+  const item = readObject(value);
+  return typeof item?.id === 'string' && typeof item.title === 'string' && typeof item.updatedAt === 'number';
+}
+
 function probePage(value: unknown) {
   const result = readObject(value);
   if (!Array.isArray(result?.page) || typeof result.isDone !== 'boolean' ||
       typeof result.continueCursor !== 'string') return;
-  const page = result.page.map(readObject);
-  if (page.every(item => typeof item?.id === 'string' && typeof item.title === 'string' &&
-      typeof item.updatedAt === 'number')) return { page, isDone: result.isDone };
+  if (result.page.every(probeThread)) return { page: result.page, isDone: result.isDone };
+}
+
+function searchWord(page: NonNullable<ReturnType<typeof probePage>>['page']) {
+  for (const thread of page) {
+    let longest = '';
+    let longestLength = 0;
+    for (const word of thread.title.match(/\p{L}{3,}/gu) ?? []) {
+      const length = [...word].length;
+      if (length > longestLength) {
+        longest = word;
+        longestLength = length;
+      }
+    }
+    if (longest) return longest;
+  }
 }
 
 export function classify(value: unknown): Kind | undefined {
@@ -88,7 +109,8 @@ export async function getCachedEndpoints(path: string): Promise<Cache | undefine
     if (valid.quota && valid.estimates) return {
       bundle: data.bundle, discoveredAt: data.discoveredAt, checkedAt: data.checkedAt, fns: valid,
       ...(Array.isArray(candidates) && candidates.every(id => typeof id === 'string' && hash.test(id))
-        ? { candidates: [...new Set<string>(candidates)], ...(data.threadProbed === true ? { threadProbed: true } : {}) }
+        ? { candidates: [...new Set<string>(candidates)], ...(data.threadProbed === true ? { threadProbed: true } : {}),
+          ...(typeof data.threadProbeVersion === 'number' ? { threadProbeVersion: data.threadProbeVersion } : {}) }
         : {}),
     };
   } catch (error) {
@@ -105,8 +127,8 @@ export class Discovery {
   constructor(private readonly path: string, private readonly http: Http,
     private readonly warn: (message: string) => void = () => {}) {}
 
-  async endpoints(force = false) {
-    if (force || !this.cache) this.cache = this.discover(force);
+  async endpoints(force = false, { recover }: DiscoveryOptions = { recover: true }) {
+    if (force || !this.cache) this.cache = this.discover(force, { recover });
     const cache = await this.cache;
     for (const kind of ['economy', 'settings'] as const) {
       if (!cache.fns[kind] && !this.warned.has(kind)) {
@@ -117,20 +139,13 @@ export class Discovery {
     return cache;
   }
 
-  private async read(path: string) {
-    const response = await this.http.request(path);
+  private readAsset(path: string, required: true, recover: boolean): Promise<string>;
+  private readAsset(path: string, required: boolean, recover: boolean): Promise<string | undefined>;
+  private async readAsset(path: string, required: boolean, recover: boolean) {
+    const response = await this.http.request(path, { recover: recover ? undefined : false });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new KaiError('SITE_CHANGED', 'Unable to load the site bundle (HTTP ' + response.status + ').');
-    }
-    return this.http.text(response);
-  }
-
-  /** Like read(), but a missing non-required asset returns undefined instead of failing discovery. */
-  private async readAsset(path: string, required: boolean) {
-    const response = await this.http.request(path);
-    if (!response.ok) {
-      await response.body?.cancel();
+      if (response.status === 401) throw authRequired();
       if (!required && (response.status === 404 || response.status === 410)) return undefined;
       throw new KaiError('SITE_CHANGED', 'Unable to load the site bundle (HTTP ' + response.status + ').');
     }
@@ -147,7 +162,17 @@ export class Discovery {
 
   private async readResult(response: Response) {
     if (!response.ok) {
-      await response.body?.cancel();
+      if (response.status === 500) {
+        let body: Record<string, unknown> | undefined;
+        try {
+          body = readObject(await this.http.json(response));
+        } catch (error) {
+          if (!(error instanceof KaiError) || error.code !== 'SITE_CHANGED') throw error;
+        }
+        if (body?.status === 500 && body.unhandled === true && body.message === 'HTTPError') {
+          throw new KaiError('SITE_CHANGED', 'Server function was not found.');
+        }
+      } else await response.body?.cancel();
       if (response.status === 404) throw new KaiError('SITE_CHANGED', 'Server function was not found.');
       throw new KaiError('API_ERROR', 'Server function failed (HTTP ' + response.status + ').');
     }
@@ -182,11 +207,11 @@ export class Discovery {
     return unauthorized;
   }
 
-  private async discover(force: boolean): Promise<Cache> {
+  private async discover(force: boolean, { recover }: DiscoveryOptions): Promise<Cache> {
     const saved = await getCachedEndpoints(this.path);
     const now = Date.now();
     if (!force && saved && saved.checkedAt <= now && now - saved.checkedAt < 3_600_000) return saved;
-    const main = mainBundle(await this.read('/chat'));
+    const main = mainBundle(await this.readAsset('/chat', true, recover));
     const bundle = main.slice('/assets/'.length);
     if (!force && saved?.bundle === bundle) {
       const cache = { ...saved, checkedAt: now };
@@ -209,7 +234,7 @@ export class Discovery {
       const found = new Set<string>();
       for (const path of frontier) visited.add(path);
       await limited(frontier, async path => {
-        const js = await this.readAsset(path, path === main);
+        const js = await this.readAsset(path, path === main, recover);
         if (js === undefined) return;
         for (const id of getCandidates(js)) found.add(id);
         for (const ref of references(js, path)) if (!visited.has(ref)) next.add(ref);
@@ -220,7 +245,7 @@ export class Discovery {
       if (depth >= 1 && fns.quota && fns.estimates) break;
       frontier = [...next];
     }
-    if ((!fns.quota || !fns.estimates) && unauthorized.length) {
+    if (recover && (!fns.quota || !fns.estimates) && unauthorized.length) {
       await this.http.recoverSession();
       unauthorized = await this.probeCandidates(unauthorized, fns, classified);
     }
@@ -233,42 +258,48 @@ export class Discovery {
     return cache;
   }
 
-  private repair(cache: Cache) {
+  private repair(cache: Cache, options: DiscoveryOptions = { recover: true }) {
     let repair = this.repairs.get(cache);
     if (!repair) {
       // Stale calls from the same bundle share a full pass, including a legacy-cache upgrade.
-      repair = this.endpoints().then(current => current === cache ? this.endpoints(true) : current);
+      repair = this.endpoints(false, options).then(current => current === cache ? this.endpoints(true, options) : current);
       this.repairs.set(cache, repair);
     }
     return repair;
   }
 
-  private async argumentProbe(id: string, args: unknown) {
+  private async argumentProbe(id: string, args: unknown, failed: () => void) {
     try {
-      return await this.readResult(await this.serverFn(id, args, AbortSignal.timeout(10_000), false));
+      const response = await this.serverFn(id, args, AbortSignal.timeout(10_000), false);
+      if (response.status === 401 || response.status === 403) failed();
+      return await this.readResult(response);
     } catch (error) {
       if (error instanceof KaiError && error.code === 'INTERRUPTED') throw error;
+      if (error instanceof KaiError && error.code === 'NETWORK') failed();
       // A wrong argument, missing permission or failed probe cannot identify this candidate.
       return undefined;
     }
   }
 
   private async probeThreadKinds(cache: Cache): Promise<ThreadProbe> {
-    const ids = cache.candidates ?? [];
+    const fns = { ...cache.fns };
+    const known = new Set(Object.values(fns));
+    const ids = (cache.candidates ?? []).filter(id => !known.has(id) || id === fns.threadList);
+    let failed = false;
+    const probe = (id: string, args: unknown) => this.argumentProbe(id, args, () => { failed = true; });
     const pages = new Map<string, NonNullable<ReturnType<typeof probePage>>>();
     await limited(ids, async id => {
-      const result = probePage(await this.argumentProbe(id, { numItems: 2 }));
+      const result = probePage(await probe(id, { numItems: 2 }));
       if (result) pages.set(id, result);
     });
     // Use candidate order, so timing differences do not decide which chat or function wins.
     const pageIds = ids.filter(id => pages.has(id));
     const threadId = pageIds.map(id => pages.get(id)?.page[0]?.id).find(id => typeof id === 'string');
-    const fns = { ...cache.fns };
+    const matches = new Map<string, ThreadKind>();
     if (threadId !== undefined) {
-      const matches = new Map<string, ThreadKind>();
-      const remaining = ids.filter(id => !pages.has(id));
+      const remaining = ids.filter(id => !known.has(id) && !pages.has(id));
       await limited(remaining, async id => {
-        const value = await this.argumentProbe(id, { threadId });
+        const value = await probe(id, { threadId });
         const obj = readObject(value);
         if (obj?.id === threadId && typeof obj.title === 'string') matches.set(id, 'thread');
         if (!Array.isArray(value) || !value.length) return;
@@ -285,29 +316,47 @@ export class Discovery {
     const singleList = pageIds.length === 1;
     if (singleList) fns.threadList ??= pageIds[0];
     else {
-      const matches = new Map<string, ThreadKind>();
       await limited(pageIds, async id => {
-        const result = probePage(await this.argumentProbe(id, { query: 'kai-no-such-chat-7f3a9c', numItems: 2 }));
+        const result = probePage(await probe(id, { query: 'kai-no-such-chat-7f3a9c', numItems: 2 }));
         if (result) matches.set(id, result.page.length ? 'threadList' : 'threadSearch');
       });
       // A list and a search both return an empty page on an empty account. Cache search only
       // if a list endpoint could be distinguished by its nonempty result.
       fns.threadList ??= pageIds.find(id => matches.get(id) === 'threadList');
-      if (fns.threadList) fns.threadSearch ??= pageIds.find(id => matches.get(id) === 'threadSearch' && id !== fns.threadList);
+      if (fns.threadList && threadId !== undefined) {
+        fns.threadSearch ??= pageIds.find(id => matches.get(id) === 'threadSearch' && id !== fns.threadList);
+      }
+    }
+    // A search that requires query won't have returned a page in the first round.
+    const list = fns.threadList ? pages.get(fns.threadList) : undefined;
+    const query = list && searchWord(list.page);
+    if (!fns.threadSearch && query) {
+      const remaining = ids.filter(id => !known.has(id) && id !== fns.threadList && !matches.has(id));
+      const hits = new Set<string>();
+      const needle = query.toLowerCase();
+      await limited(remaining, async id => {
+        const result = probePage(await probe(id, { query, numItems: 2 }));
+        if (result?.page.length && result.page.every(item => item.title.toLowerCase().includes(needle))) {
+          hits.add(id);
+        }
+      });
+      const found = remaining.find(id => hits.has(id));
+      if (found) fns.threadSearch = found;
     }
     const empty = pageIds.length > 0 && threadId === undefined;
     const exhausted = empty && [...pages.values()].every(result => result.isDone);
     // An empty account supplies no thread ID for probing messages. A future invocation can try
     // again after the user starts a chat, while this invocation shares the probe result.
-    const updated: Cache = { ...cache, fns, ...(empty ? {} : { threadProbed: true }) };
+    const updated: Cache = { ...cache, fns, threadProbeVersion, threadProbed: failed || empty ? undefined : true };
     if (await this.cache === cache) await writeAtomic(this.path, JSON.stringify(updated));
     Object.assign(cache, updated);
-    return { empty, exhausted, singleList };
+    return { empty, exhausted, singleList, failed };
   }
 
   private async threadEndpoint(cache: Cache, kind: ThreadKind): Promise<string | null> {
     let probe: ThreadProbe | undefined;
-    if (!cache.fns[kind] && !cache.threadProbed) {
+    const outdated = cache.threadProbed && (cache.threadProbeVersion ?? 0) < threadProbeVersion;
+    if (outdated || (!cache.fns[kind] && !cache.threadProbed)) {
       let pending = this.threadProbes.get(cache);
       if (!pending) {
         pending = this.probeThreadKinds(cache);
@@ -315,13 +364,17 @@ export class Discovery {
       }
       probe = await pending;
     }
-    if (probe?.singleList && !cache.fns.threadSearch && kind !== 'threadSearch' && !this.warned.has('threadSearch')) {
+    if (probe?.singleList && !probe.failed && !probe.exhausted && !cache.fns.threadSearch &&
+        kind !== 'threadSearch' && !this.warned.has('threadSearch')) {
       this.warned.add('threadSearch');
       this.warn(searchUnavailable);
     }
     const id = cache.fns[kind];
     if (id) return id;
-    if (kind === 'threadSearch') throw new KaiError('API_ERROR', searchUnavailable);
+    if (kind === 'threadSearch') {
+      if (probe?.exhausted) return null;
+      throw new KaiError('API_ERROR', searchUnavailable);
+    }
     if (probe?.empty && (kind === 'thread' || kind === 'messages')) {
       throw new KaiError('API_ERROR', 'No chats yet; start one first.');
     }
@@ -331,8 +384,9 @@ export class Discovery {
   }
 
   async callThread<T>(kind: ThreadKind, args: unknown, valid: (value: unknown) => value is T): Promise<T> {
-    let initial = await this.endpoints();
-    if (!initial.candidates) initial = await this.repair(initial);
+    const options = { recover: false };
+    let initial = await this.endpoints(false, options);
+    if (!initial.candidates) initial = await this.repair(initial, options);
     const id = await this.threadEndpoint(initial, kind);
     const call = async (id: string | null) => {
       const value = id === null ? { page: [], isDone: true, continueCursor: '' }
@@ -344,7 +398,7 @@ export class Discovery {
       return await call(id);
     } catch (error) {
       if (!(error instanceof KaiError) || error.code !== 'SITE_CHANGED') throw error;
-      return call(await this.threadEndpoint(await this.repair(initial), kind));
+      return call(await this.threadEndpoint(await this.repair(initial, options), kind));
     }
   }
 

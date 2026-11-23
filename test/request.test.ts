@@ -1,10 +1,11 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fromJSON, toJSON } from 'seroval';
 import { afterEach, expect, test, vi } from 'vitest';
 import { decodeServerFn } from '../src/api/seroval.js';
-import type { Thread } from '../src/api/threads.js';
-import { SITE, SessionStore } from '../src/auth/cookies.js';
+import type { Message, Thread } from '../src/api/threads.js';
+import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
 import { budgetGuard, runRequest, setTerminalCheck, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
 import { emptyResult, Output } from '../src/output.js';
 import { paths } from '../src/paths.js';
@@ -279,6 +280,118 @@ test('a failed messages lookup warns once and does not change the ask result', a
   expect(response.events[0]).toMatchObject({ ok: true, usage: null, cost: { dailyPct: 1.2, combinedPct: 0.2 } });
   expect(response.stderr.filter(line => line.includes('Could not read the exact cost:'))).toHaveLength(1);
   expect(response.stderr.join('')).toContain('HTTP 500');
+});
+
+test('ask reads exact usage through the proposed assistant ID without a stream message ID', async () => {
+  const { chats, fetcher } = await setup(sse({ type: 'start' }, { type: 'data-threadid', data: fixtureThread },
+    { type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const { result: messages } = decodeServerFn(JSON.parse(await fixture('serverfn-thread-messages-tools.json'))) as { result: Message[] };
+  const assistant = messages.find(message => message.role === 'assistant')!;
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((input, init) => {
+    if (new URL(String(input)).pathname !== '/_serverFn/' + messagesId) return transport(input, init);
+    const { proposedNewAssistantId } = chats[0] as { proposedNewAssistantId: string };
+    // An older message can only match by ID, so the timestamp fallback cannot make this pass.
+    return Promise.resolve(Response.json(toJSON({ result: [{ ...assistant,
+      messageId: proposedNewAssistantId, createdAt: 1,
+    }] }).t));
+  });
+  const response = await capture(() => runRequest(shared, ask, ['input'], signal()));
+  expect(response.exit).toBe(0);
+  expect(response.events[0]).toMatchObject({ ok: true, usage: { usdMicros: 2134 } });
+});
+
+test('ask --thread keeps one password submission when logout clears the verified session during lock wait', async () => {
+  const { storage, fetcher, chats } = await setup('');
+  const signalForRun = signal();
+  const release = await takeLock(storage.lock, 0, signalForRun, error => { throw error; });
+  let released = false;
+  const logout = new SessionStore(storage.session, undefined, storage.lock);
+  const originalEpoch = JSON.parse(await readFile(storage.session, 'utf8')).epoch;
+  let verifiedEpoch: string | undefined;
+  vi.mocked(delay).mockImplementationOnce(async () => {
+    verifiedEpoch = JSON.parse(await readFile(storage.session, 'utf8')).epoch;
+    await logout.clear();
+    await release();
+    released = true;
+  });
+  vi.stubEnv('KAI_USERNAME', 'fixture-user');
+  vi.stubEnv('KAI_PASSWORD', 'fixture-password');
+  const form = await fixture('keycloak-login-excerpt.html');
+  const { result } = decodeServerFn(JSON.parse(await fixture('serverfn-thread-list.json'))) as { result: { page: Thread[] } };
+  const thread = result.page.find(thread => thread.id === fixtureThread)!;
+  const token = 'header.' + Buffer.from(JSON.stringify({ exp: Date.now() / 1000 + 10_000 })).toString('base64url') + '.signature';
+  const transport = fetcher.getMockImplementation()!;
+  let passwordPosts = 0;
+  let verified = false;
+  fetcher.mockImplementation(async (input, init) => {
+    const { pathname } = new URL(String(input));
+    if (pathname === '/_serverFn/' + threadId) {
+      if (!new Headers(init?.headers).get('cookie')?.includes('session=signed-in')) {
+        return new Response(null, { status: 401 });
+      }
+      verified = true;
+      return Response.json(toJSON({ result: thread }).t);
+    }
+    if (pathname === '/api/auth/sign-in/sso') return Response.json({ url: SSO + '/form' });
+    if (pathname === '/form') return new Response(form);
+    if (pathname.startsWith('/realms/kmitl/login-actions/')) {
+      passwordPosts++;
+      expect(init?.method).toBe('POST');
+      return new Response(null, { status: 302, headers: { location: SITE + '/callback' } });
+    }
+    if (pathname === '/callback') return new Response('', { headers: { 'set-cookie': 'session=signed-in; Secure; Path=/' } });
+    if (pathname === '/api/auth/get-session') return Response.json({ user: {}, session: { expiresAt: '2026-11-30' } });
+    if (pathname === '/api/auth/token') return Response.json({ token });
+    return transport(input, init);
+  });
+  try {
+    const response = await capture(() => runRequest({ ...shared, lockWait: 2 }, { ...ask, thread: fixtureThread }, ['input'], signalForRun));
+    expect(verified).toBe(true);
+    expect(released).toBe(true);
+    expect(verifiedEpoch).toEqual(expect.any(String));
+    expect(verifiedEpoch).not.toBe(originalEpoch);
+    expect(passwordPosts).toBe(1);
+    expect(response.exit).toBe(2);
+    expect(response.events[0]).toMatchObject({ error: { code: 'AUTH_REQUIRED' } });
+    expect(chats).toEqual([]);
+  } finally {
+    if (!released) await release();
+    vi.mocked(delay).mockReset().mockResolvedValue(undefined);
+  }
+});
+
+test('ask --thread re-verifies the resolved ID after the session is replaced while waiting', async () => {
+  const { storage, fetcher, chats } = await setup('');
+  const signalForRun = signal();
+  const release = await takeLock(storage.lock, 0, signalForRun, error => { throw error; });
+  let released = false;
+  vi.mocked(delay).mockImplementationOnce(async () => {
+    const previous = JSON.parse(await readFile(storage.session, 'utf8'));
+    await writeFile(storage.session, JSON.stringify({ ...previous, epoch: 'replacement-session' }));
+    await release();
+    released = true;
+  });
+  const { result } = decodeServerFn(JSON.parse(await fixture('serverfn-thread-list.json'))) as { result: { page: Thread[] } };
+  const thread = result.page.find(thread => thread.id === fixtureThread)!;
+  const transport = fetcher.getMockImplementation()!;
+  const underLock: boolean[] = [];
+  fetcher.mockImplementation(async (input, init) => {
+    const { pathname } = new URL(String(input));
+    if (pathname !== '/_serverFn/' + threadId) return transport(input, init);
+    underLock.push(released);
+    return Response.json(toJSON({ result: released ? null : thread }).t);
+  });
+  try {
+    const response = await capture(() => runRequest({ ...shared, lockWait: 2 }, { ...ask, thread: fixtureThread }, ['input'], signalForRun));
+    expect(underLock).toEqual([false, true]);
+    expect(response.exit).toBe(1);
+    expect(response.events[0]).toMatchObject({ error: { code: 'USAGE', message: "No such chat (or it isn't yours): " + fixtureThread } });
+    expect(chats).toEqual([]);
+  } finally {
+    if (!released) await release();
+    vi.mocked(delay).mockReset().mockResolvedValue(undefined);
+  }
 });
 
 test('an unknown ask reference returns usage before taking the lock or sending anything', async () => {

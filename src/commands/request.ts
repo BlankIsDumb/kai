@@ -178,28 +178,28 @@ export async function runRequest(
     chars = prompt.length;
     inputGuard(prompt, shared.maxInput, !!review);
 
-    const openSession = () => new Auth(storage, config, keychain, signal, warn);
-    let discovery: Discovery | undefined;
+    auth = new Auth(storage, config, keychain, signal, warn);
+    const http = auth.http;
+    const discovery = new Discovery(storage.endpoints, http, warn);
+    const threads = new Threads(discovery);
+    const refs = new ChatReferences(threads, storage.listCache, text => http.redact(text));
+    let verifiedEpoch: typeof auth.store.loadedEpoch;
     if (!review && options.thread !== undefined) {
-      parseChatRef(options.thread);
-      const session = openSession();
-      auth = session;
-      await session.ensure();
-      discovery = new Discovery(storage.endpoints, session.http, warn);
-      const refs = new ChatReferences(new Threads(discovery), storage.listCache, text => session.http.redact(text));
+      await auth.load();
+      parseChatRef(options.thread, text => http.redact(text));
+      await auth.ensure();
       result.threadId = (await refs.resolveChat(options.thread)).id;
+      verifiedEpoch = auth.store.loadedEpoch;
     }
     if (shared.lock) {
       release = await takeLock(storage.lock, shared.lockWait, signal, error => lockLost.abort(error));
-      // Logout can run while we wait. Load the session again under the lock before sending chat.
-      auth = undefined;
-      discovery = undefined;
+      // Reload under the lock in case another command changed the session, keeping this
+      // command's password budget and known secrets in the same Auth and Http instances.
+      if (result.threadId !== null) await auth.reload();
     }
-    auth ??= openSession();
-    await auth.ensure();
-    discovery ??= new Discovery(storage.endpoints, auth.http, warn);
+    if (shared.lock || result.threadId === null) await auth.ensure();
+    if (result.threadId !== null && verifiedEpoch !== auth.store.loadedEpoch) await refs.verifyThread(result.threadId);
     const data = new SiteData(discovery);
-    const threads = new Threads(discovery);
     const [quota, estimates, economy, history] = await allSettledOrThrow([
       data.quota(), data.estimates(), data.economy(), readHistory(storage.history),
     ] as const);

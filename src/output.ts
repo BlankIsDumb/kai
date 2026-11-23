@@ -38,13 +38,18 @@ function diagnostic(line: string) {
 }
 
 export class Output {
+  private needsNewline = false;
+
   constructor(readonly options: OutputOptions) {}
 
   private get human() { return !this.options.json && !this.options.streamJson; }
 
   event(event: StreamEvent) {
     if (this.options.streamJson && !this.options.json) json(event);
-    if (this.human && event.type === 'text') process.stdout.write(event.delta);
+    if (this.human && event.type === 'text' && event.delta) {
+      process.stdout.write(event.delta);
+      this.needsNewline = !event.delta.endsWith('\n');
+    }
     if (this.options.quiet) return;
     if (event.type === 'warning') diagnostic('kai: ' + event.message);
     if (this.human && event.type === 'tool') {
@@ -57,6 +62,10 @@ export class Output {
   finish(result: RequestResult) {
     if (this.options.json) json(result);
     else if (this.options.streamJson) json({ type: 'result', ...result });
+    else if (this.needsNewline) {
+      process.stdout.write('\n');
+      this.needsNewline = false;
+    }
     if (!this.options.quiet) {
       if (this.human && (result.text || result.finishReason)) {
         const cost = result.cost ? result.cost.dailyPct + '% day / ' + result.cost.combinedPct + '% week' : 'n/a';
@@ -75,4 +84,3 @@ export class Output {
     if (!this.options.quiet) diagnostic('kai: ' + error.message);
   }
 }
-

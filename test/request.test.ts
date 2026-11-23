@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { SITE, SessionStore } from '../src/auth/cookies.js';
 import { runRequest, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
+import { emptyResult, Output } from '../src/output.js';
 import { paths } from '../src/paths.js';
 import { takeLock } from '../src/util/lock.js';
 
@@ -119,8 +120,51 @@ test('streams a truncated ask, pulls the last safe version and records only requ
   expect(downloads).toEqual(['last']);
   expect(chats).toHaveLength(1);
   const log = await readFile(storage.history, 'utf8');
-  expect(JSON.parse(log)).toMatchObject({ cmd: 'ask', errorCode: 'TRUNCATED', promptChars: 14 });
+  expect(JSON.parse(log)).toMatchObject({ cmd: 'ask', errorCode: 'TRUNCATED', promptChars: 14, swapped: true });
   expect(log).not.toMatch(/fixture-(?:prompt|response|session)/);
+});
+
+test('pulls distinct case variants and retains the last occurrence in stream order', async () => {
+  const calls = [['Readme.txt', 'earlier'], ['README.txt', 'upper'], ['Readme.txt', 'latest']] as const;
+  const events = calls.flatMap(([path, versionId]) => [
+    { type: 'tool-input-available', toolCallId: versionId, toolName: 'write_file', input: { path } },
+    { type: 'tool-output-available', toolCallId: versionId, output: { path, versionId } },
+  ]);
+  const { storage, downloads } = await setup(sse(...events, { type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const pull = join(storage.data, 'downloads');
+  const response = await capture(() => runRequest(shared, { ...ask, pull }, ['input'], signal()));
+  expect(response.exit).toBe(0);
+  expect(downloads).toEqual(['upper', 'latest']);
+  expect(response.events[0].pulled.map(({ path }: { path: string }) => path)).toEqual(['README.txt', 'Readme.txt']);
+});
+
+test('allowed Economy Mode requests are marked swapped even when the displayed model matches', async () => {
+  const { storage } = await setup(sse(
+    { type: 'data-modelname', data: 'GPT 6.1 Sol' }, { type: 'finish', finishReason: 'stop' }, '[DONE]',
+  ), true);
+  const response = await capture(() => runRequest(shared, { ...ask, allowSwap: true }, ['input'], signal()));
+  expect(response.exit).toBe(0);
+  expect(JSON.parse(await readFile(storage.history, 'utf8'))).toMatchObject({ ok: true, swapped: true });
+});
+
+test.each([
+  { deltas: ['hello', ''], quiet: false, chunks: ['hello', '\n'] },
+  { deltas: ['hello\n', ''], quiet: false, chunks: ['hello\n'] },
+  { deltas: ['hello'], quiet: true, chunks: ['hello', '\n'] },
+  { deltas: [''], quiet: false, chunks: [] },
+])('human output terminates the last nonempty delta before the footer ($deltas, quiet=$quiet)', ({ deltas, quiet, chunks }) => {
+  const writes: string[] = [];
+  const out = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { writes.push(String(chunk)); return true; });
+  const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => { writes.push('footer'); return true; });
+  try {
+    const output = new Output({ quiet });
+    for (const delta of deltas) output.event({ type: 'text', delta });
+    output.finish({ ...emptyResult(), finishReason: 'stop' });
+  } finally {
+    out.mockRestore();
+    err.mockRestore();
+  }
+  expect(writes).toEqual(quiet ? chunks : [...chunks, 'footer']);
 });
 
 test('returns structured budget and Economy Mode failures without sending chat', async () => {
@@ -179,4 +223,3 @@ test('uses the reviewer profile, writes a report and maps the verdict to exit 10
   expect(await readFile(out, 'utf8')).toContain('- Verdict: FAIL\n- Truncated: false\n\n' + reviewText);
   expect(JSON.parse(await readFile(storage.history, 'utf8'))).toMatchObject({ cmd: 'review', errorCode: 'REVIEW_FAIL' });
 });
-

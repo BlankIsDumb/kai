@@ -22,8 +22,9 @@ export async function pullFiles(
       warn('Skipped unsafe workspace path: ' + JSON.stringify(output.path));
       continue;
     }
-    const key = process.platform === 'win32' || process.platform === 'darwin' ? path.path.toLowerCase() : path.path;
-    versions.set(key, { path, version: output.versionId });
+    // Keep each exact path's last version in stream order, including case aliases on disk.
+    versions.delete(path.path);
+    versions.set(path.path, { path, version: output.versionId });
   }
   for (const { path, version } of versions.values()) {
     if (!await checkPullPath(root, path)) {
@@ -44,4 +45,3 @@ export async function pullFiles(
     onWrite({ path: path.path, bytes: content.byteLength });
   }
 }
-

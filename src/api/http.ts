@@ -1,7 +1,10 @@
-import { allowedUrl, SessionStore, SITE } from '../auth/cookies.js';
+import { readFileSync } from 'node:fs';
+import { allowedUrl, SessionStore, SITE, SSO } from '../auth/cookies.js';
 import { authRequired, KaiError, readObject } from '../errors.js';
 
-type RequestOptions = RequestInit & { bearer?: boolean; chat?: boolean };
+type RequestOptions = RequestInit & { bearer?: boolean; chat?: boolean; recover?: false };
+const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
+const userAgent = `kai-cli/${version} (node ${process.version}; ${process.platform})`;
 
 export class Http {
   private secrets = new Set<string>();
@@ -51,6 +54,14 @@ export class Http {
     if (!allowedUrl(url)) throw new KaiError('SITE_CHANGED', 'The site returned an unexpected destination.');
     const signal = this.signal(init.signal ?? undefined);
     const headers = new Headers(init.headers);
+    const method = (init.method ?? 'GET').toUpperCase();
+    headers.set('user-agent', userAgent);
+    if (method !== 'GET' && url.origin === SITE) {
+      if (!headers.has('origin')) headers.set('origin', SITE);
+      if (!headers.has('referer')) headers.set('referer', SITE + '/chat');
+    } else if (method === 'POST' && url.origin === SSO && !headers.has('origin')) {
+      headers.set('origin', SSO);
+    }
     const cookies = await this.session.jar.getCookies(url.href);
     for (const cookie of cookies) this.hide(cookie.value);
     if (cookies.length) headers.set('cookie', cookies.map(cookie => cookie.cookieString()).join('; '));
@@ -103,8 +114,30 @@ export class Http {
     }
   }
 
+  async recoverSession(signal = this.runSignal, refreshToken = true) {
+    const recover = this.recover;
+    if (!recover) throw authRequired();
+    if (signal.aborted || this.runSignal.aborted) throw this.network(signal);
+    // The shortest request deadline only limits that caller's wait. Recovery belongs to the command.
+    if (!this.recovery) {
+      const recoverySignal = AbortSignal.any([this.runSignal, AbortSignal.timeout(60_000)]);
+      this.recovery = Promise.resolve().then(() => recover(recoverySignal, refreshToken)).then(() => {
+        this.generation++;
+      }).finally(() => {
+        this.recovery = undefined;
+      });
+    }
+    let abort!: () => void;
+    const canceled = new Promise<never>((_resolve, reject) => {
+      abort = () => reject(this.network(signal));
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    try { await Promise.race([this.recovery, canceled]); }
+    finally { signal.removeEventListener('abort', abort); }
+  }
+
   async request(path: string, options: RequestOptions = {}): Promise<Response> {
-    const { bearer, chat, ...init } = options;
+    const { bearer, chat, recover, ...init } = options;
     const url = new URL(path, SITE);
     if (url.origin !== SITE) throw new KaiError('INTERNAL', 'Invalid API destination.');
     const signal = this.signal(init.signal ?? undefined);
@@ -125,16 +158,13 @@ export class Http {
 
     const generation = this.generation;
     let response = await send();
+    if (recover === false && response.status === 401) return response;
     let result = await check(response);
     if (result.unauthorized) {
-      if (!this.recover) throw authRequired();
+      if (recover === false) throw authRequired();
       // Concurrent quota/estimates/economy 401s share one login. Late 401s reuse the refreshed session.
       if (generation === this.generation) {
-        this.recovery ??= this.recover(signal, url.pathname !== '/api/auth/token').then(() => {
-          this.generation++;
-          this.recovery = undefined;
-        });
-        await this.recovery;
+        await this.recoverSession(signal, url.pathname !== '/api/auth/token');
       }
       response = await send();
       result = await check(response);
@@ -147,4 +177,3 @@ export class Http {
     return response;
   }
 }
-

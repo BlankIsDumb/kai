@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { KaiError, readObject } from '../errors.js';
+import { authRequired, KaiError, readObject } from '../errors.js';
 import { isMissing, writeAtomic } from '../paths.js';
 import { SITE } from '../auth/cookies.js';
 import { Http } from './http.js';
@@ -103,12 +103,15 @@ export class Discovery {
     return this.http.text(response);
   }
 
-  private async probe(id: string, args?: unknown, signal?: AbortSignal) {
+  private serverFn(id: string, args?: unknown, signal?: AbortSignal, recover?: false) {
     if (!hash.test(id)) throw new KaiError('SITE_CHANGED', 'Invalid server-function identifier.');
     const suffix = args === undefined ? '' : '?' + new URLSearchParams({ payload: JSON.stringify(encodePayload({ data: args })) });
-    const response = await this.http.request('/_serverFn/' + id + suffix, {
-      headers: { 'x-tsr-serverFn': 'true', accept: 'application/json' }, signal,
+    return this.http.request('/_serverFn/' + id + suffix, {
+      headers: { 'x-tsr-serverFn': 'true', accept: 'application/json' }, signal, recover,
     });
+  }
+
+  private async readResult(response: Response) {
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 404) throw new KaiError('SITE_CHANGED', 'Server function was not found.');
@@ -119,6 +122,27 @@ export class Discovery {
       throw new KaiError('SITE_CHANGED', 'Invalid server-function result.');
     }
     return data.result;
+  }
+
+  private async probeCandidates(ids: string[], fns: Fns) {
+    const unauthorized: string[] = [];
+    await limited(ids, async id => {
+      try {
+        const response = await this.serverFn(id, undefined, AbortSignal.timeout(10_000), false);
+        if (response.status === 401 || response.status === 403) {
+          if (response.status === 401) unauthorized.push(id);
+          await response.body?.cancel();
+          return;
+        }
+        const kind = classify(await this.readResult(response));
+        // Pick the same ID regardless of which parallel probe finishes first.
+        if (kind && (!fns[kind] || id < fns[kind])) fns[kind] = id;
+      } catch (error) {
+        if (error instanceof KaiError && error.code === 'INTERRUPTED') throw error;
+        // A GET candidate may require arguments or have a higher privilege requirement.
+      }
+    });
+    return unauthorized;
   }
 
   private async discover(force: boolean): Promise<Cache> {
@@ -146,19 +170,14 @@ export class Discovery {
         for (const ref of references(js, path)) if (!visited.has(ref)) pending.add(ref);
       });
     }
-    const matches = new Map<string, Kind>();
-    await limited(Array.from(candidates), async id => {
-      try {
-        const kind = classify(await this.probe(id, undefined, AbortSignal.timeout(10_000)));
-        if (kind) matches.set(id, kind);
-      } catch (error) {
-        if (error instanceof KaiError && error.code === 'INTERRUPTED') throw error;
-        // A GET candidate may require arguments or have a higher privilege requirement.
-      }
-    });
     const fns: Fns = {};
-    for (const id of [...matches.keys()].sort()) fns[matches.get(id)!] ??= id;
+    let unauthorized = await this.probeCandidates([...candidates], fns);
+    if ((!fns.quota || !fns.estimates) && unauthorized.length) {
+      await this.http.recoverSession();
+      unauthorized = await this.probeCandidates(unauthorized, fns);
+    }
     const missing = (['quota', 'estimates'] as const).filter(kind => !fns[kind]);
+    if (missing.length && unauthorized.length) throw authRequired();
     if (missing.length) throw new KaiError('SITE_CHANGED', 'Missing server functions: ' + missing.join(', ') + '.');
     const cache = { bundle, discoveredAt: Date.now(), checkedAt: now, fns };
     await writeAtomic(this.path, JSON.stringify(cache));
@@ -170,7 +189,7 @@ export class Discovery {
     const call = async (cache: Cache) => {
       const id = cache.fns[kind];
       if (!id) return undefined;
-      const result = await this.probe(id, args);
+      const result = await this.readResult(await this.serverFn(id, args));
       if (classify(result) !== kind) throw new KaiError('SITE_CHANGED', 'Unexpected result for ' + kind + '.');
       return result;
     };
@@ -184,4 +203,3 @@ export class Discovery {
     }
   }
 }
-

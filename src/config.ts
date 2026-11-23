@@ -11,7 +11,7 @@ export type Config = {
   auth: { username: string | null };
 };
 
-function defaults(): Config {
+export function defaults(): Config {
   return {
     defaults: { model: 'gpt-6-1-sol', effort: 'medium', maxCost: null, web: false },
     profiles: {
@@ -132,4 +132,3 @@ export function preferences(config: Config, profile: string | undefined, flags: 
   if (profile && !selected) throw new KaiError('USAGE', 'Unknown profile: ' + profile);
   return { ...config.defaults, ...selected, ...flags };
 }
-

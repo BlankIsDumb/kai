@@ -13,6 +13,8 @@ import { loadConfig } from '../src/config.js';
 import { paths } from '../src/paths.js';
 
 const fixture = (name: string) => readFile(join('docs', 'fixtures', name), 'utf8');
+const { version } = JSON.parse(await readFile('package.json', 'utf8'));
+const userAgent = `kai-cli/${version} (node ${process.version}; ${process.platform})`;
 const responseFixtures = {
   quota: {
     daily: { usedPercent: 83.17219999999999, remainingPercent: 16.82780000000001, resetAt: 1795485600000, status: 'available' },
@@ -172,6 +174,37 @@ test('discovers GET functions across bundle assets, caches them and repairs a st
   expect((await cached.endpoints()).bundle).toBe('index-two.js');
 });
 
+test.each(['admin-only', 'expired', 'still unauthorized'] as const)(
+  'separates discovery probes from session recovery (%s)', async scenario => {
+    const storage = await tmp();
+    const probeCounts = [0, 0, 0, 0];
+    let recoveries = 0;
+    const bodies = await Promise.all(['quota', 'estimates'].map(kind => fixture('serverfn-' + kind + '.json')));
+    const http = new Http(new SessionStore(storage.session), new AbortController().signal, async input => {
+      const { pathname } = new URL(String(input));
+      if (pathname === '/chat') return new Response('<script type="module" src="/assets/index-review.js"></script>');
+      if (pathname.endsWith('.js')) return new Response(['1', '2', '3', '4'].map(digit => handler('GET', id(digit))).join(';'));
+      const index = Number(pathname.at(-1)) - 1;
+      probeCounts[index]++;
+      if (scenario === 'still unauthorized' || index === 2 || (scenario === 'expired' && index === 1 && !recoveries)) {
+        return new Response(null, { status: 401 });
+      }
+      if (index === 3) return new Response(null, { status: 403 });
+      return new Response(bodies[index]);
+    });
+    http.recover = async () => { recoveries++; };
+    const discovery = new Discovery(storage.endpoints, http);
+    if (scenario === 'still unauthorized') {
+      await expect(discovery.endpoints()).rejects.toMatchObject({ code: 'AUTH_REQUIRED', exitCode: 2 });
+      expect(probeCounts).toEqual([2, 2, 2, 2]);
+    } else {
+      expect((await discovery.endpoints()).fns).toEqual({ quota: id('1'), estimates: id('2') });
+      expect(probeCounts).toEqual(scenario === 'expired' ? [1, 2, 2, 1] : [1, 1, 1, 1]);
+    }
+    expect(recoveries).toBe(scenario === 'admin-only' ? 0 : 1);
+  },
+);
+
 test('parses the Keycloak literal, including an error summary and ignoring adjacent script text', async () => {
   const input = await fixture('keycloak-login-excerpt.html');
   expect(parseKcContext(input)).toMatchObject({
@@ -193,14 +226,19 @@ test('follows HTTP login manually, keeps redirect cookies and posts the exact fo
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
     expect(init?.redirect).toBe('manual');
+    expect(headers.get('user-agent')).toBe(userAgent);
     if (url.pathname.endsWith('/sign-in/sso')) {
       expect(init?.method).toBe('POST');
+      expect(headers.get('origin')).toBe(SITE);
+      expect(headers.get('referer')).toBe(SITE + '/chat');
       expect(JSON.parse(String(init?.body))).toEqual({ providerId: 'kmitl', callbackURL: '/chat' });
       return Response.json({ url: SSO + '/step-one' }, { headers: { 'set-cookie': 'state=st; Secure; Path=/' } });
     }
     if (url.pathname === '/step-one') return new Response(form, { headers: { 'set-cookie': 'idp=one; Secure; Path=/' } });
     if (url.pathname.startsWith('/realms/kmitl/login-actions/')) {
       passwordPosts++;
+      expect(headers.get('origin')).toBe(SSO);
+      expect(headers.has('referer')).toBe(false);
       expect(headers.get('cookie')).toBe('idp=one');
       expect(String(init?.body)).toBe('username=test&password=mock%2Bpw&credentialId=');
       return new Response(null, { status: 302, headers: {
@@ -228,7 +266,7 @@ test('follows HTTP login manually, keeps redirect cookies and posts the exact fo
   expect(await loaded.jar.getCookieString(SSO)).toBe('idp=two');
 });
 
-test('automatic login caps password submissions and never retries bad credentials in a browser', async () => {
+test('records a rejected password and a new command submits no credentials, including from env', async () => {
   const storage = await tmp();
   const config = await loadConfig(storage.configFile);
   config.auth.username = 'test';
@@ -236,17 +274,37 @@ test('automatic login caps password submissions and never retries bad credential
   const bad = form.replace('"pageId"', '"message":{"summary":"Bad password"},"pageId"');
   let posts = 0;
   const store = { get: vi.fn(async () => 'fake-password'), save: vi.fn(), forget: vi.fn() };
-  const auth = new Auth(storage, config, store, new AbortController().signal, vi.fn(), async (input, init) => {
+  const fetcher: typeof fetch = async (input, init) => {
     const { pathname } = new URL(String(input));
     if (pathname.endsWith('/sign-in/sso')) return Response.json({ url: SSO + '/login' });
     if (pathname === '/login') return new Response(form);
     if (pathname.startsWith('/realms/kmitl/login-actions/')) { posts++; return new Response(bad); }
     if (pathname.endsWith('/get-session')) return Response.json(null);
     throw new Error('Unstubbed request: ' + init?.method);
+  };
+  const command = () => new Auth(storage, config, store, new AbortController().signal, vi.fn(), fetcher);
+  await expect(command().ensure()).rejects.toMatchObject({ code: 'AUTH_BAD_CREDENTIALS', exitCode: 2 });
+  const marker = JSON.parse(await readFile(storage.credsRejected, 'utf8'));
+  expect(marker).toEqual({ username: 'test', at: new Date(marker.at).toISOString() });
+  vi.stubEnv('KAI_USERNAME', 'env-user');
+  vi.stubEnv('KAI_PASSWORD', 'env-password');
+  await expect(command().ensure()).rejects.toMatchObject({ code: 'AUTH_BAD_CREDENTIALS', exitCode: 2,
+    message: 'The saved password was rejected at ' + new Date(marker.at).toLocaleString() + '. Run: kai login --save',
   });
-  for (let i = 0; i < 2; i++) await expect(auth.ensure()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
   expect(posts).toBe(1);
   expect(store.get).toHaveBeenCalledOnce();
+});
+
+test('automatic login preserves network and interruption errors', async () => {
+  const storage = await tmp();
+  const config = await loadConfig(storage.configFile);
+  const keychain = { get: vi.fn(), save: vi.fn(), forget: vi.fn() };
+  const run = new AbortController();
+  const off = new Auth(storage, config, keychain, run.signal, vi.fn(), async () => { throw new TypeError('offline'); });
+  await expect(off.ensure()).rejects.toMatchObject({ code: 'NETWORK', exitCode: 8 });
+  run.abort();
+  await expect(off.ensure()).rejects.toMatchObject({ code: 'INTERRUPTED', exitCode: 130 });
+  expect(keychain.get).not.toHaveBeenCalled();
 });
 
 test('reauthenticates parallel 401s once and maps unauthorized, rate-limit and ordinary chat errors', async () => {
@@ -273,6 +331,36 @@ test('reauthenticates parallel 401s once and maps unauthorized, rate-limit and o
   expect(recoveries).toBe(2);
 });
 
+test('a 10 ms deadline stops only that caller and shared recovery survives a failed attempt', async () => {
+  const storage = await tmp();
+  let signedIn = false;
+  const http = new Http(new SessionStore(storage.session), new AbortController().signal, async () =>
+    new Response(null, { status: signedIn ? 204 : 401 }));
+  const started = Promise.withResolvers<AbortSignal>();
+  const finish = Promise.withResolvers<void>();
+  const recover = vi.fn(async (signal: AbortSignal) => {
+    started.resolve(signal);
+    await finish.promise;
+    signal.throwIfAborted();
+    signedIn = true;
+  });
+  http.recover = recover;
+  const short = expect(http.request('/short', { signal: AbortSignal.timeout(10) })).rejects.toMatchObject({ code: 'NETWORK' });
+  const recoverySignal = await started.promise;
+  const long = http.request('/long');
+  await short;
+  expect(recoverySignal.aborted).toBe(false);
+  finish.resolve();
+  expect((await long).status).toBe(204);
+  expect(recover).toHaveBeenCalledOnce();
+
+  signedIn = false;
+  recover.mockRejectedValueOnce(new Error('fixture failure'));
+  await expect(http.request('/fails')).rejects.toThrow('fixture failure');
+  expect((await http.request('/recovers')).status).toBe(204);
+  expect(recover).toHaveBeenCalledTimes(3);
+});
+
 test('chat omits a new thread id and sends bearer, cookies and a matching body when continuing', async () => {
   const storage = await tmp();
   const session = new SessionStore(storage.session);
@@ -283,6 +371,9 @@ test('chat omits a new thread id and sends bearer, cookies and a matching body w
   expect(chatBody(input)).not.toHaveProperty('id');
   const http = new Http(session, new AbortController().signal, async (_url, init) => {
     const headers = new Headers(init?.headers);
+    expect(headers.get('origin')).toBe(SITE);
+    expect(headers.get('referer')).toBe(SITE + '/chat');
+    expect(headers.get('user-agent')).toBe(userAgent);
     expect(headers.get('authorization')).toBe('Bearer ' + token);
     expect(headers.get('cookie')).toBe('session=mock');
     expect(JSON.parse(String(init?.body))).toEqual({
@@ -297,4 +388,3 @@ test('chat omits a new thread id and sends bearer, cookies and a matching body w
   await sendChat(http, stream, { ...input, thread: 'thread' }, 30);
   expect(stream.text).toBe('pong');
 });
-

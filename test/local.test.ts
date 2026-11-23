@@ -1,13 +1,18 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { getConfig, loadConfig, preferences, saveConfig, setConfig } from '../src/config.js';
 import { KaiError, type ErrorCode } from '../src/errors.js';
-import { paths } from '../src/paths.js';
-import { inlineFiles, pullPath } from '../src/util/files.js';
+import { paths, writeAtomic } from '../src/paths.js';
+import { inlineFiles, portablePath, pullPath } from '../src/util/files.js';
 import { estimateCost } from '../src/util/history.js';
 import { assembleReview, diffPaths, runGit, verdict } from '../src/util/review.js';
 import { takeLock } from '../src/util/lock.js';
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, rename: vi.fn(fs.rename) };
+});
 
 const scratch: string[] = [];
 async function tmp() {
@@ -57,6 +62,26 @@ test('text files are inlined in order and binary files are rejected', async () =
   }
 });
 
+test('atomic writes retry transient rename errors and give up immediately on other errors', async () => {
+  const dir = await tmp();
+  const target = join(dir, 'atomic.txt');
+  const mockRename = vi.mocked(rename);
+  mockRename.mockClear();
+  for (const code of ['EPERM', 'EBUSY', 'EACCES', 'EPERM', 'EBUSY']) {
+    mockRename.mockRejectedValueOnce(Object.assign(new Error('fixture busy'), { code }));
+  }
+  await writeAtomic(target, 'new');
+  expect(mockRename).toHaveBeenCalledTimes(6);
+  expect(await readFile(target, 'utf8')).toBe('new');
+
+  mockRename.mockClear();
+  mockRename.mockRejectedValueOnce(Object.assign(new Error('fixture invalid'), { code: 'EINVAL' }));
+  await expect(writeAtomic(target, 'broken')).rejects.toMatchObject({ code: 'EINVAL' });
+  expect(mockRename).toHaveBeenCalledOnce();
+  expect(await readFile(target, 'utf8')).toBe('new');
+  expect(await readdir(dir)).toEqual(['atomic.txt']);
+});
+
 test('rejects workspace path escapes on Windows and macOS', async () => {
   const root = await tmp();
   for (const path of ['../x', '/x', 'C:\\x', 'C:x', 'a\\..\\..\\x', '\\\\host\\share\\file', 'foo:stream', 'nul.txt']) {
@@ -76,6 +101,13 @@ test('models and budgets use fallback values and historical medians', () => {
   expect(estimateCost(400000, 2, [row(1, 7), ...history, row(99, 693, 'other'), row(9999, 1, 'm', false)], 'm'))
     .toEqual({ raw: 2, combinedPct: 11, dailyPct: 77 });
   expect(estimateCost(400000, 2, [row(0, 0)], 'm')).toEqual({ raw: 2, combinedPct: 10, dailyPct: 60 });
+});
+
+test('cheap swapped and failed runs cannot lower the next estimate', () => {
+  const successful = { model: 'm', ok: true, estimatedCombinedPctRaw: 1, cost: { dailyPct: 40, combinedPct: 5 } };
+  const cheap = { ...successful, cost: { dailyPct: 0.1, combinedPct: 0.1 } };
+  const history = [successful, { ...cheap, swapped: true }, { ...cheap, swapped: false, ok: false }];
+  expect(estimateCost(400000, 2, history, 'm')).toEqual({ raw: 2, combinedPct: 10, dailyPct: 80 });
 });
 
 test.each([
@@ -126,6 +158,43 @@ test('uses an explicit patch verbatim outside Git and includes its changed text 
   expect(result.prompt).toContain('# DIFF\n' + patch + '\n\n# FULL FILES');
 });
 
+test('includes mode-only patch context and accepts an explicit include outside the review tree', async () => {
+  const home = await tmp();
+  const dir = join(home, 'work');
+  await mkdir(dir);
+  await writeFile(join(dir, '.git'), 'gitdir: nonexistent\n');
+  await writeFile(join(dir, 'brief'), 'Requirement');
+  await writeFile(join(dir, 'run script.sh'), 'echo fixture\n');
+  const outside = join(home, 'extra.txt');
+  await writeFile(outside, 'Explicit context');
+  const patch = [
+    'diff --git a/run script.sh b/run script.sh', 'old mode 100644', 'new mode 100755',
+    'diff --git a/../extra.txt b/../extra.txt', 'old mode 100644', 'new mode 100755', '',
+  ].join('\n');
+  await writeFile(join(dir, 'patch'), patch);
+  const options = { brief: 'brief', base: 'HEAD', diff: 'patch' };
+  const implicit = await assembleReview(options, dir);
+  expect(implicit.files).toEqual(['run script.sh']);
+  expect(implicit.prompt).toContain('<file path="run script.sh">\necho fixture\n\n</file>');
+  expect(implicit.prompt).not.toContain('Explicit context');
+  const label = portablePath(outside);
+  const explicit = await assembleReview({ ...options, include: ['../extra.txt'] }, dir);
+  expect(explicit.files).toEqual(['run script.sh', label]);
+  expect(explicit.prompt).toContain('<file path="' + label + '">\nExplicit context\n</file>');
+});
+
+test('deduplicates Git headers, decodes quoted paths and skips deletions', () => {
+  const patch = [
+    'diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"', 'old mode 100644', 'new mode 100755',
+    'diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"', '--- "a/caf\\303\\251.txt"', '+++ "b/caf\\303\\251.txt"',
+    'diff --git a/more b/space b/more b/space', 'old mode 100644', 'new mode 100755',
+    'diff --git a/binary b/binary', 'Binary files a/binary and b/binary differ',
+    'diff --git a/deleted b/deleted', 'deleted file mode 100644', 'Binary files a/deleted and /dev/null differ',
+    'diff --git a/old b/new', 'similarity index 100%', 'rename from old', 'rename to new',
+  ].join('\n');
+  expect(diffPaths(patch)).toEqual(['café.txt', 'more b/space', 'binary', 'new']);
+});
+
 test('maps all documented error codes', () => {
   const expected: Record<ErrorCode, number> = {
     USAGE: 1, API_ERROR: 1, INTERNAL: 1, AUTH_REQUIRED: 2, AUTH_BAD_CREDENTIALS: 2, AUTH_FAILED: 2,
@@ -150,4 +219,3 @@ test('a second request can acquire the lock only after release', async () => {
   }
   await (await takeLock(lock, 0, signal, compromised))();
 });
-

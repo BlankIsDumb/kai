@@ -19,7 +19,10 @@ function numeric(label: string, min: number, max = Number.MAX_SAFE_INTEGER, inte
 
 const collect = (value: string, previous: string[] = []) => [...previous, value];
 const run = new AbortController();
-const interrupt = () => { run.abort(); };
+const interrupt = () => {
+  if (run.signal.aborted) process.exit(130);
+  run.abort();
+};
 process.on('SIGINT', interrupt);
 
 const program = new Command()
@@ -92,13 +95,17 @@ manage(program.command('models').description('List model costs')
 manage(program.command('doctor').description('Check local setup and site compatibility')
   .option('--rediscover', 'force rediscovery of server functions'));
 
-const config = program.command('config').description('Get, set or list user preferences');
+const config = program.command('config').description('Get, set or list user preferences')
+  .hook('preAction', (_config, command) => {
+    if (command.optsWithGlobals().streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
+  });
+const configJson = () => program.opts<{ json?: boolean }>().json === true;
 config.command('get <key>').description('Read a dot-path value')
-  .action(async (key: string) => { process.exitCode = await configCommand('get', key); });
+  .action(async (key: string) => { process.exitCode = await configCommand('get', configJson(), key); });
 config.command('set <key> <value>').description('Set a dot-path value, accepting JSON or a string')
-  .action(async (key: string, value: string) => { process.exitCode = await configCommand('set', key, value); });
+  .action(async (key: string, value: string) => { process.exitCode = await configCommand('set', configJson(), key, value); });
 config.command('list').description('Print the effective config')
-  .action(async () => { process.exitCode = await configCommand('list'); });
+  .action(async () => { process.exitCode = await configCommand('list', configJson()); });
 
 const args = process.argv.slice(2);
 try {
@@ -126,4 +133,3 @@ try {
 } finally {
   process.off('SIGINT', interrupt);
 }
-

@@ -6,10 +6,11 @@ import { chromium, type BrowserContext, type Locator } from 'playwright-core';
 import { Http } from '../api/http.js';
 import { KaiError } from '../errors.js';
 import { SITE, SSO } from './cookies.js';
-import { readSiteSession, signInBody, signInUrl, type SiteSession } from './login-http.js';
+import { readSiteSession, rejectedLoginPage, signInBody, signInUrl, type SiteSession } from './login-http.js';
 import type { Credentials } from './creds.js';
 
 export const browserChannels = ['chrome', 'msedge', 'chromium'] as const;
+const siteDomains = /^\.?(?:ai\.|sso\.)?kmitl\.ac\.th$/i;
 
 export async function availableBrowserChannels() {
   const locations: Record<typeof browserChannels[number], string[]> = {
@@ -74,11 +75,13 @@ async function validAction(field: Locator) {
 }
 
 export async function loginBrowser(
-  http: Http, profile: string, credentials: () => Credentials, headed: boolean, signal: AbortSignal,
+  http: Http, profile: string, credentials: () => Credentials | Promise<Credentials>, headed: boolean, signal: AbortSignal,
+  fresh = false,
 ): Promise<SiteSession> {
   try {
     await mkdir(profile, { recursive: true, mode: 0o700 });
     const signedIn = await withContext(profile, headed, signal, async context => {
+      if (fresh) await context.clearCookies({ domain: siteDomains });
       const page = context.pages()[0] ?? await context.newPage();
       page.setDefaultTimeout(15_000);
       await page.goto(SITE + '/auth/sign-in', { waitUntil: 'domcontentloaded' });
@@ -115,11 +118,23 @@ export async function loginBrowser(
         if (new URL(page.url()).origin !== SSO || !await validAction(username) || !await validAction(password)) {
           throw new KaiError('AUTH_UNEXPECTED_PAGE', 'Unexpected browser login form.');
         }
-        const secret = credentials();
+        const secret = await credentials();
         http.hide(secret.password);
         await username.fill(secret.username);
         await password.fill(secret.password);
-        await password.press('Enter');
+        // Inspect the form POST's response. The original page may carry a message from an older attempt.
+        const [submitted] = await Promise.all([
+          page.waitForResponse(response => {
+            const url = new URL(response.url());
+            return response.request().method() === 'POST' && url.origin === SSO &&
+              url.pathname.startsWith('/realms/kmitl/login-actions/');
+          }),
+          password.press('Enter'),
+        ]);
+        if (submitted.ok()) {
+          const rejected = rejectedLoginPage(http, await submitted.text());
+          if (rejected) throw rejected;
+        }
       }
 
       const deadline = Date.now() + (headed ? 120_000 : 45_000);
@@ -160,7 +175,6 @@ export async function loginBrowser(
 
 export async function clearBrowserCookies(profile: string, signal: AbortSignal) {
   await withContext(profile, false, signal, async context => {
-    await context.clearCookies({ domain: /^\.?(?:ai\.|sso\.)?kmitl\.ac\.th$/i });
+    await context.clearCookies({ domain: siteDomains });
   });
 }
-

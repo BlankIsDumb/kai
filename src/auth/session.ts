@@ -3,7 +3,8 @@ import type { Config } from '../config.js';
 import { authRequired, KaiError, readObject } from '../errors.js';
 import type { Paths } from '../paths.js';
 import { SITE, SessionStore } from './cookies.js';
-import { storedCredentials, type Credentials, type Keychain } from './creds.js';
+import { clearRejectedCredentials, markCredentialsRejected, rejectedCredentials, rejectionTime,
+  storedCredentials, type Credentials, type Keychain } from './creds.js';
 import { loginBrowser } from './login-browser.js';
 import { getSession, loginHttp, type SiteSession } from './login-http.js';
 
@@ -21,7 +22,7 @@ export class Auth {
     private readonly warn: (message: string) => void,
     fetcher?: typeof fetch,
   ) {
-    this.store = new SessionStore(paths.session);
+    this.store = new SessionStore(paths.session, warn, paths.lock);
     this.http = new Http(this.store, signal, fetcher);
     this.http.recover = async (requestSignal, refreshToken) => {
       await this.relogin(requestSignal);
@@ -37,23 +38,50 @@ export class Auth {
     return storedCredentials(this.config.auth.username, this.keychain, this.warn);
   }
 
-  private usePassword(credentials: Credentials) {
-    return () => {
+  private async passwordSignIn(
+    credentials: Credentials, signIn: (use: () => Promise<Credentials>) => Promise<SiteSession | null>,
+    automatic = false,
+  ) {
+    let used = false;
+    const use = async () => {
+      // SSO navigation and keychain access can take time. Check again at the form.
+      if (automatic) await this.checkRejectedCredentials();
       if (this.submittedPassword) throw authRequired();
       this.submittedPassword = true;
+      used = true;
       return credentials;
     };
+    try {
+      const session = await signIn(use);
+      return { session, used };
+    } catch (error) {
+      if (used && error instanceof KaiError && error.code === 'AUTH_BAD_CREDENTIALS') {
+        try { await markCredentialsRejected(this.paths.credsRejected, credentials.username); }
+        catch { this.warn('Could not record that the saved password was rejected.'); }
+      }
+      throw error;
+    }
+  }
+
+  private async checkRejectedCredentials() {
+    const rejected = await rejectedCredentials(this.paths.credsRejected);
+    if (rejected) throw new KaiError('AUTH_BAD_CREDENTIALS',
+      'The saved password was rejected at ' + rejectionTime(rejected) + '. Run: kai login --save');
   }
 
   async login(credentials: Credentials, browser: boolean, headed: boolean): Promise<SiteSession> {
-    await this.load();
-    const use = this.usePassword(credentials);
-    const session = browser
-      ? await loginBrowser(this.http, this.paths.browserProfile, use, headed, this.signal)
-      : await loginHttp(this.http, use, this.signal);
-    if (!session) throw new KaiError('AUTH_FAILED', 'The site did not establish a session.');
-    this.store.jwt = null;
-    await this.store.save();
+    // An explicit login leaves even an older, epochless session file untouched on failure.
+    await (this.loaded ??= this.store.load(false));
+    const session = await this.store.freshLogin(async () => {
+      const { session, used } = await this.passwordSignIn(credentials, use => browser
+        ? loginBrowser(this.http, this.paths.browserProfile, use, headed, this.signal, true)
+        : loginHttp(this.http, use, this.signal));
+      if (!session) throw new KaiError('AUTH_FAILED', 'The site did not establish a session.');
+      // Callers may save the credential only after a verified password sign-in.
+      if (!used) throw new KaiError('AUTH_FAILED', 'The site signed in without verifying the password.');
+      return session;
+    });
+    await clearRejectedCredentials(this.paths.credsRejected);
     return session;
   }
 
@@ -65,33 +93,40 @@ export class Auth {
   private async relogin(signal: AbortSignal) {
     try {
       let session: SiteSession | null = null;
+      let cookieError: KaiError | undefined;
       try {
         session = await loginHttp(this.http, undefined, signal);
       } catch (error) {
-        if (signal.aborted) throw error;
+        if (!(error instanceof KaiError) || signal.aborted || error.code === 'NETWORK' || error.code === 'INTERRUPTED') {
+          throw error;
+        }
+        cookieError = error;
       }
-      if (!session && !this.submittedPassword) {
+      let used = false;
+      if (!session) {
+        await this.checkRejectedCredentials();
+        if (this.submittedPassword) throw authRequired();
         const credentials = await this.credentials();
-        if (!credentials) throw authRequired();
-        const use = this.usePassword(credentials);
-        try {
-          session = await loginHttp(this.http, use, signal);
-        } catch (error) {
-          if (signal.aborted) throw error;
-          if (!this.submittedPassword && error instanceof KaiError &&
-              (error.code === 'AUTH_UNEXPECTED_PAGE' || error.code === 'SITE_CHANGED')) {
-            session = await loginBrowser(this.http, this.paths.browserProfile, use, false, signal);
-          } else {
+        if (!credentials) throw cookieError ?? authRequired();
+        ({ session, used } = await this.passwordSignIn(credentials, async use => {
+          try {
+            return await loginHttp(this.http, use, signal);
+          } catch (error) {
+            if (!signal.aborted && !this.submittedPassword && error instanceof KaiError &&
+                (error.code === 'AUTH_UNEXPECTED_PAGE' || error.code === 'SITE_CHANGED')) {
+              return loginBrowser(this.http, this.paths.browserProfile, use, false, signal);
+            }
             throw error;
           }
-        }
+        }, true));
       }
-      if (!session) throw authRequired();
+      if (!session) throw new KaiError('AUTH_FAILED', 'The site did not establish a session.');
       this.store.jwt = null;
       await this.store.save();
+      if (used) await clearRejectedCredentials(this.paths.credsRejected);
     } catch (error) {
-      if (signal.aborted) throw this.http.network(signal);
-      throw authRequired();
+      if (signal.aborted && !(error instanceof KaiError)) throw this.http.network(signal);
+      throw error;
     }
   }
 
@@ -125,4 +160,3 @@ export class Auth {
     }
   }
 }
-

@@ -46,6 +46,14 @@ export function parseKcContext(html: string) {
   };
 }
 
+export function rejectedLoginPage(http: Http, html: string) {
+  const rejected = parseKcContext(html);
+  if (rejected.pageId === 'login' && rejected.hasMessage) {
+    const summary = rejected.summary?.replace(/<[^>]*>/g, '').trim();
+    return new KaiError('AUTH_BAD_CREDENTIALS', http.redact(summary || 'Keycloak rejected the credentials.'));
+  }
+}
+
 export type SiteSession = { name: string | null; expiresAt: string | number | null };
 
 export function readSiteSession(value: unknown): SiteSession | null {
@@ -109,7 +117,7 @@ async function follow(http: Http, initial: URL, init: RequestInit) {
 
 export async function loginHttp(
   http: Http,
-  credentials: (() => Credentials) | undefined,
+  credentials: (() => Credentials | Promise<Credentials>) | undefined,
   signal?: AbortSignal,
 ): Promise<SiteSession | null> {
   const start = await http.raw(new URL('/api/auth/sign-in/sso', SITE), {
@@ -140,7 +148,7 @@ export async function loginHttp(
     throw new KaiError('AUTH_UNEXPECTED_PAGE', 'Unexpected Keycloak page (pageId: ' + page + ').');
   }
 
-  const { username, password } = credentials();
+  const { username, password } = await credentials();
   http.hide(password);
   const submitted = await follow(http, action, {
     method: 'POST',
@@ -148,20 +156,13 @@ export async function loginHttp(
     body: new URLSearchParams({ username, password, credentialId: '' }),
     signal,
   });
-  const session = await getSession(http, signal);
-  if (session) {
-    await submitted.response.body?.cancel();
-    return session;
-  }
   if (submitted.url.origin === SSO) {
-    const rejected = parseKcContext(await http.text(submitted.response));
-    if (rejected.pageId === 'login' && rejected.hasMessage) {
-      const summary = rejected.summary?.replace(/<[^>]*>/g, '').trim();
-      throw new KaiError('AUTH_BAD_CREDENTIALS', http.redact(summary || 'Keycloak rejected the credentials.'));
-    }
+    const rejected = rejectedLoginPage(http, await http.text(submitted.response));
+    if (rejected) throw rejected;
   } else {
     await submitted.response.body?.cancel();
   }
+  const session = await getSession(http, signal);
+  if (session) return session;
   throw new KaiError('AUTH_FAILED', 'The site did not establish a session.');
 }
-

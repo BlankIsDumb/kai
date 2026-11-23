@@ -102,6 +102,7 @@ export async function runRequest(
   const signal = AbortSignal.any([runSignal, lockLost.signal]);
   let release: (() => Promise<void>) | undefined;
   let sent = false;
+  let swapped = false;
   let chars = 0;
   let raw: number | null = null;
   let requestError: KaiError | undefined;
@@ -116,6 +117,7 @@ export async function runRequest(
     result.text = stream.text;
     result.threadId = stream.threadId ?? result.threadId;
     result.modelUsed = stream.modelUsed;
+    swapped ||= !!result.model && !!result.modelUsed && appearsSwapped(result.model, result.modelUsed);
     result.finishReason = stream.finishReason;
     result.toolCalls = stream.toolCalls;
     result.truncated = stream.finishReason === 'length';
@@ -157,6 +159,7 @@ export async function runRequest(
     ] as const);
     result.quota.before = quota;
     if (economy?.enabled && !economy.allowedModelIds.includes(selected.model)) {
+      swapped = true;
       const message = 'Economy Mode may swap ' + selected.model +
         (economy.fallbackModelId ? ' to ' + economy.fallbackModelId : '') + '.';
       if (!options.allowSwap) throw new KaiError('MODEL_SWAP', message);
@@ -227,7 +230,8 @@ export async function runRequest(
           ts: new Date().toISOString(), cmd: review ? 'review' : 'ask', model: result.model, effort: result.effort,
           modelUsed: result.modelUsed, threadId: result.threadId, promptChars: chars, estimatedCombinedPctRaw: raw,
           estimatedCombinedPct: result.estimate.combinedPct, cost: result.cost, durationSec: result.durationSec,
-          finishReason: result.finishReason, ok: !requestError, ...(requestError ? { errorCode: requestError.code } : {}),
+          finishReason: result.finishReason, swapped, ok: !requestError,
+          ...(requestError ? { errorCode: requestError.code } : {}),
         });
       }
     } catch {
@@ -245,4 +249,3 @@ export async function runRequest(
   output.finish(result);
   return requestError?.exitCode ?? 0;
 }
-

@@ -4,7 +4,7 @@ An unofficial command-line client for KMITL AI chat. Site updates can break it. 
 
 ## Install
 
-Use Node.js 22.12 or newer on Windows 11 or macOS. In the repository, run:
+Use Node.js 22.13 or newer on Windows 11 or macOS. In the repository, run:
 
 ```sh
 npm install
@@ -51,9 +51,13 @@ Headless environments can supply both `KAI_USERNAME» and `KAI_PASSWORD». They 
 | 10 | `REVIEW_FAIL» |
 | 130 | Interrupted with Ctrl-C |
 
+## Security notes
+
+Workspace pulls assume you control the destination directory, since a concurrent local process with write access
+can replace a checked directory with a symlink before the write.
+
 ## Agents
 
 Use `--json» and check the exit code. Prefer `-p reviewer» for review workloads. Run one request at a time. The default lock queues overlapping requests from other processes. For incremental responses, `kai ask --stream-json» emits NDJSON and ends with a result event.
 
 `TRUNCATED» means the result contains what the model produced before reaching its output limit. `BUDGET» means kai refused the request before sending the prompt. Check the estimate and remaining quota before retrying.
-

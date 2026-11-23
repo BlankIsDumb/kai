@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KaiError } from '../errors.js';
 import { binaryFile, fileBlock, portablePath } from './files.js';
@@ -57,15 +57,36 @@ function unquoteGitPath(value: string) {
   for (const [part] of quoted.matchAll(/\\[0-7]{3}|\\.|[^\\]+/gs)) {
     if (/^\\[0-7]{3}$/.test(part)) pieces.push(Buffer.from([parseInt(part.slice(1), 8)]));
     else {
-      const escapes: Record<string, string> = { '\\t': '\t', '\\n': '\n', '\\r': '\r' };
+      const escapes: Record<string, string> = {
+        '\\a': '\x07', '\\b': '\b', '\\t': '\t', '\\n': '\n', '\\v': '\v', '\\f': '\f', '\\r': '\r',
+      };
       pieces.push(Buffer.from(Object.hasOwn(escapes, part) ? escapes[part]! : part.replace(/^\\/, '')));
     }
   }
   return Buffer.concat(pieces).toString('utf8');
 }
 
+function diffHeaderPath(header: string) {
+  const quoted = /^"(?:[^"\\]|\\.)*" /.exec(header);
+  if (quoted) {
+    const target = unquoteGitPath(header.slice(quoted[0].length));
+    if (target.startsWith('b/')) return target.slice(2);
+    return;
+  }
+  if (!header.startsWith('a/')) return;
+  // Git leaves plain spaces unquoted. For mode-only and binary entries the two paths agree.
+  // If the split is ambiguous, wait for a more specific rename, copy or +++ header.
+  const splits = [...header.matchAll(/ (?="?b\/)/g)];
+  for (const { index } of splits) {
+    const target = unquoteGitPath(header.slice(index + 1));
+    if (target.slice(2) === header.slice(2, index)) return target.slice(2);
+  }
+  if (splits.length === 1) return unquoteGitPath(header.slice(splits[0]!.index + 1)).slice(2);
+}
+
 export function diffPaths(diff: string) {
-  const paths: string[] = [];
+  const paths = new Set<string>();
+  let headerPath: string | undefined;
   let oldHeader = false;
   let before = 0;
   let after = 0;
@@ -78,18 +99,27 @@ export function diffPaths(diff: string) {
     } else if (before || after) {
       if (line.startsWith('-') || line.startsWith(' ')) before--;
       if (line.startsWith('+') || line.startsWith(' ')) after--;
+    } else if (line.startsWith('diff --git ')) {
+      if (headerPath) paths.add(headerPath);
+      headerPath = diffHeaderPath(line.slice('diff --git '.length));
+      oldHeader = false;
     } else if (oldHeader && line.startsWith('+++ ')) {
       const path = unquoteGitPath(line.slice(4));
-      if (path && path !== '/dev/null') paths.push(path.replace(/^b\//, ''));
+      if (path && path !== '/dev/null') paths.add(path.replace(/^b\//, ''));
+      headerPath = undefined;
       oldHeader = false;
     } else if (line.startsWith('rename to ') || line.startsWith('copy to ')) {
-      paths.push(unquoteGitPath(line.slice(line.indexOf(' to ') + 4)));
+      const path = unquoteGitPath(line.slice(line.indexOf(' to ') + 4));
+      if (path) paths.add(path);
+      headerPath = undefined;
       oldHeader = false;
     } else {
+      if (line.startsWith('deleted file mode ')) headerPath = undefined;
       oldHeader = line.startsWith('--- ');
     }
   }
-  return paths;
+  if (headerPath) paths.add(headerPath);
+  return [...paths];
 }
 
 export const verdicts = ['PASS', 'PASS WITH ISSUES', 'FAIL', 'UNKNOWN'] as const;
@@ -160,22 +190,22 @@ export async function assembleReview(options: ReviewInput, cwd = process.cwd(), 
     const explicit = new Set((options.include ?? []).map(path => resolve(cwd, path)));
     const paths = new Set([...changed.map(path => resolve(fileRoot, path)), ...explicit]);
     for (const path of paths) {
+      const included = explicit.has(path);
       // A patch can name local files or symlinks outside the review tree. Never inline those.
-      if (outside(fileRoot, path)) {
-        if (explicit.has(path)) throw new KaiError('USAGE', 'An --include path is outside the review tree.');
-        continue;
-      }
+      if (!included && outside(fileRoot, path)) continue;
       if (binaryFile(path)) continue;
+      const label = portablePath(included ? (outside(cwd, path) ? path : relative(cwd, path)) : relative(fileRoot, path));
       let content: Buffer;
       try {
-        if (!(await lstat(path)).isFile() || outside(fileRoot, await realpath(path))) continue;
+        if (included) {
+          if (!(await stat(path)).isFile()) continue;
+        } else if (!(await lstat(path)).isFile() || outside(fileRoot, await realpath(path))) continue;
         content = await readFile(path);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !explicit.has(path)) continue;
-        throw new KaiError('USAGE', 'Could not read review file: ' + portablePath(relative(fileRoot, path)));
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !included) continue;
+        throw new KaiError('USAGE', 'Could not read review file: ' + label);
       }
       if (binaryFile(path, content)) continue;
-      const label = portablePath(relative(fileRoot, path));
       files.push(label);
       full.push(fileBlock(label, content.toString('utf8')));
     }
@@ -184,4 +214,3 @@ export async function assembleReview(options: ReviewInput, cwd = process.cwd(), 
   const prompt = instructions + '\n\n# BRIEF\n' + brief + '\n\n# DIFF\n' + diff + '\n\n# FULL FILES\n' + full.join('\n\n');
   return { prompt, files, base: options.base };
 }
-

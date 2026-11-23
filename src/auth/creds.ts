@@ -1,3 +1,7 @@
+import { readFile, rm } from 'node:fs/promises';
+import { readObject } from '../errors.js';
+import { isMissing, writeAtomic } from '../paths.js';
+
 export type Credentials = { username: string; password: string };
 export type Keychain = {
   get(username: string): Promise<string | null>;
@@ -32,3 +36,26 @@ export async function storedCredentials(
   }
 }
 
+export async function rejectedCredentials(path: string): Promise<{ at: string | null } | undefined> {
+  try {
+    const marker = readObject(JSON.parse(await readFile(path, 'utf8')));
+    const at = marker?.at;
+    if (typeof at === 'string' && Number.isFinite(Date.parse(at))) return { at: new Date(at).toISOString() };
+  } catch (error) {
+    if (isMissing(error)) return;
+  }
+  // The marker's presence blocks automatic submissions even if it can't be read or parsed.
+  return { at: null };
+}
+
+export function rejectionTime(marker: { at: string | null }) {
+  return marker.at === null ? 'unknown time' : new Date(marker.at).toLocaleString();
+}
+
+export function markCredentialsRejected(path: string, username: string) {
+  return writeAtomic(path, JSON.stringify({ at: new Date().toISOString(), username }));
+}
+
+export function clearRejectedCredentials(path: string) {
+  return rm(path, { force: true });
+}

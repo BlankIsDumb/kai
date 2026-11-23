@@ -20,17 +20,19 @@ export function chatBody(request: { model: string; effort: Effort; prompt: strin
 
 export async function sendChat(http: Http, stream: ChatStream, request: Parameters<typeof chatBody>[0], timeout: number) {
   const signal = http.signal(AbortSignal.timeout(timeout * 1000));
+  const body = chatBody(request);
   try {
     const response = await http.request('/api/chat', {
       method: 'POST', bearer: true, chat: true, signal,
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(chatBody(request)),
+      body: JSON.stringify(body),
     });
     if (!response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') || !response.body) {
       await response.body?.cancel();
       throw new KaiError('SITE_CHANGED', 'The chat response was not an event stream.');
     }
     await stream.consume(response.body);
+    return body.proposedNewAssistantId;
   } catch (error) {
     if (signal.aborted) throw http.network(signal);
     throw error;
@@ -45,4 +47,3 @@ export function appearsSwapped(model: string, modelUsed: string) {
   const family = families.find(token => requested.includes(token));
   return family !== undefined && !normalize(modelUsed).includes(family);
 }
-

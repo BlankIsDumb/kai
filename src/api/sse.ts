@@ -8,6 +8,7 @@ export type ChatEvent =
   | ({ type: 'tool' } & Omit<ToolCall, 'toolCallId'>);
 
 export class ChatStream {
+  messageId: string | null = null;
   threadId: string | null = null;
   streamId: string | null = null;
   modelUsed: string | null = null;
@@ -43,6 +44,9 @@ export class ChatStream {
     }
     if (!e) return false;
     switch (e.type) {
+      case 'start':
+        if (typeof e.messageId === 'string') this.messageId = e.messageId;
+        break;
       case 'data-threadid':
         if (typeof e.data === 'string') {
           this.threadId = e.data;
@@ -142,4 +146,3 @@ export class ChatStream {
     }
   }
 }
-

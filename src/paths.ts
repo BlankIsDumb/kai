@@ -16,6 +16,7 @@ export function paths() {
     credsRejected: join(data, 'creds-rejected.json'),
     browserProfile: join(data, 'browser-profile'),
     endpoints: join(data, 'endpoints.json'),
+    listCache: join(data, 'list-cache.json'),
     history: join(data, 'history.jsonl'),
     lock: join(data, 'kai.lock'),
   };

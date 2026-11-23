@@ -3,14 +3,14 @@ import type { Quota } from './api/data.js';
 import type { ChatEvent, ToolCall } from './api/sse.js';
 import type { Effort } from './config.js';
 import { readObject, type KaiError, type ErrorCode } from './errors.js';
-import type { Cost } from './util/history.js';
+import { formatUsd, type Cost, type Usage } from './util/history.js';
 import type { Verdict } from './util/review.js';
 
 export type ReviewFields = { verdict: Verdict; base: string; files: string[]; out: string | null };
 export type RequestResult = {
   ok: boolean; model: string | null; modelUsed: string | null; effort: Effort | null; threadId: string | null;
   text: string; finishReason: string | null; truncated: boolean; toolCalls: ToolCall[]; pulled: Pulled[];
-  quota: { before: Quota | null; after: Quota | null }; cost: Cost | null;
+  quota: { before: Quota | null; after: Quota | null }; cost: Cost | null; usage: Usage | null;
   estimate: { dailyPct: number | null; combinedPct: number | null }; durationSec: number; warnings: string[];
   error: { code: ErrorCode; message: string } | null;
 } & Partial<ReviewFields>;
@@ -23,13 +23,14 @@ export function emptyResult(review = false): RequestResult {
   return {
     ok: false, model: null, modelUsed: null, effort: null, threadId: null, text: '', finishReason: null,
     truncated: false, toolCalls: [], pulled: [], quota: { before: null, after: null },
-    cost: null, estimate: { dailyPct: null, combinedPct: null }, durationSec: 0, warnings: [], error: null,
+    cost: null, usage: null, estimate: { dailyPct: null, combinedPct: null }, durationSec: 0, warnings: [], error: null,
     ...(review ? { verdict: 'UNKNOWN', base: 'HEAD', files: [], out: null } : {}),
   };
 }
 
-export function json(value: unknown) {
-  process.stdout.write(JSON.stringify(value) + '\n');
+export function json(value: unknown, redact?: (text: string) => string) {
+  process.stdout.write(JSON.stringify(value, redact ? (_key, item: unknown) => typeof item === 'string' ? redact(item) : item
+    : undefined) + '\n');
 }
 
 function diagnostic(line: string) {
@@ -74,8 +75,10 @@ export class Output {
     if (!this.options.quiet) {
       if (this.human && (result.text || result.finishReason)) {
         const cost = result.cost ? result.cost.dailyPct + '% day / ' + result.cost.combinedPct + '% week' : 'n/a';
+        const usage = result.usage?.usd;
+        const footerCost = usage == null ? 'cost ' + cost : formatUsd(usage) + ' · ' + cost;
         diagnostic('— ' + (result.modelUsed ?? result.model ?? 'unknown') + ' · effort ' + (result.effort ?? 'unknown') +
-          ' · thread ' + (result.threadId ?? 'unknown') + ' · cost ' + cost + ' · ' + result.durationSec + 's');
+          ' · thread ' + (result.threadId ?? 'unknown') + ' · ' + footerCost + ' · ' + result.durationSec + 's');
       }
       if (result.error && result.error.code !== 'TRUNCATED') diagnostic('kai: ' + result.error.message);
     }

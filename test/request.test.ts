@@ -1,6 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { fromJSON, toJSON } from 'seroval';
 import { afterEach, expect, test, vi } from 'vitest';
+import { decodeServerFn } from '../src/api/seroval.js';
+import type { Thread } from '../src/api/threads.js';
 import { SITE, SessionStore } from '../src/auth/cookies.js';
 import { budgetGuard, runRequest, setTerminalCheck, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
 import { emptyResult, Output } from '../src/output.js';
@@ -16,6 +19,10 @@ const fixture = (name: string) => readFile(join('docs', 'fixtures', name), 'utf8
 const scratch: string[] = [];
 const shared: SharedOptions = { maxInput: 600_000, lockWait: 0, lock: true, json: true, quiet: true };
 const ask = { timeout: 30 };
+const fixtureThread = 'TMtYWB_eUvllGCXcOwtl9';
+const fixtureMessage = 'kWC9e5q03F6aU9nJO4KV5';
+const messagesId = 'd'.repeat(64);
+const threadId = 'e'.repeat(64);
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -23,7 +30,7 @@ afterEach(async () => {
   await Promise.all(scratch.splice(0).map(path => rm(path, { force: true, recursive: true })));
 });
 
-async function setup(events: string, economyEnabled = false) {
+async function setup(events: string, economyEnabled = false, messagesStatus = 200) {
   await mkdir('.tmp-test', { recursive: true });
   const dir = await mkdtemp(resolve('.tmp-test', 'request-'));
   scratch.push(dir);
@@ -48,8 +55,11 @@ async function setup(events: string, economyEnabled = false) {
   const [quotaID, estimatesID, economyID] = ids;
   await writeFile(storage.endpoints, JSON.stringify({
     bundle: 'index-fixture.js', discoveredAt: Date.now(), checkedAt: Date.now(),
-    fns: { quota: quotaID, estimates: estimatesID, economy: economyID },
+    candidates: [], fns: { quota: quotaID, estimates: estimatesID, economy: economyID, messages: messagesId, thread: threadId },
   }));
+  const messages = await fixture('serverfn-thread-messages-tools.json');
+  const threads = decodeServerFn(JSON.parse(await fixture('serverfn-thread-list.json'))) as { result: { page: Thread[] } };
+  const checks: string[] = [];
 
   const chats: unknown[] = [];
   const downloads: string[] = [];
@@ -67,19 +77,33 @@ async function setup(events: string, economyEnabled = false) {
     if (url.pathname === '/_serverFn/' + quotaID) return Response.json(quotaCalls++ ? after : quota);
     if (url.pathname === '/_serverFn/' + estimatesID) return new Response(estimates);
     if (url.pathname === '/_serverFn/' + economyID) return Response.json(economy);
+    if (url.pathname === '/_serverFn/' + messagesId) {
+      if (messagesStatus !== 200) return new Response(null, { status: messagesStatus });
+      const { data } = fromJSON(JSON.parse(url.searchParams.get('payload')!)) as { data: { threadId: string } };
+      return data.threadId === fixtureThread ? new Response(messages) : Response.json(toJSON({ result: [] }).t);
+    }
+    if (url.pathname === '/_serverFn/' + threadId) {
+      // The verification request must precede the lock and quota reads.
+      await expect(stat(storage.lock + '.lock')).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(quotaCalls).toBe(0);
+      const { data } = fromJSON(JSON.parse(url.searchParams.get('payload')!)) as { data: { threadId: string } };
+      checks.push(data.threadId);
+      return Response.json(toJSON({ result: threads.result.page.find(thread => thread.id === data.threadId) ?? null }).t);
+    }
     throw new Error('Unstubbed request: ' + url.pathname);
   });
-  return { storage, chats, downloads, fetcher };
+  return { storage, chats, downloads, fetcher, checks };
 }
 
-async function capture(fn: () => Promise<number>) {
+async function capture(fn: () => Promise<number>, machine = true) {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const out = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { stdout.push(String(chunk)); return true; });
   const err = vi.spyOn(process.stderr, 'write').mockImplementation(chunk => { stderr.push(String(chunk)); return true; });
   try {
     const exit = await fn();
-    return { exit, events: stdout.join('').trim().split('\n').map(line => JSON.parse(line)), stderr };
+    const events = machine ? stdout.join('').trim().split('\n').map(line => JSON.parse(line)) : [];
+    return { exit, events, stderr };
   } finally {
     out.mockRestore();
     err.mockRestore();
@@ -96,7 +120,7 @@ test('streams a truncated ask, pulls the last safe version and records only requ
   const output = (toolCallId: string, path: string, versionId: string) =>
     ({ type: 'tool-output-available', toolCallId, output: { path, versionId } });
   const stream = sse(
-    { type: 'data-threadid', data: 'fixture-thread' },
+    { type: 'start', messageId: fixtureMessage }, { type: 'data-threadid', data: fixtureThread },
     { type: 'data-modelname', data: 'Gemini 3.1 Flash Lite' },
     input('one', 'edit_file'), input('two', 'write_file'), input('three', 'write_file'),
     output('two', 'probe.txt', 'older'), output('one', 'probe.txt', 'last'), output('three', '../unsafe', 'unsafe'),
@@ -112,8 +136,8 @@ test('streams a truncated ask, pulls the last safe version and records only requ
   expect(response.events[0]).toEqual({ type: 'start', model: 'gpt-6-1-sol', effort: 'medium' });
   expect(response.events.map(event => event.type)).toEqual(expect.arrayContaining(['thread', 'model', 'tool', 'text', 'warning', 'pulled']));
   expect(response.events.at(-1)).toMatchObject({
-    type: 'result', ok: false, text: 'fixture-response', threadId: 'fixture-thread', truncated: true,
-    cost: { dailyPct: 1.2, combinedPct: 0.2 }, error: { code: 'TRUNCATED' },
+    type: 'result', ok: false, text: 'fixture-response', threadId: fixtureThread, truncated: true,
+    cost: { dailyPct: 1.2, combinedPct: 0.2 }, usage: { usdMicros: 2134 }, error: { code: 'TRUNCATED' },
     pulled: [{ path: 'probe.txt', bytes: 12 }],
   });
   expect(await readFile(join(pull, 'probe.txt'), 'utf8')).toBe('last version');
@@ -204,6 +228,7 @@ test('Ctrl-C keeps the partial answer, records the interruption and releases the
 test('uses the reviewer profile, writes a report and maps the verdict to exit 10', async () => {
   const reviewText = 'VERDICT: FAIL\n\n## REQUIREMENTS\nfixture evidence';
   const { storage, chats } = await setup(sse(
+    { type: 'start', messageId: fixtureMessage }, { type: 'data-threadid', data: fixtureThread },
     { type: 'text-delta', id: 'text', delta: reviewText }, { type: 'finish', finishReason: 'stop' }, '[DONE]',
   ));
   const brief = join(storage.data, 'brief.md');
@@ -217,11 +242,53 @@ test('uses the reviewer profile, writes a report and maps the verdict to exit 10
   expect(response.stderr).toEqual([]);
   expect(response.events).toEqual([expect.objectContaining({
     text: reviewText, verdict: 'FAIL', model: 'gpt-6-1-sol', effort: 'high', base: 'HEAD', files: [], out,
-    error: expect.objectContaining({ code: 'REVIEW_FAIL' }),
+    error: expect.objectContaining({ code: 'REVIEW_FAIL' }), usage: expect.objectContaining({ usdMicros: 2134 }),
   })]);
   expect(chats).toEqual([expect.objectContaining({ enabledTools: [] })]);
   expect(await readFile(out, 'utf8')).toContain('- Verdict: FAIL\n- Truncated: false\n\n' + reviewText);
   expect(JSON.parse(await readFile(storage.history, 'utf8'))).toMatchObject({ cmd: 'review', errorCode: 'REVIEW_FAIL' });
+});
+
+test.each([true, false])('resolves ask before the lock and reports exact usage alongside quota deltas (json: %s)', async json => {
+  const { storage, chats, checks } = await setup(sse(
+    { type: 'start', messageId: fixtureMessage },
+    { type: 'text-delta', id: 'text', delta: 'Done.' }, { type: 'finish', finishReason: 'stop' }, '[DONE]',
+  ));
+  await writeFile(storage.listCache, JSON.stringify({
+    savedAt: new Date().toISOString(), mode: 'recent', query: null, cursor: null, isDone: true,
+    items: [{ n: 1, id: fixtureThread, title: 'File Writing Test', updatedAt: 1795442843246 }],
+  }));
+  const response = await capture(() =>
+    runRequest({ ...shared, json, quiet: false }, { ...ask, thread: '1' }, ['input'], signal()), json);
+  expect(response.exit).toBe(0);
+  if (json) expect(response.events[0]).toMatchObject({ ok: true, usage: { usdMicros: 2134 } });
+  else expect(response.stderr.join('')).toContain('$0.0021 · 1.2% day / 0.2% week');
+  expect(checks).toEqual([fixtureThread]);
+  expect(chats).toEqual([expect.objectContaining({ id: fixtureThread })]);
+  expect(JSON.parse(await readFile(storage.history, 'utf8'))).toMatchObject({
+    cost: { dailyPct: 1.2, combinedPct: 0.2 },
+    usage: { usdMicros: 2134, usd: 0.002134, promptTokens: 7995, completionTokens: 90, reasoningTokens: 0,
+      totalTokens: 8085, incomplete: false, quotaCharged: true, modelId: 'google/gemini-3.1-flash-lite' },
+  });
+});
+
+test('a failed messages lookup warns once and does not change the ask result', async () => {
+  await setup(sse({ type: 'data-threadid', data: fixtureThread }, { type: 'finish', finishReason: 'stop' }, '[DONE]'), false, 500);
+  const response = await capture(() => runRequest({ ...shared, quiet: false }, ask, ['input'], signal()));
+  expect(response.exit).toBe(0);
+  expect(response.events[0]).toMatchObject({ ok: true, usage: null, cost: { dailyPct: 1.2, combinedPct: 0.2 } });
+  expect(response.stderr.filter(line => line.includes('Could not read the exact cost:'))).toHaveLength(1);
+  expect(response.stderr.join('')).toContain('HTTP 500');
+});
+
+test('an unknown ask reference returns usage before taking the lock or sending anything', async () => {
+  const { storage, chats, checks } = await setup('');
+  const response = await capture(() => runRequest(shared, { ...ask, thread: 'no-such-thread' }, ['input'], signal()));
+  expect(response.exit).toBe(1);
+  expect(response.events[0].error).toEqual({ code: 'USAGE', message: "No such chat (or it isn't yours): no-such-thread" });
+  expect(checks).toEqual(['no-such-thread']);
+  expect(chats).toEqual([]);
+  await expect(stat(storage.lock)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 test('a bare ask in an interactive terminal fails fast with USAGE instead of waiting for stdin', async () => {

@@ -6,6 +6,7 @@ import { appearsSwapped, sendChat } from '../api/chat.js';
 import { Discovery } from '../api/discovery.js';
 import { SiteData, type Quota } from '../api/data.js';
 import { ChatStream } from '../api/sse.js';
+import { Threads } from '../api/threads.js';
 import { pullFiles } from '../api/workspace.js';
 import { keychain } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
@@ -13,8 +14,9 @@ import { loadConfig, preferences, validateEffort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import { emptyResult, Output, type OutputOptions, type RequestResult } from '../output.js';
 import { paths } from '../paths.js';
+import { ChatReferences, parseChatRef } from '../util/chatref.js';
 import { inlineFiles, inputGuard } from '../util/files.js';
-import { appendHistory, estimateCost, readHistory, round } from '../util/history.js';
+import { appendHistory, estimateCost, exactUsage, readHistory, round } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 import { assembleReview, verdict } from '../util/review.js';
 
@@ -120,7 +122,6 @@ export async function runRequest(
 ) {
   const output = new Output(shared);
   const result = emptyResult(!!review);
-  result.threadId = options.thread ?? null;
   if (review) result.base = review.base;
   const start = performance.now();
   const duration = () => round((performance.now() - start) / 1000);
@@ -177,10 +178,28 @@ export async function runRequest(
     chars = prompt.length;
     inputGuard(prompt, shared.maxInput, !!review);
 
-    if (shared.lock) release = await takeLock(storage.lock, shared.lockWait, signal, error => lockLost.abort(error));
-    auth = new Auth(storage, config, keychain, signal, warn);
+    const openSession = () => new Auth(storage, config, keychain, signal, warn);
+    let discovery: Discovery | undefined;
+    if (!review && options.thread !== undefined) {
+      parseChatRef(options.thread);
+      const session = openSession();
+      auth = session;
+      await session.ensure();
+      discovery = new Discovery(storage.endpoints, session.http, warn);
+      const refs = new ChatReferences(new Threads(discovery), storage.listCache, text => session.http.redact(text));
+      result.threadId = (await refs.resolveChat(options.thread)).id;
+    }
+    if (shared.lock) {
+      release = await takeLock(storage.lock, shared.lockWait, signal, error => lockLost.abort(error));
+      // Logout can run while we wait. Load the session again under the lock before sending chat.
+      auth = undefined;
+      discovery = undefined;
+    }
+    auth ??= openSession();
     await auth.ensure();
-    const data = new SiteData(new Discovery(storage.endpoints, auth.http, warn));
+    discovery ??= new Discovery(storage.endpoints, auth.http, warn);
+    const data = new SiteData(discovery);
+    const threads = new Threads(discovery);
     const [quota, estimates, economy, history] = await allSettledOrThrow([
       data.quota(), data.estimates(), data.economy(), readHistory(storage.history),
     ] as const);
@@ -200,9 +219,10 @@ export async function runRequest(
     if (!shared.force) budgetGuard(quota, estimated, selected.maxCost, warn);
 
     sent = true;
-    await sendChat(auth.http, stream, {
+    const startedAt = Date.now();
+    const proposedId = await sendChat(auth.http, stream, {
       model: selected.model, effort: selected.effort, prompt,
-      thread: review ? undefined : options.thread, web: !review && selected.web,
+      thread: result.threadId ?? undefined, web: !review && selected.web,
     }, options.timeout);
     copyStream();
 
@@ -221,6 +241,14 @@ export async function runRequest(
         if (signal.aborted) throw error;
         requestError = failure(error);
         if (result.truncated) warn(requestError.message);
+      }
+    }
+    if (result.threadId) {
+      try {
+        result.usage = exactUsage(await threads.getMessages(result.threadId), [stream.messageId, proposedId], startedAt);
+        if (result.usage?.modelId) result.usage.modelId = auth.http.redact(result.usage.modelId);
+      } catch (error) {
+        warn('Could not read the exact cost: ' + failure(error).message);
       }
     }
     try {
@@ -256,7 +284,7 @@ export async function runRequest(
         await appendHistory(storage.history, {
           ts: new Date().toISOString(), cmd: review ? 'review' : 'ask', model: result.model, effort: result.effort,
           modelUsed: result.modelUsed, threadId: result.threadId, promptChars: chars, estimatedCombinedPctRaw: raw,
-          estimatedCombinedPct: result.estimate.combinedPct, cost: result.cost, durationSec: result.durationSec,
+          estimatedCombinedPct: result.estimate.combinedPct, cost: result.cost, usage: result.usage, durationSec: result.durationSec,
           finishReason: result.finishReason, swapped, ok: !requestError,
           ...(requestError ? { errorCode: requestError.code } : {}),
         });

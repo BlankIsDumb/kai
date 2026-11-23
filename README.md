@@ -25,8 +25,11 @@ Headless environments can supply both `KAI_USERNAME` and `KAI_PASSWORD`. They ov
 | `kai status --json` | Show session expiry, credential availability and local paths. |
 | `kai quota` | Show daily and combined weekly quota and Economy Mode. |
 | `kai models --sort cost` | Show supported models, estimates and historical cost multipliers. |
+| `kai list`, `kai list --more`, `kai list --search physics` | List recent chats, show the next page or search by title. |
+| `kai show 2`, `kai show 2 --history 4 --full` | Print chat history or show the last four messages in full. |
 | `kai ask "Explain this file" -f src/cli.ts --max-cost 2` | Stream a prompt with one text attachment and cap estimated daily cost. |
 | `kai ask --thread THREAD_ID --pull output "Update the notes"` | Continue a thread and download files written by the model. |
+| `kai ask --thread 2 "and now in Thai?"` | Continue chat #2 from the last list. |
 | `kai review --brief docs/briefs/phase-1.md --base HEAD --out review.md` | Review a Git patch against its brief and save Markdown. |
 | `kai config get defaults.model` | Read a setting. |
 | `kai config set defaults.effort high` | Update a setting. |
@@ -34,6 +37,8 @@ Headless environments can supply both `KAI_USERNAME` and `KAI_PASSWORD`. They ov
 | `kai doctor --rediscover` | Run diagnostics and refresh server-function discovery. |
 
 `kai ask` reads stdin when the prompt is omitted or `-`. Use `--thread` to continue a conversation and `--web` to enable search. `--force` skips kai's estimated cost guard and local quota check. The site's own limits still apply. `--no-lock` skips the request lock.
+
+Chat numbers refer to the last `kai list` and expire after 24 hours.
 
 ## Exit codes
 

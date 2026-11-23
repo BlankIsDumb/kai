@@ -5,6 +5,8 @@ import { authRequired, KaiError, readObject } from '../errors.js';
 type RequestOptions = RequestInit & { bearer?: boolean; chat?: boolean; recover?: false };
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
 const storageHost = /^[a-z0-9-]+\.s3\.kmitl\.ac\.th$/i;
+const httpsUrl = /https:\/\/[^\s<>"'`]+/gi;
+const storageSignature = /[?&](?:X-Amz-Signature|X-Goog-Signature)=/i;
 const userAgent = `kai-cli/${version} (node ${process.version}; ${process.platform})`;
 
 export class Http {
@@ -25,6 +27,7 @@ export class Http {
   }
 
   redact(message: string) {
+    message = message.replace(httpsUrl, url => storageSignature.test(url) ? '[redacted]' : url);
     const secrets = [...this.secrets, this.session.jwt?.token,
       ...(this.session.jar.serializeSync()?.cookies ?? []).map(cookie => cookie.value)];
     for (const secret of secrets.sort((a, b) => (b?.length ?? 0) - (a?.length ?? 0))) {

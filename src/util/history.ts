@@ -1,15 +1,39 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import type { Message } from '../api/threads.js';
 import type { Effort } from '../config.js';
 import { readObject, type ErrorCode } from '../errors.js';
 import { isMissing } from '../paths.js';
 
 export type Cost = { dailyPct: number; combinedPct: number };
+export type Usage = {
+  usdMicros: number | null; usd: number | null; promptTokens: number | null; completionTokens: number | null;
+  reasoningTokens: number | null; totalTokens: number | null; incomplete: boolean | null;
+  quotaCharged: boolean | null; modelId: string | null;
+};
 export type HistoryRow = {
   ts: string; cmd: 'ask' | 'review'; model: string; effort: Effort; modelUsed: string | null; threadId: string | null;
   promptChars: number; estimatedCombinedPctRaw: number | null; estimatedCombinedPct: number | null; cost: Cost | null;
-  durationSec: number; finishReason: string | null; swapped: boolean; ok: boolean; errorCode?: ErrorCode;
+  usage: Usage | null; durationSec: number; finishReason: string | null; swapped: boolean; ok: boolean; errorCode?: ErrorCode;
 };
+
+export function exactUsage(messages: Message[], ids: (string | null)[], startedAt: number): Usage | null {
+  const assistants = messages.filter(message => message.role === 'assistant').reverse();
+  // Prefer the server's start event, then the proposed ID. Timestamps are a fallback for
+  // streams that do not provide either ID in saved history.
+  const match = ids.filter(id => id !== null).map(id => assistants.find(message => message.messageId === id))
+    .find(message => message !== undefined) ?? assistants.find(message => message.createdAt >= startedAt);
+  const meta = match?.metadata;
+  if (!meta) return null;
+  return {
+    usdMicros: meta.usdMicros ?? null, usd: meta.usdMicros == null ? null : meta.usdMicros / 1e6,
+    promptTokens: meta.promptTokens ?? null, completionTokens: meta.completionTokens ?? null,
+    reasoningTokens: meta.reasoningTokens ?? null, totalTokens: meta.totalTokens ?? null,
+    incomplete: meta.incomplete ?? null, quotaCharged: meta.quotaCharged ?? null, modelId: meta.modelId ?? null,
+  };
+}
+
+export const formatUsd = (value: number) => '$' + value.toFixed(4);
 
 export async function appendHistory(path: string, row: HistoryRow) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });

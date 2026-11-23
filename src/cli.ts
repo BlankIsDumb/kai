@@ -2,6 +2,7 @@
 import { Command, CommanderError, InvalidArgumentError, Option } from 'commander';
 import { configCommand, manageCommand } from './commands/manage.js';
 import { runRequest, type AskOptions, type ReviewOptions, type SharedOptions } from './commands/request.js';
+import { listCommand, showCommand } from './commands/threads.js';
 import { failure, KaiError } from './errors.js';
 import { emptyResult, Output } from './output.js';
 
@@ -34,14 +35,14 @@ const program = new Command()
   .configureOutput({ writeErr: () => {} })
   .option('--json', 'print JSON')
   .option('--stream-json', 'stream NDJSON events for ask')
-  .option('--quiet', 'suppress stderr diagnostics')
-  .option('--max-input <chars>', 'maximum assembled prompt size', numeric('Maximum input', 1, undefined, true), 600_000)
-  .option('--lock-wait <sec>', 'seconds to wait for the request lock', numeric('Lock wait', 0), 600)
-  .option('--no-lock', 'skip the request lock')
-  .option('--force', 'skip the cost and quota guards');
+  .option('--quiet', 'suppress stderr diagnostics');
 
 function requestOptions(command: Command) {
   return command
+    .option('--max-input <chars>', 'maximum assembled prompt size', numeric('Maximum input', 1, undefined, true), 600_000)
+    .option('--lock-wait <sec>', 'seconds to wait for the request lock', numeric('Lock wait', 0), 600)
+    .option('--no-lock', 'skip the request lock')
+    .option('--force', 'skip the cost and quota guards')
     .option('-m, --model <id>', 'requested model')
     .addOption(new Option('-e, --effort <level>', 'reasoning effort').choices(['low', 'medium', 'high']))
     .option('-p, --profile <name>', 'use a config profile')
@@ -52,7 +53,7 @@ function requestOptions(command: Command) {
 
 requestOptions(program.command('ask [prompt...]').description('Send a prompt and stream the answer'))
   .option('-f, --file <path>', 'inline a text file (repeatable)', collect)
-  .option('--thread <id>', 'continue a thread')
+  .option('--thread <chat>', 'continue a chat by id or list number')
   .option('--web', 'enable the web_search tool')
   .option('--no-web', 'disable web search from the selected config')
   .option('--pull <dir>', 'download files written by workspace tools')
@@ -72,6 +73,30 @@ requestOptions(program.command('review').description('Check a patch against a br
     const shared = command.optsWithGlobals<SharedOptions>();
     if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
     process.exitCode = await runRequest(shared, options, [], run.signal, options);
+  });
+
+function rejectStreamJson(command: Command) {
+  return command.hook('preAction', (_command, action) => {
+    if (action.optsWithGlobals().streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
+  });
+}
+
+rejectStreamJson(program.command('list').description('List your recent chats'))
+  .option('--limit <n>', 'maximum chats to show', numeric('Limit', 1, 100, true), 20)
+  .option('--more', 'show the next page of the last list')
+  .option('--search <text>', 'search chat titles')
+  .action(async (_options: unknown, command: Command) => {
+    process.exitCode = await listCommand(command.optsWithGlobals<Parameters<typeof listCommand>[0]>(), run.signal);
+  });
+
+rejectStreamJson(program.command('show <chat>').description("Print a chat's history"))
+  .addOption(new Option('--history <n>', 'number of recent messages').argParser(numeric('History', 1, 500, true))
+    .default(10).conflicts('all'))
+  .option('--all', 'show every message')
+  .option('--full', 'disable text truncation')
+  .option('--reasoning', 'include model reasoning')
+  .action(async (ref: string, _options: unknown, command: Command) => {
+    process.exitCode = await showCommand(ref, command.optsWithGlobals<Parameters<typeof showCommand>[1]>(), run.signal);
   });
 
 function manage(command: Command) {

@@ -1,0 +1,170 @@
+# ai.kmitl.ac.th: API notes (reverse-engineered, 2026-11-23)
+
+This is an unofficial interface; anything here can change when the site redeploys. "Verified" means it was observed
+live against the real site on 2026-11-23. "From bundle" means it was read from the site's JavaScript but not exercised.
+
+Origin: `https://ai.kmitl.ac.th`. Stack: TanStack Start (React SPA + server functions), Vercel AI SDK v5 chat,
+Better Auth with the SSO (OIDC) plugin.
+
+## 1. Authentication
+
+### 1.1 Sign-in flow (verified up to the IdP page)
+1. `POST /api/auth/sign-in/sso`, JSON body `{"providerId":"kmitl","callbackURL":"/chat"}`, no cookies needed.
+   The response is JSON `{ "url": "https://sso.kmitl.ac.th/realms/kmitl/protocol/openid-connect/auth?client_id=…&code_challenge=…&code_challenge_method=…&redirect_uri=…&response_type=…&scope=…&state=…" }`
+   and it sets state cookies on ai.kmitl.ac.th. Keep them: the callback needs them.
+2. `GET` that URL, which leads to the **Keycloak** login page (realm `kmitl`). The page is rendered client-side by a
+   Keycloakify theme, but the HTML contains a `const kcContext = { … }` object (see
+   `fixtures/keycloak-login-excerpt.html`) with:
+   - `url.loginAction`: the form POST target, JSON-escaped (`\/`). It is
+     `https://sso.kmitl.ac.th/realms/kmitl/login-actions/authenticate?session_code=…&execution=…&client_id=…&tab_id=…`.
+   - `realm.password: true` and `loginWithEmailAllowed: true`, so a username/password form exists.
+   - `social.providers`: `google` and `microsoft` identity-provider buttons (with relative `loginUrl`).
+   - `pageId: "login"`.
+3. Standard Keycloak password login is `POST loginAction`, `application/x-www-form-urlencoded`, with fields
+   `username`, `password` (optionally `credentialId=`), sending the Keycloak cookies (`AUTH_SESSION_ID`,
+   `KC_RESTART`, …) from step 2. On success Keycloak 302s to the `redirect_uri` on ai.kmitl.ac.th
+   (`redirect_uri` is verified as `https://ai.kmitl.ac.th/api/auth/sso/callback/kmitl`, scope
+   `openid email profile`, response_type `code`, with PKCE). Follow it with the ai.kmitl.ac.th cookies: Better
+   Auth then sets the session cookie and redirects to `/chat`. On a wrong password Keycloak returns 200 with the
+   login page again: a new `kcContext` that has a `message` object (type `error`). **Not verified live**, because
+   it needs the user's password.
+4. If a Keycloak SSO session is still alive (cookies `KEYCLOAK_SESSION`, `KEYCLOAK_IDENTITY`), step 2 redirects
+   straight back to the callback with no form.
+- The user's account has **no OTP/2FA** (per the user, on both machines).
+- Which button the user actually uses (password form vs Google vs Microsoft) is **not yet confirmed**.
+
+### 1.2 Session (verified)
+- `GET /api/auth/get-session` with the session cookie returns
+  `{ session: { expiresAt, createdAt, updatedAt, … }, user: { id, name, email, role, … } }`, or `null` when signed out.
+  Session lifetime is **7 days** from creation; Better Auth may extend it on use (`updateAge`, unconfirmed).
+  Responses can carry `Set-Cookie` that refreshes the session cookie, so always store updated cookies.
+- The cookie names were not readable from page JS (httpOnly). Treat the jar as opaque: store every cookie the
+  origin sets.
+- Sign-out in the UI goes to `GET /api/auth/sso/logout`.
+
+### 1.3 Bearer token (verified)
+- `GET /api/auth/token` (cookie auth) returns `{ "token": "<JWT>" }`. The JWT is 3-part, lifetime **72 h**
+  (`exp - iat = 259200`), with claims `iat, exp, iss, aud, sub, id, name, email, role, …`.
+- **`POST /api/chat` needs BOTH the session cookie AND `Authorization: Bearer <JWT>`.** Bearer alone (cookies
+  omitted) returns **401**.
+
+## 2. Chat (verified)
+
+### 2.1 Request
+`POST /api/chat`, headers `content-type: application/json`, `authorization: Bearer <JWT>`, plus cookies.
+```json
+{
+  "id": "<threadId>",                 // OMIT to start a new thread (verified: new thread created)
+  "proposedNewAssistantId": "<random id>",
+  "model": "gpt-6-1-sol",             // model id, see 3.2
+  "message": { "role": "user", "messageId": "<random id>", "parts": [ { "type": "text", "text": "…" } ] },
+  "enabledTools": [],                  // UI default is ["web_search"]; [] disables web search
+  "tutorMode": false,
+  "imageSize": "1:1",
+  "reasoningEffort": "high",          // "low" | "medium" | "high" (only values in the UI)
+  "mcpOverrides": {},
+  "trigger": "submit-message"
+}
+```
+The random ids the UI uses are 21-char nanoid-style strings; any unique `[A-Za-z0-9_-]{21}` works.
+
+### 2.2 Response
+`200`, `content-type: text/event-stream`, AI SDK v5 UI-message stream. Each event is `data: <json>\n\n`, and it
+ends with `data: [DONE]`. Event types seen:
+- `start` `{messageId}`
+- `data-threadid` `{data: threadId}`, `data-streamid` `{data: streamId}`, `data-modelname` `{data: "GPT 6.1 Sol"}`
+  (the display name of the model that actually ran)
+- `start-step` / `finish-step`
+- `reasoning-start|delta|end` (the delta is usually empty or redacted for Claude models)
+- `text-start` / `text-delta` `{id, delta}` / `text-end`
+- `tool-input-start` `{toolCallId, toolName}`, `tool-input-delta` `{inputTextDelta}`,
+  `tool-input-available` `{toolCallId, toolName, input}`, `tool-output-available` `{toolCallId, output}`
+- `finish` `{finishReason: "stop" | "length" | …}`. **`length` means the output was cut off** (seen with Opus 5.5
+  high on a 70 KB prompt).
+- `message-metadata` `{messageMetadata: {incomplete: bool}}`
+- Expected but not yet seen: AI SDK `error` events `{type:"error", errorText}`, and non-2xx JSON errors. The client
+  bundle maps error codes such as `rate_limit:chat` ("You have reached your weekly usage quota"),
+  `unauthorized:auth`, `forbidden:auth`, `not_found:chat`, `forbidden:chat`.
+- Resume a dropped stream: `GET /api/chat-stream/<streamId>` with the same headers (from bundle).
+
+Fixtures: `fixtures/sse-text.txt` (real), `fixtures/sse-tools-truncated.txt` (a real tool stream, with reasoning
+events and `finishReason: length` spliced in for test coverage).
+
+### 2.3 Model-side workspace tools (verified)
+The model has its own **per-thread** workspace, with tools `list_files`, `read_file`, `write_file`, `edit_file` and
+`present_files`. They are always available (they are not part of `enabledTools`). `write_file` output:
+`{path, fileId, versionId, version, size, created}`. `edit_file` presumably returns the same shape (unverified).
+
+### 2.4 Downloading workspace files (verified)
+`GET /api/workspace/file?v=<versionId>` (cookies) returns the raw file content (verified: returned `hello from probe`).
+Optional `&inline=1`.
+
+### 2.5 Uploads (from bundle, unverified)
+`POST /api/files/upload`, multipart `file` + `fileName`, returns `{ key }`. The chat composer reads text/code files
+client-side and inlines them, and sends images as AI SDK `{type:"file", mediaType, filename, url: <data URL>}`
+parts. Phase 2.
+
+## 3. Server functions (verified)
+
+### 3.1 Calling convention
+- `GET /_serverFn/<64-hex id>`, headers `x-tsr-serverFn: true`, `accept: application/json`, plus cookies.
+- With arguments: add query `?payload=<JSON>`, where the JSON is **seroval** `toJSON` output of `{ data: <args> }`,
+  shaped `{"t":<node>,"f":127,"m":[]}` (`fixtures/serverfn-payload-threadId.json`).
+- The response is `application/json` with header `x-tss-serialized: true`. The body is a seroval JSON node tree
+  for `{ result, error, context }`. Node types seen: `t:0` number (`s`), `t:1` string (`s`), `t:2` constant
+  (`s`: 0 null, 1 undefined, 2 true, 3 false), `t:9` array (`a`), `t:10` object (`p.k` keys / `p.v` values),
+  `t:11` null-prototype object.
+  Decode with the `seroval` package (`fromJSON`) or a small decoder covering those types.
+- **Ids are content hashes and change when the site redeploys.** Discover them (see 3.3) instead of hard-coding.
+
+### 3.2 Functions needed in phase 1 (ids as of 2026-11-23, identification by result shape)
+| Purpose | Args | Result shape (keys) | id prefix on 2026-11-23 |
+|---|---|---|---|
+| Quota | none | `daily`, `weekly`, `combined`, each `{usedPercent, remainingPercent, resetAt(ms), status}` | `9da4a69182` |
+| Cost estimates | none | `estimates: { <modelId>: {weeklyPercent, weeklyPercentPer100kTokens} }` | `6c22bf683e` |
+| Economy mode | none | `enabled, allowedModelIds[], fallbackModelId, modelAliases, title, message, enabledAt` | `b7c58c91d9` |
+| User settings | none | `userId, defaultModelId, favoriteModelIds, quota{used,total,resetAt}, …` | `a8bbe18750` |
+| Workspace list (phase 2) | `{threadId}` | array of `{id, path, versionId, version, size, contentType, kind, editable, source, createdAt, updatedAt}` | `706740198c` |
+| Get thread (phase 2) | `{threadId}` | `{id, title, createdAt, updatedAt, isLive, currentStreamId, …}` | `dc396efe00` |
+| Thread messages (phase 2) | `{threadId}` | array of `{id, threadId, messageId, role, parts[], createdAt, …}` | `1b638e8ca6` |
+| Thread list (phase 2) | paginated | `{page[], isDone, continueCursor}` | `94ddffffd2` |
+
+Model ids seen in the estimates (2026-11-23): `claude-fable-5`, `claude-fable-5-1`, `claude-fable-5-2`,
+`claude-haiku-4-5`, `claude-haiku-5-5`, `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-4-5`, `claude-sonnet-4-6`,
+`claude-sonnet-5`, `claude-sonnet-5-5`, `deepseek-v4-1-flash`, `deepseek-v4-pro`, `gemini-3.1-pro`, `gemini-3.5-flash`,
+`gemini-3.5-flash-lite`, `gemini-3.7-flash`, `gemini-3.8-flash`, `gemini-4-argon`, `google/gemini-3.1-flash-lite`
+(the UI default), `gpt-5`, `gpt-5-1`, `gpt-5-2`, `gpt-5-3-codex`, `gpt-5-5`, `gpt-5-6-luna`, `gpt-5-6-sol`,
+`gpt-5-6-terra`, `gpt-5-mini`, `gpt-5-nano`, `gpt-6-1-sol`, `gpt-6-astra`, `gpt-6-luna`, `gpt-6-sol`, `grok-4.7`,
+`kimi-k3`, `perplexity/sonar-pro`.
+
+### 3.3 Discovery (designed, not built)
+1. `GET /chat` (HTML), and find the main module `<script type="module" src="/assets/index-<hash>.js">`. Its
+   filename is the cache key.
+2. Download the main module plus every `assets/*.js` it references (about 140 files, roughly 1–2 MB total).
+3. Regex the GET server functions: `` \.handler\(\w+\(`([0-9a-f]{64})`\)\) `` preceded by
+   `` ({method:`GET`}) `` (pattern seen: ``X=pe({method:`GET`}).handler(de(`<hash>`))``). There are about 30.
+4. Call each with no payload and classify it by the result keys (table 3.2). Functions that need arguments or admin
+   rights fail harmlessly. Only GET functions are probed, never POST.
+
+## 4. Quota semantics (measured 2026-11-23)
+- `daily` resets at 02:00 UTC. `weekly.resetAt` was Sun 2026-11-29 17:00 UTC. `weekly.usedPercent` stayed 0
+  all day while `daily` and `combined` moved, so `combined` behaves like the real weekly budget.
+- `combined` moves about 1/6 as much as `daily`, so the daily cap is about 1/6 of the weekly budget.
+- While a request is running the server **reserves** budget: daily went 3.8%→28.8% during an Opus run, and settled
+  at 73.1% after it.
+- Accounting settles within a few seconds after the stream ends.
+- The site's estimates are rough lower bounds. Measured vs the `per100kTokens × input tokens` estimate:
+  - GPT 6.1 Sol high: about 4× the estimate (20k-token input cost 1.68% combined).
+  - Opus 5.5 high: about 7× the estimate (11.5% combined).
+- Measured runs on the same ~20k-token review prompt:
+
+  | Model | Effort | Time | Daily | Combined | finishReason |
+  |---|---|---|---|---|---|
+  | Opus 5.5 | high | 229 s | +69% | +11.5% | `length` |
+  | GPT 6.1 Sol | high | 141 s | +10.1% | +1.68% | `stop` |
+- Failed or aborted requests are not charged (per the site's own onboarding text).
+
+## 5. Economy Mode
+When `enabled`, the **web UI** silently swaps any model not in `allowedModelIds` to `fallbackModelId`, and Image
+Studio and Movie Maker are paused. Whether the server itself rejects or swaps a direct API call to a premium model
+is unknown. Check `data-modelname` in the stream.

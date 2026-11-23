@@ -1,0 +1,50 @@
+data: {"type":"start","messageId":"3aszrdwwckz1uwrvh79n"}
+
+data: {"type":"data-threadid","data":"wF0qVq7q7D8Lc-kmrVJal"}
+
+data: {"type":"data-streamid","data":"fwEqQ2H4N31rOVxEC8rTB"}
+
+data: {"type":"data-modelname","data":"Gemini 3.1 Flash Lite"}
+
+data: {"type":"start-step"}
+
+data: {"type":"tool-input-start","toolCallId":"call_1490616805765503161","toolName":"write_file","dynamic":false}
+
+data: {"type":"tool-input-delta","toolCallId":"call_1490616805765503161","inputTextDelta":"{\"path\":\"probe.txt\",\"content\":\"hello from probe\"}"}
+
+data: {"type":"tool-input-available","toolCallId":"call_1490616805765503161","toolName":"write_file","input":{"path":"probe.txt","content":"hello from probe"}}
+
+data: {"type":"tool-output-available","toolCallId":"call_1490616805765503161","output":{"path":"probe.txt","fileId":"mFIbKCT_D5NDjy5qydFZy","versionId":"AV1g8pjIHCcIrmz52HS0R","version":1,"size":16,"created":true},"dynamic":false}
+
+data: {"type":"finish-step"}
+
+data: {"type":"start-step"}
+
+data: {"type":"tool-input-start","toolCallId":"call_10376814223685828831","toolName":"present_files","dynamic":false}
+
+data: {"type":"tool-input-available","toolCallId":"call_10376814223685828831","toolName":"present_files","input":{"paths":["probe.txt"]}}
+
+data: {"type":"finish-step"}
+
+data: {"type":"start-step"}
+
+data: {"type":"reasoning-start","id":"rs-0"}
+
+data: {"type":"reasoning-delta","id":"rs-0","delta":"."}
+
+data: {"type":"reasoning-end","id":"rs-0"}
+
+data: {"type":"text-start","id":"txt-0"}
+
+data: {"type":"text-delta","id":"txt-0","delta":"done."}
+
+data: {"type":"text-end","id":"txt-0"}
+
+data: {"type":"finish-step"}
+
+data: {"type":"finish","finishReason":"length"}
+
+data: {"type":"message-metadata","messageMetadata":{"incomplete":false}}
+
+data: [DONE]
+

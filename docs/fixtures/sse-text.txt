@@ -1,0 +1,24 @@
+data: {"type":"start","messageId":"0xlYBu2URLOyCQDi4xdCB"}
+
+data: {"type":"data-threadid","data":"wF0qVq7q7D8Lc-kmrVJal"}
+
+data: {"type":"data-streamid","data":"tmJblrZubc147fQ0uYmEN"}
+
+data: {"type":"data-modelname","data":"Gemini 3.1 Flash Lite"}
+
+data: {"type":"start-step"}
+
+data: {"type":"text-start","id":"txt-0"}
+
+data: {"type":"text-delta","id":"txt-0","delta":"pong"}
+
+data: {"type":"text-end","id":"txt-0"}
+
+data: {"type":"finish-step"}
+
+data: {"type":"finish","finishReason":"stop"}
+
+data: {"type":"message-metadata","messageMetadata":{"incomplete":false}}
+
+data: [DONE]
+

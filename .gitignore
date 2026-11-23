@@ -4,3 +4,4 @@ coverage/
 *.log
 .env
 .kai-home/
+.tmp-test/

@@ -30,16 +30,34 @@ export type ReviewOptions = AskOptions & {
   failOn: 'fail' | 'issues' | 'never';
 };
 
-function budgetGuard(
-  quota: Quota, estimate: { dailyPct: number }, maxCost: number | null,
+// Bucket statuses seen live: "available", and "low" (the daily bucket at ~10% remaining, 2026-11-23).
+// "low" is a warning, not a block. Anything that reads like a hard stop, or no remaining budget, blocks.
+const usableStatus = /^(?:available|low)$/i;
+const blockedStatus = /exhaust|deplet|block|exceed|limit|disabled|suspend|unavailable/i;
+
+export function bucketBlocked(bucket: Quota['daily']) {
+  return bucket.remainingPercent <= 0 || (!usableStatus.test(bucket.status) && blockedStatus.test(bucket.status));
+}
+
+export function budgetGuard(
+  quota: Quota, estimate: { dailyPct: number }, maxCost: number | null, warn: (message: string) => void = () => {},
 ) {
-  const dailyBlocked = quota.daily.status !== 'available' || estimate.dailyPct > quota.daily.remainingPercent;
-  const combinedBlocked = quota.combined.status !== 'available';
+  for (const [name, bucket] of [['daily', quota.daily], ['combined', quota.combined]] as const) {
+    if (!usableStatus.test(bucket.status) && !blockedStatus.test(bucket.status)) {
+      warn('Unrecognised ' + name + ' quota status "' + bucket.status + '"; continuing.');
+    }
+  }
+  const dailyBlocked = bucketBlocked(quota.daily) || estimate.dailyPct > quota.daily.remainingPercent;
+  const combinedBlocked = bucketBlocked(quota.combined);
   if (dailyBlocked || combinedBlocked) {
     const resets = [dailyBlocked ? quota.daily : undefined, combinedBlocked ? quota.combined : undefined]
       .filter(bucket => bucket !== undefined).map(bucket => new Date(bucket.resetAt).toLocaleString());
-    throw new KaiError('BUDGET', 'Insufficient quota for an estimated ' + round(estimate.dailyPct) +
-      '% of the daily budget. Resets ' + [...new Set(resets)].join(' / ') + '.');
+    const reason = estimate.dailyPct > quota.daily.remainingPercent && !bucketBlocked(quota.daily) && !combinedBlocked
+      ? 'The estimated ' + round(estimate.dailyPct) + '% of the daily budget exceeds the ' +
+        round(quota.daily.remainingPercent) + '% remaining.'
+      : 'The quota is used up (daily ' + quota.daily.status + ', ' + round(quota.daily.remainingPercent) +
+        '% left; site bar ' + quota.combined.status + ', ' + round(quota.combined.remainingPercent) + '% left).';
+    throw new KaiError('BUDGET', reason + ' Resets ' + [...new Set(resets)].join(' / ') + '.');
   }
   if (maxCost !== null && estimate.dailyPct > maxCost) {
     throw new KaiError('BUDGET', 'Estimated daily cost ' + round(estimate.dailyPct) + '% exceeds the ' + maxCost + '% limit.');
@@ -179,7 +197,7 @@ export async function runRequest(
     const estimated = estimateCost(chars, modelEstimate.weeklyPercentPer100kTokens, history, selected.model);
     raw = estimated.raw;
     result.estimate = { dailyPct: estimated.dailyPct, combinedPct: estimated.combinedPct };
-    if (!shared.force) budgetGuard(quota, estimated, selected.maxCost);
+    if (!shared.force) budgetGuard(quota, estimated, selected.maxCost, warn);
 
     sent = true;
     await sendChat(auth.http, stream, {

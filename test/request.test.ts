@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { SITE, SessionStore } from '../src/auth/cookies.js';
-import { runRequest, setTerminalCheck, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
+import { budgetGuard, runRequest, setTerminalCheck, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
 import { emptyResult, Output } from '../src/output.js';
 import { paths } from '../src/paths.js';
 import { takeLock } from '../src/util/lock.js';
@@ -242,4 +242,20 @@ test('a bare ask in an interactive terminal fails fast with USAGE instead of wai
     fetcher.mockRestore();
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('budget guard: "low" is a warning, used-up or blocked buckets stop, and estimates above the remainder stop', () => {
+  const bucket = (status: string, remainingPercent: number) =>
+    ({ usedPercent: 100 - remainingPercent, remainingPercent, resetAt: 1795485600000, status });
+  const quota = (daily: ReturnType<typeof bucket>, combined = bucket('available', 80)) =>
+    ({ daily, weekly: bucket('available', 100), combined });
+  // Live 2026-11-23: daily status turned "low" at 10.5% remaining. That must not block a 1% request.
+  expect(() => budgetGuard(quota(bucket('low', 10.5)), { dailyPct: 1 }, null)).not.toThrow();
+  expect(() => budgetGuard(quota(bucket('low', 10.5)), { dailyPct: 12 }, null)).toThrow(/exceeds the 10\.5% remaining/);
+  expect(() => budgetGuard(quota(bucket('exhausted', 0)), { dailyPct: 0.1 }, null)).toThrow(/used up/);
+  expect(() => budgetGuard(quota(bucket('available', 50), bucket('limited', 5)), { dailyPct: 0.1 }, null)).toThrow(/used up/);
+  expect(() => budgetGuard(quota(bucket('available', 50)), { dailyPct: 5 }, 2)).toThrow(/exceeds the 2% limit/);
+  const warnings: string[] = [];
+  budgetGuard(quota(bucket('mystery', 50)), { dailyPct: 1 }, null, message => warnings.push(message));
+  expect(warnings).toEqual(['Unrecognised daily quota status "mystery"; continuing.']);
 });

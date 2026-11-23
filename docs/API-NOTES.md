@@ -184,3 +184,45 @@ estimates are found.
 When `enabled`, the **web UI** silently swaps any model not in `allowedModelIds` to `fallbackModelId`, and Image
 Studio and Movie Maker are paused. Whether the server itself rejects or swaps a direct API call to a premium model
 is unknown. Check `data-modelname` in the stream.
+
+## 6. Threads and message history (verified live 2026-11-23)
+
+Function ids are as of 2026-11-23, and these server functions **take arguments**: send
+`?payload=<seroval toJSON of {data: …}>` (§3.1). They were found in `threads-*.js`. The bundle's exported names are
+`s` (list), `a` (messages) and `i` (get).
+
+| Purpose | id prefix | data | result |
+|---|---|---|---|
+| List threads (recent first) | `94ddffffd2` | `{ numItems, cursor? }` (the cursor is `continueCursor` from the previous page; omit it for page 1) | `{ page: Thread[], isDone, continueCursor }` |
+| Get one thread | `dc396efe00` | `{ threadId }` | `Thread` |
+| Thread messages (all of them, no paging) | `1b638e8ca6` | `{ threadId }` | `Message[]`, oldest first |
+| Search threads (not probed yet) | in the `searchUserThreads` query | `{ query, numItems }` | probably a list of `Thread` |
+
+- `Thread` = `{ id, authorId, title, createdAt, updatedAt (ms), streamStartedAt, isLive, currentStreamId, pinned,
+  projectId, modelGroup ("text"), tutorMode }`. The site generates titles automatically ("File Writing Test").
+- `Message` = `{ id, threadId, messageId, type: "chat", role: "user" | "assistant", parts[], createdAt, updatedAt,
+  metadata }`.
+- User `metadata.turnContext.text` is a server-injected `<turn_context>Current time: …</turn_context>` block. Don't
+  show it.
+- Assistant parts are AI SDK UI parts:
+  - `{type:"text", text}`
+  - `{type:"reasoning", text}` (empty or redacted for Claude)
+  - `{type:"step-start"}`
+  - `{type:"tool-<name>", toolCallId, state:"output-available", input, output}`, where name is `write_file`,
+    `present_files` and so on
+- **Assistant `metadata` carries the exact usage and cost:**
+  `{ modelId, modelName, priceTier ("cheap" | "high" | …), usdMicros, quotaCharged, incomplete, promptTokens,
+  completionTokens, reasoningTokens, totalTokens, contextTokens, serverDurationMs, pricingSource:"kmitl-gateway",
+  rawUsage{…} }`. `incomplete: true` matches `finishReason: length`.
+- **The quota is a USD budget.** Daily% ≈ `usdMicros / 10_000`, so the daily cap is about **$1.00**. Site-bar
+  (combined)% ≈ `usdMicros / 60_000`, about **$6**. Checks:
+
+  | Message | usdMicros | Measured daily | Measured combined |
+  |---|---|---|---|
+  | Gemini Flash Lite tool call | 2 134 | +0.213% | +0.036% |
+  | Opus 5.5 high review (36k in, 25 600 out, capped) | 693 064 | +69% | +11.5% |
+- A tiny prompt still costs about 8k input tokens: the site's system prompt plus tool definitions.
+- The Opus output stopped at exactly **25 600 completion tokens**, apparently a server-side cap.
+
+Fixtures: `fixtures/serverfn-thread-list.json` (one page, 4 items) and `fixtures/serverfn-thread-messages-tools.json`
+(a user prompt plus an assistant reply with two `write_file` calls, a `present_files` call and text).

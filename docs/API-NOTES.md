@@ -194,9 +194,9 @@ Function ids are as of 2026-11-23, and these server functions **take arguments**
 | Purpose | id prefix | data | result |
 |---|---|---|---|
 | List threads (recent first) | `94ddffffd2` | `{ numItems, cursor? }` (the cursor is `continueCursor` from the previous page; omit it for page 1) | `{ page: Thread[], isDone, continueCursor }` |
-| Get one thread | `dc396efe00` | `{ threadId }` | `Thread` |
+| Get one thread | `dc396efe00` | `{ threadId }` | `Thread`, or **`null`** for an unknown or foreign id (HTTP 200, no error) |
 | Thread messages (all of them, no paging) | `1b638e8ca6` | `{ threadId }` | `Message[]`, oldest first |
-| Search threads (not probed yet) | in the `searchUserThreads` query | `{ query, numItems }` | probably a list of `Thread` |
+| Search threads (by title) | `5a19abd1eb` | `{ query, numItems }` | `{ page: Thread[], isDone, continueCursor }`. No match gives an empty `page` |
 
 - `Thread` = `{ id, authorId, title, createdAt, updatedAt (ms), streamStartedAt, isLive, currentStreamId, pinned,
   projectId, modelGroup ("text"), tutorMode }`. The site generates titles automatically ("File Writing Test").
@@ -224,5 +224,5 @@ Function ids are as of 2026-11-23, and these server functions **take arguments**
 - A tiny prompt still costs about 8k input tokens: the site's system prompt plus tool definitions.
 - The Opus output stopped at exactly **25 600 completion tokens**, apparently a server-side cap.
 
-Fixtures: `fixtures/serverfn-thread-list.json` (one page, 4 items) and `fixtures/serverfn-thread-messages-tools.json`
+Fixtures: `fixtures/serverfn-thread-search.json` (query "Beat", 2 hits), `fixtures/serverfn-thread-list.json` (one page, 4 items) and `fixtures/serverfn-thread-messages-tools.json`
 (a user prompt plus an assistant reply with two `write_file` calls, a `present_files` call and text).

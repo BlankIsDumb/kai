@@ -762,7 +762,9 @@ test('the next turn reuses its message lookup to recover a stopped charge in the
   await stopAnswer(tty);
   api.options.events = api.textEvents.replace(api.messageId, nextId);
   await tty.send('next');
-  expect(tty.log.stdout).toContain('gpt-6-1-sol · medium · 7% › ');
+  // The recovered older charge is already in the quota read by this turn, so it isn't subtracted again.
+  expect(tty.log.stdout).toContain('gpt-6-1-sol · medium · 17% › ');
+  expect(tty.log.stdout).not.toContain('gpt-6-1-sol · medium · 7% › ');
   expect(messageReads).toBe(2);
   await tty.quit();
   expect(tty.log.stderr).toContain('Session: 2 messages · $0.1021 · continue with: kai chat --select ' + threadId);

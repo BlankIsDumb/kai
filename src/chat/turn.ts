@@ -50,7 +50,8 @@ function applyPendingUsage(state: ChatState, threadId: string, messages: Message
     if (usage?.usd == null) return true;
     state.usdMicros += usage.usdMicros ?? 0;
     state.unknownCost--;
-    state.dailyRemaining -= usage.usd * 100;
+    // Don't touch dailyRemaining: the site billed this answer before the next quota read, so a fresh quota
+    // (the next turn's preflight, or /cost) already includes it.
     return false;
   });
 }
@@ -300,7 +301,8 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     // Apply older charges after setting this turn's remaining budget.
     applyPendingUsage(state, threadId, messages);
   }
-  if (stopped && threadId && usage === null) state.pendingUsage.push({ threadId, ids });
+  // A stopped answer can have token metadata before its price arrives; retry until the USD is known.
+  if (stopped && threadId && usage?.usd == null) state.pendingUsage.push({ threadId, ids });
 
   if (caught && !stopped) throw caught.error;
   return { sent: true, before, usage, stopped };

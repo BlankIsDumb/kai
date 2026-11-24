@@ -947,7 +947,7 @@ test('prints only the rendered report in human mode and inlines requested files 
   vi.stubEnv('NO_COLOR', '1');
   const result = await withStderrTty(true, () => run({ inline: true }, { json: false }));
   expect(result.exit).toBe(0);
-  expect(result.stdout).toBe('VERDICT: PASS\n\n## REQUIREMENTS\n\n## UNREQUESTED CHANGES\n\n## FINDINGS\n\n## NITS\n- Final\n');
+  expect(result.stdout).toBe('VERDICT: PASS\n\n## REQUIREMENTS\n- none\n\n## UNREQUESTED CHANGES\n- none\n\n## FINDINGS\n- none\n\n## NITS\n- Final\n');
   expect(result.stderr).toContain('\r⠋ reviewing 0s');
   expect(result.stderr).toContain('kai: the reviewer asked for 1 file; sending 1 (extra round 1 of 2)\n');
   expect(chats[1]).toMatchObject({ id: fixtureThread });

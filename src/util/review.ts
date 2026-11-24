@@ -268,7 +268,7 @@ export function parseReview(text: string, maxFindings = 10, round = 1) {
 }
 
 export function renderReview({ verdict, review }: Pick<ReturnType<typeof parseReview>, 'verdict' | 'review'>) {
-  const section = (title: string, entries: string[]) => ['## ' + title, ...entries].join('\n');
+  const section = (title: string, entries: string[]) => ['## ' + title, ...(entries.length ? entries : ['- none'])].join('\n');
   const oneLine = (text: string | null) => (text ?? 'null').replace(/[\r\n\u2028\u2029]+/g, ' ');
   const bullets = (entries: string[] | null) => (entries ?? []).map(entry => '- ' + oneLine(entry));
   return [

@@ -12,7 +12,7 @@ import {
   chatEstimates, dispatchSlash, mapHistoryModel, matchModel, newestAssistant, parseSlash, sessionTotals,
   showHistory, slashCompleter, withoutCost,
 } from '../chat/slash.js';
-import { runTurn, type ChatServices, type ChatState } from '../chat/turn.js';
+import { resolvePendingUsage, runTurn, type ChatServices, type ChatState } from '../chat/turn.js';
 import { loadConfig, preferences, validateEffort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import { paths } from '../paths.js';
@@ -68,6 +68,8 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
     }
     if (error) throw error;
     if (signal.aborted) return;
+    await resolvePendingUsage(state, deps.threads, signal);
+    if (signal.aborted) return;
     render.diagnostic('Session: ' + sessionTotals(state) + withoutCost(state) +
       (state.threadId ? ' · continue with: kai chat --select ' + state.threadId : ''));
   };
@@ -81,7 +83,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
     try {
       if (parsed.kind === 'command') {
         input.setBusy(true);
-        if ((await dispatchSlash(parsed, line, state, deps, !!options.allowSwap)) === 'exit') input.close();
+        if ((await dispatchSlash(parsed, line, state, deps, !!options.allowSwap, turnSignal)) === 'exit') input.close();
       } else {
         await runTurn(state, parsed.text, {
           ...deps, input, signal: turnSignal, maxInput: 600_000, lockWait: options.lockWait ?? 600,
@@ -182,8 +184,9 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     const state: ChatState = {
       ...selected, model, threadId, contextTokens: last.contextTokens, previousStopped: new Set(),
       dailyRemaining, dailyAtStart: dailyRemaining, estimates, economy, count: 0, usdMicros: 0,
-      unknownCost: 0, reloadBeforeTurn: false,
+      unknownCost: 0, reloadBeforeTurn: false, pendingUsage: [],
     };
+    if (options.select !== undefined) render.out('');
     render.out('kai chat · ' + render.safeLine(model) + ' · effort ' + selected.effort + ' · web ' +
       (selected.web ? 'on' : 'off') + ' · today ' + dailyRemaining.toFixed(1) + '% left' +
       '\n/help for commands · Enter sends · Ctrl-C stops an answer · Ctrl-D exits\n');

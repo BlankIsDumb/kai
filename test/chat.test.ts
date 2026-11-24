@@ -37,6 +37,17 @@ const token = () => 'header.' + Buffer.from(JSON.stringify({ exp: Math.floor(Dat
   .toString('base64url') + '.signature';
 const serverFn = (result: unknown) => Response.json(toJSON({ result }).t);
 const stream = (text: string) => new Response(text, { headers: { 'content-type': 'text/event-stream' } });
+function unfinishedAnswer(events: string, signal: AbortSignal) {
+  const text = events.slice(0, events.indexOf('data: {"type":"text-end"'));
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text));
+      signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+    },
+  });
+  return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });
@@ -97,6 +108,13 @@ function terminal() {
     return waitFor(until, from);
   };
   return { io, log, waitFor, send };
+}
+
+async function stopAnswer(tty: ReturnType<typeof terminal>) {
+  await tty.send('stop me', 'pong');
+  const from = tty.log.all.length;
+  tty.io.stdin.write('\x03');
+  await tty.waitFor('› ', from);
 }
 
 async function setup() {
@@ -201,7 +219,7 @@ async function setup() {
 test('new chat adopts the stream thread, announces its title once, and uses exact usage in the footer and cost', async () => {
   const api = await setup();
   const tty = await api.open();
-  expect(tty.log.stdout).toContain('kai chat · gpt-6-1-sol · effort medium · web off · today 16.8% left\n');
+  expect(tty.log.stdout.startsWith('kai chat · gpt-6-1-sol · effort medium · web off · today 16.8% left\n')).toBe(true);
   expect(tty.log.stdout).not.toContain(api.thread.title);
   await tty.send('first');
   await tty.send('second');
@@ -258,8 +276,8 @@ test('select renders show history, maps the last model and feeds assistant token
   const api = await setup();
   const preflight = vi.spyOn(request, 'preflight');
   const tty = await api.open({ select: threadId, history: 1, full: true });
-  expect(tty.log.stdout).toContain(renderHistory(api.thread, api.messages, { limit: 1, full: true }).join('\n'));
-  expect(tty.log.stdout).toContain('kai chat · gemini-3.1-flash-lite');
+  const history = renderHistory(api.thread, api.messages, { limit: 1, full: true }).join('\n');
+  expect(tty.log.stdout).toContain(history + '\n\nkai chat · gemini-3.1-flash-lite');
   await tty.send('test');
   expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ chars: 4 + 4 * (7995 + 90) }));
   expect(api.chats[0]).toMatchObject({ id: threadId, model: 'gemini-3.1-flash-lite' });
@@ -332,7 +350,14 @@ test('slash settings stay local, list commands cache a generation, /select resol
   api.economy.allowedModelIds.push('gpt-6-1-sol', 'gemini-3.1-flash-lite');
   const tty = await api.open();
   await tty.send('/help');
-  expect(tty.log.stdout).toContain('Use // for a literal slash.');
+  const help = tty.log.stdout.slice(tty.log.stdout.indexOf('/help     Show commands and keys.')).split('\n');
+  expect(help[0]).toBe('/help     Show commands and keys.');
+  expect(help[6]).toBe('/history  Show the last 10 messages, or specify a count.');
+  expect(help.slice(0, 12).map(line => line.search(/\s\S/) + 1)).toEqual(Array(12).fill(10));
+  expect(help.slice(12, 14)).toEqual([
+    'Enter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits',
+    'Use // for a literal slash.',
+  ]);
   await tty.send('/history');
   expect(tty.log.stdout).toContain('Nothing to show yet; this chat has no messages.');
   await tty.send('/model');
@@ -610,16 +635,8 @@ test('a cancelled chat POST holds the request lock until its 401 recovery finish
 
 test('Ctrl-C stops only the stream, saves metadata, polls live state before the next send and supports EOF', async () => {
   const api = await setup();
-  const firstText = api.textEvents.slice(0, api.textEvents.indexOf('data: {"type":"text-end"'));
-  api.options.hook = (_url, init) => {
-    if (_url.pathname !== '/api/chat' || api.chats.length !== 1) return undefined;
-    const body = new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(firstText));
-        init.signal!.addEventListener('abort', () => controller.error(init.signal!.reason), { once: true });
-      },
-    });
-    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat' && api.chats.length === 1) return unfinishedAnswer(api.textEvents, init.signal!);
   };
   const tty = await api.open();
   await tty.send('stop me', 'pong');
@@ -649,6 +666,104 @@ test('Ctrl-C stops only the stream, saves metadata, polls live state before the 
   expect(api.chats[1]?.id).toBe(threadId);
   await tty.quit('\x04');
   expect(tty.log.stderr).toContain(' · continue with: kai chat --select ' + threadId);
+});
+
+test.each(['/cost', '/exit'])('%s retries a stopped answer once its exact charge is saved', async command => {
+  const api = await setup();
+  const saved = api.messages[1]!;
+  saved.metadata!.usdMicros = 100;
+  let messageReads = 0;
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat') return unfinishedAnswer(api.textEvents, init.signal!);
+    if (url.pathname === '/_serverFn/' + fns.messages) return serverFn(++messageReads === 1 ? [] : [saved]);
+  };
+  const tty = await api.open();
+  await stopAnswer(tty);
+  expect(messageReads).toBe(1);
+  expect((await readHistory(api.storage.history))[0]).toMatchObject({ usage: null, errorCode: 'INTERRUPTED' });
+  if (command === '/cost') {
+    await tty.send(command);
+    expect(tty.log.stdout).toContain('This session: 1 message · $0.0001 (≈0.01% of today) · today 16.8% left (was 16.8%)\n');
+  }
+  await tty.quit();
+  expect(tty.log.stderr).toContain('Session: 1 message · $0.0001 · continue with: kai chat --select ' + threadId);
+  expect(messageReads).toBe(2);
+});
+
+test('a stopped answer stays unknown when retries only find an unrelated assistant', async () => {
+  const api = await setup();
+  const unrelated = { ...api.messages[1]!, messageId: 'synthetic-unrelated-assistant', createdAt: Date.now() + 60_000 };
+  let messageReads = 0;
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat') return unfinishedAnswer(api.textEvents, init.signal!);
+    if (url.pathname === '/_serverFn/' + fns.messages) return serverFn(++messageReads === 1 ? [] : [unrelated]);
+  };
+  const tty = await api.open();
+  await stopAnswer(tty);
+  await tty.send('/cost');
+  expect(tty.log.stdout).toContain('This session: 1 message · $0.0000 (≈0.00% of today) · today 16.8% left (was 16.8%) · 1 without exact cost\n');
+  await tty.quit();
+  expect(tty.log.stderr).toContain('Session: 1 message · $0.0000 · 1 without exact cost');
+  expect(messageReads).toBe(3);
+});
+
+test('exit abandons a stalled stopped-answer lookup after five seconds', async () => {
+  const api = await setup();
+  const reading = deferred<void>();
+  const response = deferred<Response>();
+  let messageReads = 0;
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat') return unfinishedAnswer(api.textEvents, init.signal!);
+    if (url.pathname !== '/_serverFn/' + fns.messages) return;
+    if (++messageReads === 1) return serverFn([]);
+    reading.resolve();
+    return response.promise;
+  };
+  const tty = await api.open();
+  await stopAnswer(tty);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+    if (ms !== 5000) return timeout(ms);
+    // Node's native AbortSignal timer is outside Vitest's fake timer clock.
+    const deadline = new AbortController();
+    setTimeout(() => deadline.abort(new DOMException('Timed out', 'TimeoutError')), ms);
+    return deadline.signal;
+  });
+  const from = tty.log.stderr.length;
+  const exiting = tty.quit();
+  try {
+    await reading.promise;
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(tty.log.stderr).not.toContain('Session:');
+    await vi.advanceTimersByTimeAsync(1);
+    await exiting;
+    expect(tty.log.stderr.slice(from)).toBe('Session: 1 message · $0.0000 · 1 without exact cost · continue with: kai chat --select ' + threadId + '\n');
+  } finally {
+    response.resolve(serverFn(api.messages));
+  }
+});
+
+test('the next turn reuses its message lookup to recover a stopped charge in the same thread', async () => {
+  const api = await setup();
+  const saved = api.messages[1]!;
+  const nextId = 'synthetic-next-assistant';
+  const next = { ...structuredClone(saved), id: nextId, messageId: nextId, createdAt: saved.createdAt + 1 };
+  saved.metadata = { ...saved.metadata, usdMicros: 100_000 };
+  let messageReads = 0;
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat' && api.chats.length === 1) return unfinishedAnswer(api.textEvents, init.signal!);
+    if (url.pathname === '/_serverFn/' + fns.messages) return serverFn(++messageReads === 1 ? [] : [saved, next]);
+  };
+  const tty = await api.open();
+  await stopAnswer(tty);
+  api.options.events = api.textEvents.replace(api.messageId, nextId);
+  await tty.send('next');
+  expect(tty.log.stdout).toContain('gpt-6-1-sol · medium · 7% › ');
+  expect(messageReads).toBe(2);
+  await tty.quit();
+  expect(tty.log.stderr).toContain('Session: 2 messages · $0.1021 · continue with: kai chat --select ' + threadId);
+  expect(messageReads).toBe(2);
 });
 
 test('the live poll deadline covers endpoint discovery before the thread request', async () => {

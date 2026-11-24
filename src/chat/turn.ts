@@ -4,7 +4,7 @@ import { appearsSwapped, sendChat } from '../api/chat.js';
 import type { Economy, Estimates, Quota, SiteData } from '../api/data.js';
 import type { Discovery } from '../api/discovery.js';
 import { ChatStream } from '../api/sse.js';
-import type { Threads } from '../api/threads.js';
+import type { Message, Threads } from '../api/threads.js';
 import type { Auth } from '../auth/session.js';
 import { preflight } from '../commands/request.js';
 import type { Effort } from '../config.js';
@@ -24,6 +24,7 @@ export type ChatState = {
   threadId: string | null; contextTokens: number; previousStopped: Set<string>;
   dailyRemaining: number; dailyAtStart: number; estimates: Estimates; economy: Economy | undefined;
   count: number; usdMicros: number; unknownCost: number; reloadBeforeTurn: boolean;
+  pendingUsage: { threadId: string; ids: string[] }[];
 };
 
 export type ChatServices = {
@@ -36,6 +37,30 @@ type TurnDeps = ChatServices & {
 };
 
 export type TurnResult = { sent: false } | { sent: true; before: Quota; usage: Usage | null; stopped: boolean };
+
+function applyPendingUsage(state: ChatState, threadId: string, messages: Message[]) {
+  state.pendingUsage = state.pendingUsage.filter(entry => {
+    if (entry.threadId !== threadId) return true;
+    const usage = exactUsage(messages, entry.ids, 0, { fallback: false });
+    if (usage?.usd == null) return true;
+    state.usdMicros += usage.usdMicros ?? 0;
+    state.unknownCost--;
+    state.dailyRemaining -= usage.usd * 100;
+    return false;
+  });
+}
+
+export async function resolvePendingUsage(state: ChatState, threads: Threads, signal: AbortSignal) {
+  if (!state.pendingUsage.length || signal.aborted) return;
+  const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  const threadIds = new Set(state.pendingUsage.map(entry => entry.threadId));
+  await Promise.all([...threadIds].map(async threadId => {
+    try {
+      const messages = await abortable(threads.getMessages(threadId), lookupSignal);
+      if (!lookupSignal.aborted) applyPendingUsage(state, threadId, messages);
+    } catch { /* Keep the entries for another lookup. */ }
+  }));
+}
 
 async function waitForPrevious(state: ChatState, deps: TurnDeps, signal: AbortSignal) {
   const id = state.threadId;
@@ -164,11 +189,14 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     : truncated ? new KaiError('TRUNCATED', 'The response was truncated.') : undefined;
   const failed = requestError && requestError.code !== 'TRUNCATED' && requestError.code !== 'INTERRUPTED';
   const stopped = cancelled && requestError?.code === 'INTERRUPTED';
+  const ids = [stream.messageId, stream.proposedId].filter(id => id !== null);
+  let messages: Message[] | undefined;
   let usage: Usage | null = null;
   if (createdThread && !deps.signal.aborted) await deps.discovery.forgetEmptyThreadProbe();
   if (threadId && !deps.signal.aborted) {
     try {
-      usage = exactUsage(await threads.getMessages(threadId), [stream.messageId, stream.proposedId], startedAt, { fallback: false });
+      messages = await threads.getMessages(threadId);
+      usage = exactUsage(messages, ids, startedAt, { fallback: false });
     } catch (error) {
       if (!failed && !deps.signal.aborted) render.warn('Could not read the exact cost: ' + failure(error).message);
     }
@@ -210,6 +238,11 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   state.usdMicros += usage?.usdMicros ?? 0;
   if (usage?.usd == null) state.unknownCost++;
   state.dailyRemaining = before.daily.remainingPercent - (usage?.usd ?? 0) * 100;
+  if (threadId && messages && state.pendingUsage.some(entry => entry.threadId === threadId)) {
+    // Apply older charges after setting this turn's remaining budget.
+    applyPendingUsage(state, threadId, messages);
+  }
+  if (stopped && threadId && usage === null) state.pendingUsage.push({ threadId, ids });
 
   if (caught && !stopped) throw caught.error;
   return { sent: true, before, usage, stopped };

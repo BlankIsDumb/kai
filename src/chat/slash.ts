@@ -9,7 +9,7 @@ import { renderHistory } from '../render/history.js';
 import { quotaLines } from '../render/quota.js';
 import { newChatList, parseChatRef, readListSnapshot } from '../util/chatref.js';
 import { formatUsd } from '../util/history.js';
-import type { ChatServices, ChatState } from './turn.js';
+import { resolvePendingUsage, type ChatServices, type ChatState } from './turn.js';
 
 const descriptions = {
   help: 'Show commands and keys.',
@@ -138,7 +138,7 @@ async function listChats(args: string[], line: string, deps: ChatServices) {
 }
 
 export async function dispatchSlash(
-  command: SlashCommand, line: string, state: ChatState, deps: ChatServices, allowSwap: boolean,
+  command: SlashCommand, line: string, state: ChatState, deps: ChatServices, allowSwap: boolean, signal: AbortSignal,
 ) {
   const { name, args } = command;
   const { auth, data, threads, refs, render } = deps;
@@ -146,12 +146,15 @@ export async function dispatchSlash(
   const noArgs = () => { if (args.length) usage('/' + name); };
   const say = (text: string) => render.out(render.safeLine(text));
   switch (name) {
-    case 'help':
+    case 'help': {
       noArgs();
-      render.out(Object.entries(descriptions).map(([verb, description]) => '/' + verb + '  ' + description).join('\n') +
+      const commands = Object.entries(descriptions);
+      const width = Math.max(...commands.map(([verb]) => verb.length + 1)) + 2;
+      render.out(commands.map(([verb, description]) => ('/' + verb).padEnd(width) + description).join('\n') +
         '\nEnter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits' +
         '\nUse // for a literal slash.');
       return;
+    }
     case 'model': {
       if (args.length > 1) usage('/model [<id>]');
       if (arg === undefined) {
@@ -188,6 +191,7 @@ export async function dispatchSlash(
     }
     case 'cost': {
       noArgs();
+      await resolvePendingUsage(state, threads, signal);
       await auth.ensure();
       state.dailyRemaining = (await data.quota(true)).daily.remainingPercent;
       say('This session: ' + sessionTotals(state) + ' (≈' + (state.usdMicros / 10_000).toFixed(2) +

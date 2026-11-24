@@ -156,12 +156,12 @@ export class Auth {
     await this.store.save();
   }
 
-  async ensure() {
+  async ensure(signal = this.signal) {
     await this.load();
     const hadCookies = this.store.hasCookies();
-    if (!hadCookies) await this.relogin(this.signal);
+    if (!hadCookies) await this.relogin(signal);
     if (!this.store.jwt || this.store.jwt.exp - Date.now() / 1000 < 3600) {
-      await this.refreshToken(this.signal, hadCookies);
+      await this.refreshToken(signal, hadCookies);
     }
   }
 }

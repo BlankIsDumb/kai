@@ -4,7 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { appearsSwapped, sendChat } from '../api/chat.js';
 import { Discovery } from '../api/discovery.js';
-import { SiteData, type Quota } from '../api/data.js';
+import { SiteData, type Economy, type Estimates, type Quota } from '../api/data.js';
 import { ChatStream } from '../api/sse.js';
 import { Threads } from '../api/threads.js';
 import { pullFiles } from '../api/workspace.js';
@@ -64,6 +64,41 @@ export function budgetGuard(
   if (maxCost !== null && estimate.dailyPct > maxCost) {
     throw new KaiError('BUDGET', 'Estimated daily cost ' + round(estimate.dailyPct) + '% exceeds the ' + maxCost + '% limit.');
   }
+}
+
+export function economySwapMessage(economy: Economy | undefined, model: string) {
+  if (economy?.enabled && !economy.allowedModelIds.includes(model)) {
+    return 'Economy Mode may swap ' + model + (economy.fallbackModelId ? ' to ' + economy.fallbackModelId : '') + '.';
+  }
+}
+
+class PreflightBudgetError extends KaiError {
+  constructor(error: KaiError, readonly estimated: ReturnType<typeof estimateCost>) {
+    super(error.code, error.message);
+  }
+}
+
+export function preflight(input: {
+  quota: Quota; estimates: Estimates; economy: Economy | undefined; history: Awaited<ReturnType<typeof readHistory>>;
+  model: string; chars: number; maxCost: number | null; force: boolean; allowSwap: boolean; warn: (message: string) => void;
+}) {
+  const { quota, estimates, economy, history, model, chars, maxCost, force, allowSwap, warn } = input;
+  const swap = economySwapMessage(economy, model);
+  if (swap) {
+    if (!allowSwap) throw new KaiError('MODEL_SWAP', swap);
+    warn(swap);
+  }
+  const modelEstimate = Object.hasOwn(estimates, model) ? estimates[model] : undefined;
+  if (!modelEstimate) throw new KaiError('USAGE', 'Unknown model. Valid ids: ' + Object.keys(estimates).sort().join(', '));
+  const estimated = estimateCost(chars, modelEstimate.weeklyPercentPer100kTokens, history, model);
+  try {
+    if (!force) budgetGuard(quota, estimated, maxCost, warn);
+  } catch (error) {
+    // One-shot JSON includes the estimate even when the budget blocks the request.
+    if (error instanceof KaiError && error.code === 'BUDGET') throw new PreflightBudgetError(error, estimated);
+    throw error;
+  }
+  return { estimated, swapped: swap !== undefined };
 }
 
 async function measure(data: SiteData, before: Quota, result: RequestResult, signal: AbortSignal) {
@@ -204,19 +239,12 @@ export async function runRequest(
       data.quota(), data.estimates(), data.economy(), readHistory(storage.history),
     ] as const);
     result.quota.before = quota;
-    if (economy?.enabled && !economy.allowedModelIds.includes(selected.model)) {
-      swapped = true;
-      const message = 'Economy Mode may swap ' + selected.model +
-        (economy.fallbackModelId ? ' to ' + economy.fallbackModelId : '') + '.';
-      if (!options.allowSwap) throw new KaiError('MODEL_SWAP', message);
-      warn(message);
-    }
-    const modelEstimate = Object.hasOwn(estimates, selected.model) ? estimates[selected.model] : undefined;
-    if (!modelEstimate) throw new KaiError('USAGE', 'Unknown model. Valid ids: ' + Object.keys(estimates).sort().join(', '));
-    const estimated = estimateCost(chars, modelEstimate.weeklyPercentPer100kTokens, history, selected.model);
+    const checked = preflight({ quota, estimates, economy, history, model: selected.model, chars,
+      maxCost: selected.maxCost, force: !!shared.force, allowSwap: !!options.allowSwap, warn });
+    const { estimated } = checked;
+    swapped = checked.swapped;
     raw = estimated.raw;
     result.estimate = { dailyPct: estimated.dailyPct, combinedPct: estimated.combinedPct };
-    if (!shared.force) budgetGuard(quota, estimated, selected.maxCost, warn);
 
     sent = true;
     const startedAt = Date.now();
@@ -275,6 +303,10 @@ export async function runRequest(
     if (result.truncated) requestError = new KaiError('TRUNCATED', 'The response was truncated.');
   } catch (error) {
     copyStream();
+    if (error instanceof PreflightBudgetError) {
+      const { dailyPct, combinedPct } = error.estimated;
+      result.estimate = { dailyPct, combinedPct };
+    }
     requestError = failure(lockLost.signal.aborted && !runSignal.aborted ? lockLost.signal.reason : error, runSignal);
   } finally {
     if (runSignal.aborted) requestError = failure(undefined, runSignal);

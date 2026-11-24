@@ -1,0 +1,311 @@
+import { createInterface, type Completer, type Interface } from 'node:readline';
+import { Transform, type TransformCallback, type Readable, type Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
+
+export type ChatIO = {
+  stdin: Readable & { isTTY?: boolean; isRaw?: boolean; setRawMode?(enabled: boolean): unknown };
+  stdout: Writable & { isTTY?: boolean; columns?: number };
+  stderr: Writable & { isTTY?: boolean };
+};
+
+const pasteStart = '\x1b[200~';
+const pasteEnd = '\x1b[201~';
+const idleMs = 30;
+
+export class InputFilter extends Transform {
+  private readonly decoder = new StringDecoder('utf8');
+  private readonly pastes = new Map<string, string>();
+  private pasteNumber = 0;
+  private busy = false;
+  private bracketed = false;
+  private discardPaste = false;
+  private pendingMarker = '';
+  private pendingStartWasBusy = false;
+  private pasted: string[] = [];
+  private burst: string[] | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(private readonly onInterrupt: () => void = () => {}) {
+    super();
+  }
+
+  setBusy(busy: boolean) {
+    this.busy = busy;
+    if (busy) {
+      clearTimeout(this.timer);
+      this.burst = undefined;
+      this.pasted = [];
+      // An open bracketed paste stays framed until its end marker, even across a turn boundary.
+      if (this.bracketed) this.discardPaste = true;
+    }
+  }
+
+  expandPastes(line: string) {
+    return line.replace(/\[Pasted text #\d+ \+\d+ lines\]/g, marker => this.pastes.get(marker) ?? marker);
+  }
+
+  clearPastes() {
+    this.pastes.clear();
+  }
+
+  private forwardPaste(text: string) {
+    const normalized = text.replace(/\r\n?/g, '\n').replace(/\n$/, '');
+    if (!normalized.includes('\n')) {
+      // A paste is text, so an embedded control key must not act on readline.
+      this.push(normalized.replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
+      return;
+    }
+    const placeholder = '[Pasted text #' + ++this.pasteNumber + ' +' + normalized.split('\n').length + ' lines]';
+    this.pastes.set(placeholder, normalized);
+    this.push(placeholder);
+  }
+
+  private finishBurst() {
+    clearTimeout(this.timer);
+    const burst = this.burst;
+    this.burst = undefined;
+    if (burst && !this.busy) this.forwardPaste(burst.join(''));
+  }
+
+  private typed(text: string, fallback: boolean) {
+    if (!text) return;
+    if (this.busy) {
+      for (const key of text) if (key === '\x03') this.onInterrupt();
+      return;
+    }
+    const lineBreak = fallback && /\r\n?|\n/.exec(text);
+    if (fallback && (this.burst || (lineBreak && lineBreak.index + lineBreak[0].length < text.length))) {
+      (this.burst ??= []).push(text);
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.finishBurst(), idleMs);
+      return;
+    }
+    this.push(text);
+  }
+
+  private scan(text: string) {
+    if (this.pendingStartWasBusy) {
+      // Keep recognizing split paste markers across a mode switch, but never forward
+      // an escape-sequence prefix typed while busy into the next prompt.
+      const combined = this.pendingMarker + text;
+      if (combined.length < pasteStart.length && pasteStart.startsWith(combined)) {
+        this.pendingMarker = combined;
+        return;
+      }
+      if (combined.startsWith(pasteStart)) {
+        this.bracketed = this.discardPaste = true;
+        text = combined.slice(pasteStart.length);
+      }
+      this.pendingMarker = '';
+      this.pendingStartWasBusy = false;
+    }
+    text = this.pendingMarker + text;
+    this.pendingMarker = '';
+    while (text) {
+      const marker = this.bracketed ? pasteEnd : pasteStart;
+      const index = text.indexOf(marker);
+      let end = index;
+      if (index < 0) {
+        end = text.length;
+        // Retain only the trailing portion that could be completed by the next chunk.
+        for (let size = Math.min(marker.length - 1, end); size > 0; size--) {
+          if (!text.endsWith(marker.slice(0, size))) continue;
+          this.pendingMarker = text.slice(-size);
+          this.pendingStartWasBusy = this.busy && !this.bracketed;
+          end -= size;
+          break;
+        }
+      }
+      const prefix = text.slice(0, end);
+      if (this.bracketed) {
+        if (!this.discardPaste) this.pasted.push(prefix);
+      } else {
+        if (index >= 0) this.finishBurst();
+        this.typed(prefix, index < 0);
+      }
+      if (index < 0) return;
+      text = text.slice(index + marker.length);
+      if (this.bracketed) {
+        const paste = this.pasted.join('');
+        this.pasted = [];
+        this.bracketed = false;
+        if (!this.busy && !this.discardPaste) this.forwardPaste(paste);
+      } else {
+        this.bracketed = true;
+        this.discardPaste = this.busy;
+      }
+    }
+  }
+
+  override _transform(chunk: Buffer, _encoding: BufferEncoding, done: TransformCallback) {
+    this.scan(this.decoder.write(chunk));
+    done();
+  }
+
+  override _flush(done: TransformCallback) {
+    this.scan(this.decoder.end());
+    if (!this.bracketed && !this.pendingStartWasBusy) this.typed(this.pendingMarker, false);
+    this.finishBurst();
+    done();
+  }
+
+  override _destroy(error: Error | null, done: (error: Error | null) => void) {
+    clearTimeout(this.timer);
+    this.clearPastes();
+    done(error);
+  }
+}
+
+type InputOptions = {
+  prompt: () => string;
+  dim: (text: string) => string;
+  completer: Completer;
+  submit: (text: string) => void;
+  close: (error?: Error) => void;
+};
+
+export class ChatInput {
+  private readonly rl: Interface;
+  private readonly filter: InputFilter;
+  private readonly raw: boolean;
+  private readonly continued: string[] = [];
+  private interrupt?: () => void;
+  private asking = false;
+  private closing = false;
+  private restored = false;
+  private lastInterrupt: number | undefined;
+
+  constructor(private readonly io: ChatIO, private readonly options: InputOptions) {
+    this.raw = io.stdin.isRaw === true;
+    this.filter = new InputFilter(() => this.interrupt?.());
+    this.rl = createInterface({ input: this.filter, output: io.stdout, terminal: true,
+      historySize: 200, completer: options.completer, prompt: options.prompt() });
+    this.rl.on('SIGINT', () => this.interruptLine());
+    this.rl.on('line', line => this.accept(line));
+    this.rl.on('error', this.close);
+    this.rl.on('close', () => this.finish());
+  }
+
+  start() {
+    process.on('exit', this.restore);
+    this.io.stdin.on('error', this.close);
+    this.io.stdin.setRawMode?.(true);
+    if (this.io.stdout.isTTY) this.io.stdout.write('\x1b[?2004h');
+    this.prompt();
+    this.io.stdin.pipe(this.filter);
+  }
+
+  private readonly restore = () => {
+    if (this.restored) return;
+    this.restored = true;
+    process.off('exit', this.restore);
+    this.io.stdin.off('error', this.close);
+    this.io.stdin.unpipe(this.filter);
+    this.io.stdin.pause();
+    this.filter.destroy();
+    try {
+      if (this.io.stdout.isTTY) this.io.stdout.write('\x1b[?2004l');
+    } finally {
+      this.io.stdin.setRawMode?.(this.raw);
+    }
+  };
+
+  private finish(error?: Error) {
+    if (this.closing) return;
+    this.closing = true;
+    try {
+      if (error) this.restore();
+      this.options.close(error);
+    } finally {
+      this.restore();
+    }
+  }
+
+  readonly close = (error?: Error) => {
+    if (this.closing) return;
+    try {
+      this.finish(error);
+    } finally {
+      this.rl.close();
+    }
+  };
+
+  setBusy(busy: boolean, interrupt?: () => void) {
+    this.interrupt = interrupt;
+    this.filter.setBusy(busy);
+  }
+
+  prompt() {
+    if (this.restored) return;
+    this.rl.setPrompt(this.continued.length ? this.options.dim('… ') : this.options.prompt());
+    this.rl.prompt();
+  }
+
+  async confirm(question: string, signal: AbortSignal) {
+    this.asking = true;
+    this.filter.setBusy(false);
+    try {
+      const answer = await new Promise<string>((resolve, reject) => {
+        signal.throwIfAborted();
+        const abort = () => reject(signal.reason);
+        signal.addEventListener('abort', abort, { once: true });
+        this.rl.question(question, { signal }, value => {
+          signal.removeEventListener('abort', abort);
+          // Gate the input again before more characters in this chunk can reach readline.
+          this.filter.setBusy(true);
+          resolve(value);
+        });
+      });
+      return /^(?:y|yes)$/i.test(answer.trim());
+    } finally {
+      this.asking = false;
+      this.filter.clearPastes();
+    }
+  }
+
+  private accept(line: string) {
+    this.lastInterrupt = undefined;
+    if (line.endsWith('\\') && !line.endsWith('\\\\')) {
+      this.continued.push(line.slice(0, -1));
+      this.prompt();
+      return;
+    }
+    const text = this.filter.expandPastes([...this.continued, line].join('\n')).trim();
+    this.continued.length = 0;
+    this.filter.clearPastes();
+    if (text) this.options.submit(text);
+    else this.prompt();
+  }
+
+  private interruptLine() {
+    const hadText = !!this.rl.line || !!this.continued.length;
+    if (this.rl.line) {
+      if (process.env.TERM === 'dumb') {
+        // Readline's dumb terminal mode ignores the normal line-editing keys.
+        const buffer: { line: string; cursor: number } = this.rl;
+        buffer.line = '';
+        buffer.cursor = 0;
+      } else {
+        this.rl.write(null, { ctrl: true, name: 'e' });
+        this.rl.write(null, { ctrl: true, name: 'u' });
+      }
+    }
+    if (this.asking) {
+      this.io.stdout.write('\n');
+      this.filter.setBusy(true);
+      this.interrupt?.();
+      return;
+    }
+    this.continued.length = 0;
+    this.filter.clearPastes();
+    this.io.stdout.write('\n');
+    const now = Date.now();
+    if (!hadText && this.lastInterrupt !== undefined && now - this.lastInterrupt <= 2000) {
+      this.close();
+      return;
+    }
+    this.lastInterrupt = hadText ? undefined : now;
+    if (!hadText) this.io.stderr.write(this.options.dim('(press Ctrl-C again or Ctrl-D to exit)') + '\n');
+    this.prompt();
+  }
+}

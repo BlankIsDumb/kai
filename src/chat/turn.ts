@@ -1,0 +1,195 @@
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
+import { appearsSwapped, sendChat } from '../api/chat.js';
+import type { Economy, Estimates, Quota, SiteData } from '../api/data.js';
+import { ChatStream } from '../api/sse.js';
+import type { Threads } from '../api/threads.js';
+import type { Auth } from '../auth/session.js';
+import { preflight } from '../commands/request.js';
+import type { Effort } from '../config.js';
+import { allSettledOrThrow, failure, KaiError } from '../errors.js';
+import type { Paths } from '../paths.js';
+import type { ChatReferences } from '../util/chatref.js';
+import { inputGuard } from '../util/files.js';
+import { appendHistory, exactUsage, readHistory, round, type Usage } from '../util/history.js';
+import { takeLock } from '../util/lock.js';
+import type { ChatInput } from './input.js';
+import type { ChatRenderer } from './render.js';
+
+export type ChatState = {
+  model: string; effort: Effort; web: boolean; maxCost: number | null;
+  threadId: string | null; contextTokens: number; previousStopped: Set<string>;
+  dailyRemaining: number; dailyAtStart: number; estimates: Estimates; economy: Economy | undefined;
+  count: number; usdMicros: number; unknownCost: number; reloadBeforeTurn: boolean;
+};
+
+export type ChatServices = {
+  auth: Auth; data: SiteData; threads: Threads; refs: ChatReferences; storage: Paths; render: ChatRenderer;
+};
+
+type TurnDeps = ChatServices & {
+  input: ChatInput; signal: AbortSignal; maxInput: number; lockWait: number; timeout: number;
+  force: boolean; allowSwap: boolean;
+};
+
+export type TurnResult = { sent: false } | { sent: true; before: Quota; usage: Usage | null; stopped: boolean };
+
+async function waitForPrevious(state: ChatState, deps: TurnDeps, signal: AbortSignal) {
+  const id = state.threadId;
+  if (id === null || !state.previousStopped.has(id)) return;
+  const deadline = AbortSignal.timeout(60_000);
+  const pollSignal = AbortSignal.any([signal, deadline]);
+  try {
+    let announced = false;
+    while (true) {
+      pollSignal.throwIfAborted();
+      const thread = await deps.threads.getThread(id, pollSignal);
+      if (!thread?.isLive) {
+        state.previousStopped.delete(id);
+        return;
+      }
+      if (!announced) {
+        deps.render.note('The site is still finishing the previous answer; waiting… (Ctrl-C to cancel)');
+        announced = true;
+      }
+      await delay(2000, undefined, { signal: pollSignal });
+    }
+  } catch (error) {
+    if (deadline.aborted && !signal.aborted) {
+      throw new KaiError('API_ERROR', 'The site is still finishing the previous answer. Try again in a moment.');
+    }
+    throw error;
+  }
+}
+
+export async function runTurn(state: ChatState, text: string, deps: TurnDeps): Promise<TurnResult> {
+  const { auth, data, threads, storage, render, input } = deps;
+  inputGuard(text, deps.maxInput, false);
+  const turn = new AbortController();
+  const lockLost = new AbortController();
+  const signal = AbortSignal.any([deps.signal, turn.signal, lockLost.signal]);
+  const interrupt = () => turn.abort();
+  const stream = new ChatStream(render.event, render.redact);
+  const originalThread = state.threadId;
+  let release: (() => Promise<void>) | undefined;
+  let sent: { before: Quota; checked: ReturnType<typeof preflight>; startedAt: number; timerStart: number } | undefined;
+  let durationSec = 0;
+  let caught: { error: unknown } | undefined;
+
+  input.setBusy(true, interrupt);
+  try {
+    render.startSpinner();
+    await waitForPrevious(state, deps, signal);
+    signal.throwIfAborted();
+    // If auth failed before we reached the lock last time, pick up an external login here too.
+    if (state.reloadBeforeTurn) await auth.reload();
+    await auth.ensure(signal);
+    state.reloadBeforeTurn = false;
+    signal.throwIfAborted();
+    const [quota, estimates, economy, history] = await allSettledOrThrow([
+      data.quota(true), data.estimates(), data.economy(), readHistory(storage.history),
+    ] as const);
+    signal.throwIfAborted();
+    Object.assign(state, { estimates, economy, dailyRemaining: quota.daily.remainingPercent });
+    const checked = preflight({ quota, estimates, economy, history, model: state.model,
+      chars: text.length + 4 * state.contextTokens, maxCost: state.maxCost,
+      force: deps.force, allowSwap: deps.allowSwap, warn: render.warn });
+
+    const { dailyPct } = checked.estimated;
+    if (!deps.force && dailyPct >= 5) {
+      render.stopSpinner();
+      const yes = await input.confirm('This message is estimated at ≈' + dailyPct.toFixed(1) +
+        "% of today's budget (chat context ≈" + Math.round(state.contextTokens / 1000) + 'k tokens). Send? [y/N] ', signal);
+      if (!yes) {
+        render.out('Not sent.');
+        return { sent: false };
+      }
+      input.setBusy(true, interrupt);
+      render.startSpinner();
+    }
+
+    release = await takeLock(storage.lock, deps.lockWait, signal, error => lockLost.abort(error),
+      () => render.note('Waiting for another kai request… (Ctrl-C to cancel)'));
+    signal.throwIfAborted();
+    await auth.reload();
+    await auth.ensure(signal);
+    signal.throwIfAborted();
+    sent = { before: quota, checked, startedAt: Date.now(), timerStart: performance.now() };
+    await sendChat(auth.http, stream, {
+      model: state.model, effort: state.effort, prompt: text, thread: originalThread ?? undefined,
+      web: state.web, signal,
+    }, deps.timeout);
+  } catch (error) {
+    caught = { error: lockLost.signal.aborted ? lockLost.signal.reason : error };
+  } finally {
+    if (sent) durationSec = round((performance.now() - sent.timerStart) / 1000);
+    try { await release?.(); } catch { render.warn('Could not release the request lock cleanly.'); }
+    input.setBusy(false);
+    render.stopSpinner();
+  }
+
+  const cancelled = turn.signal.aborted && !lockLost.signal.aborted && !deps.signal.aborted;
+  if (!sent) {
+    if (cancelled) {
+      render.note('(cancelled; not sent)');
+      return { sent: false };
+    }
+    throw caught?.error;
+  }
+
+  const { before, checked, startedAt } = sent;
+  const threadId = stream.threadId ?? originalThread;
+  const modelUsed = stream.modelUsed;
+  const actualSwap = modelUsed !== null && appearsSwapped(state.model, modelUsed);
+  const truncated = stream.finishReason === 'length';
+  const requestError = caught ? failure(caught.error, deps.signal)
+    : truncated ? new KaiError('TRUNCATED', 'The response was truncated.') : undefined;
+  const stopped = cancelled && requestError?.code === 'INTERRUPTED';
+  let usage: Usage | null = null;
+  if (threadId && !deps.signal.aborted) {
+    try {
+      usage = exactUsage(await threads.getMessages(threadId), [stream.messageId, stream.proposedId], startedAt);
+    } catch (error) {
+      if (!deps.signal.aborted) render.warn('Could not read the exact cost: ' + failure(error).message);
+    }
+  }
+  if (!deps.signal.aborted && originalThread === null && threadId) {
+    try {
+      const thread = await threads.getThread(threadId);
+      if (thread?.title.trim() && !deps.signal.aborted) render.note('Chat: ' + thread.title + ' · ' + threadId);
+    } catch { /* The server can fill the title in later. */ }
+  }
+  if (!deps.signal.aborted) {
+    if (actualSwap) render.warn('The site used ' + modelUsed + ' for a request to ' + state.model + '.');
+    if (truncated) render.note('(cut off at the output limit)');
+    if (stopped) render.stopped();
+    else render.footer(modelUsed ?? state.model, usage, durationSec);
+  }
+
+  const safe = (value: string | null) => value === null ? null : render.redact(value);
+  try {
+    await appendHistory(storage.history, {
+      ts: new Date().toISOString(), cmd: 'chat', model: render.redact(state.model), effort: state.effort,
+      modelUsed: safe(modelUsed), threadId: safe(threadId), promptChars: text.length,
+      estimatedCombinedPctRaw: checked.estimated.raw, estimatedCombinedPct: checked.estimated.combinedPct,
+      cost: null, usage: usage && { ...usage, modelId: safe(usage.modelId) }, durationSec,
+      finishReason: safe(stream.finishReason), swapped: checked.swapped || actualSwap, ok: !requestError,
+      ...(requestError ? { errorCode: requestError.code } : {}),
+    });
+  } catch {
+    if (!deps.signal.aborted) render.warn('Could not append to request history.');
+  }
+
+  state.threadId = threadId;
+  if (stopped && threadId) state.previousStopped.add(threadId);
+  state.contextTokens = usage?.promptTokens != null && usage.completionTokens != null
+    ? usage.promptTokens + usage.completionTokens
+    : state.contextTokens + Math.ceil((text.length + stream.text.length) / 4);
+  state.count++;
+  state.usdMicros += usage?.usdMicros ?? 0;
+  if (usage?.usd == null) state.unknownCost++;
+  state.dailyRemaining = before.daily.remainingPercent - (usage?.usd ?? 0) * 100;
+
+  if (caught && !stopped) throw caught.error;
+  return { sent: true, before, usage, stopped };
+}

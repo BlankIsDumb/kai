@@ -8,6 +8,8 @@ export type ChatEvent =
   | ({ type: 'tool' } & Omit<ToolCall, 'toolCallId'>);
 
 export class ChatStream {
+  // Retain the proposed ID even if the connection drops before the start event.
+  proposedId: string | null = null;
   messageId: string | null = null;
   threadId: string | null = null;
   streamId: string | null = null;

@@ -18,9 +18,13 @@ export function chatBody(request: { model: string; effort: Effort; prompt: strin
   };
 }
 
-export async function sendChat(http: Http, stream: ChatStream, request: Parameters<typeof chatBody>[0], timeout: number) {
-  const signal = http.signal(AbortSignal.timeout(timeout * 1000));
+export async function sendChat(
+  http: Http, stream: ChatStream, request: Parameters<typeof chatBody>[0] & { signal?: AbortSignal }, timeout: number,
+) {
+  const signal = http.signal(AbortSignal.any([AbortSignal.timeout(timeout * 1000), ...(request.signal ? [request.signal] : [])]));
+  const stopped = () => request.signal?.aborted && signal.reason === request.signal.reason;
   const body = chatBody(request);
+  stream.proposedId = body.proposedNewAssistantId;
   try {
     const response = await http.request('/api/chat', {
       method: 'POST', bearer: true, chat: true, signal,
@@ -32,8 +36,10 @@ export async function sendChat(http: Http, stream: ChatStream, request: Paramete
       throw new KaiError('SITE_CHANGED', 'The chat response was not an event stream.');
     }
     await stream.consume(response.body);
+    if (stopped()) signal.throwIfAborted();
     return body.proposedNewAssistantId;
   } catch (error) {
+    if (stopped()) throw new KaiError('INTERRUPTED', 'Stopped.');
     if (signal.aborted) throw http.network(signal);
     throw error;
   }

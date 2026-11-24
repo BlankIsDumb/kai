@@ -1,0 +1,570 @@
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import lockfile from 'proper-lockfile';
+import { fromJSON, toJSON } from 'seroval';
+import { afterEach, expect, test, vi } from 'vitest';
+import type { Economy, Estimates, Quota } from '../src/api/data.js';
+import { decodeServerFn } from '../src/api/seroval.js';
+import type { Message, Thread } from '../src/api/threads.js';
+import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
+import { chatCommand } from '../src/commands/chat.js';
+import * as request from '../src/commands/request.js';
+import { paths } from '../src/paths.js';
+import { renderHistory } from '../src/render/history.js';
+import { readListCache } from '../src/util/chatref.js';
+import { readHistory } from '../src/util/history.js';
+import { takeLock } from '../src/util/lock.js';
+
+vi.mock('node:timers/promises', async original => {
+  const timers = await original<typeof import('node:timers/promises')>();
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) };
+});
+
+const scratch: string[] = [];
+const running: { controller: AbortController; exit: Promise<number> }[] = [];
+const names = ['quota', 'estimates', 'economy', 'thread', 'messages', 'threadList', 'threadSearch', 'settings'] as const;
+const fns = Object.fromEntries(names.map((name, i) => [name, String(i + 1).repeat(64)]));
+const fixture = (name: string) => readFile(join('docs', 'fixtures', name), 'utf8');
+const value = async <T>(name: string) => (decodeServerFn(JSON.parse(await fixture(name))) as { result: T }).result;
+const threadId = 'TMtYWB_eUvllGCXcOwtl9';
+const originalThreadId = 'wF0qVq7q7D8Lc-kmrVJal';
+const token = () => 'header.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 10_000 }))
+  .toString('base64url') + '.signature';
+const serverFn = (result: unknown) => Response.json(toJSON({ result }).t);
+const stream = (text: string) => new Response(text, { headers: { 'content-type': 'text/event-stream' } });
+type WirePage = { page: Thread[]; isDone: boolean; continueCursor: string };
+type Body = {
+  id?: string; model: string; reasoningEffort: string; proposedNewAssistantId: string; enabledTools: string[];
+  message: { parts: { text: string }[] };
+};
+type FetchHook = (url: URL, init: RequestInit) => Promise<Response | undefined> | Response | undefined;
+
+afterEach(async () => {
+  // Abort every fake session before removing its real on-disk fixture state.
+  for (const { controller } of running) controller.abort();
+  await Promise.all(running.splice(0).map(({ exit }) => exit));
+  vi.mocked(delay).mockClear();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  await Promise.all(scratch.splice(0).map(path => rm(path, { force: true, recursive: true })));
+});
+
+async function temp() {
+  await mkdir('.tmp-test', { recursive: true });
+  const dir = await mkdtemp(resolve('.tmp-test', 'chat-'));
+  scratch.push(dir);
+  return dir;
+}
+
+function terminal() {
+  const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn() });
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+  const stderr = Object.assign(new PassThrough(), { isTTY: true });
+  const io = { stdin, stdout, stderr };
+  const log = { stdout: '', stderr: '', all: '' };
+  const waiters = new Set<() => void>();
+  for (const channel of ['stdout', 'stderr'] as const) {
+    io[channel].on('data', chunk => {
+      log[channel] += String(chunk);
+      log.all += String(chunk);
+      for (const waiter of waiters) waiter();
+    });
+  }
+  const waitFor = (text: string, from = 0) => new Promise<void>(done => {
+    const check = () => {
+      if (!log.all.includes(text, from)) return;
+      waiters.delete(check);
+      done();
+    };
+    waiters.add(check);
+    check();
+  });
+  const send = (line: string, until = '› ') => {
+    const from = log.all.length;
+    stdin.write(line + '\r');
+    return waitFor(until, from);
+  };
+  return { io, log, waitFor, send };
+}
+
+async function setup() {
+  const home = await temp();
+  vi.stubEnv('KAI_HOME', home);
+  vi.stubEnv('KAI_USERNAME', '');
+  vi.stubEnv('KAI_PASSWORD', '');
+  vi.stubEnv('NO_COLOR', '1');
+  const storage = paths();
+  const session = new SessionStore(storage.session);
+  session.jar.setCookieSync('session=synthetic-session; Secure; Path=/', SITE);
+  session.setToken(token());
+  await session.save();
+
+  const [rawEstimates, economy, quota, messages, list, search, textSse, toolSse] = await Promise.all([
+    value<{ estimates: Estimates }>('serverfn-estimates.json'), value<Economy>('serverfn-economy.json'),
+    value<Quota>('serverfn-quota.json'), value<Message[]>('serverfn-thread-messages-tools.json'),
+    value<WirePage>('serverfn-thread-list.json'), value<WirePage>('serverfn-thread-search.json'),
+    fixture('sse-text.txt'), fixture('sse-tools-truncated.txt'),
+  ]);
+  await writeFile(storage.endpoints, JSON.stringify({
+    bundle: 'index-fixture.js', discoveredAt: Date.now(), checkedAt: Date.now(), candidates: [], fns,
+  }));
+  const estimates = {
+    ...rawEstimates.estimates,
+    'claude-opus-5': { weeklyPercent: 2, weeklyPercentPer100kTokens: 7 },
+    'gemini-3.1-flash-lite': { weeklyPercent: 0.3, weeklyPercentPer100kTokens: 1 },
+    'gemini-3.8-flash': { weeklyPercent: 0.2, weeklyPercentPer100kTokens: 0.5 },
+  } satisfies Estimates;
+  const thread = list.page.find(thread => thread.id === threadId)!;
+  const firstPage = [thread, ...Array.from({ length: 9 }, (_, i) =>
+    ({ ...list.page[1]!, id: 'synthetic-row-' + i }))];
+  const messageId = messages[1]!.messageId;
+  const textEvents = textSse.replace(originalThreadId, threadId).replace('0xlYBu2URLOyCQDi4xdCB', messageId);
+  const toolEvents = toolSse.replace(originalThreadId, threadId).replace('3aszrdwwckz1uwrvh79n', messageId);
+  const options = {
+    hook: undefined as FetchHook | undefined,
+    silenceUsage: false,
+    livePolls: 0,
+    events: textEvents,
+  };
+  const chats: Body[] = [];
+  const threadCalls: string[] = [];
+  const searches: string[] = [];
+  const unexpected: string[] = [];
+  let quotaCalls = 0;
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/api/chat') chats.push(JSON.parse(String(init.body)) as Body);
+    const custom = await options.hook?.(url, init);
+    if (custom) return custom;
+    if (url.pathname === '/api/chat') return stream(options.events);
+    const kind = names.find(name => url.pathname === '/_serverFn/' + fns[name]);
+    const payload = url.searchParams.get('payload');
+    const args = payload ? (fromJSON(JSON.parse(payload)) as {
+      data: { threadId?: string; cursor?: string; query?: string };
+    }).data : {};
+    switch (kind) {
+      case 'quota': quotaCalls++; return serverFn(quota);
+      case 'estimates': return serverFn({ estimates });
+      case 'economy': return serverFn(economy);
+      case 'messages': return serverFn(args.threadId === threadId && !options.silenceUsage ? messages : []);
+      case 'thread':
+        threadCalls.push(args.threadId!);
+        if (args.threadId === threadId && options.livePolls > 0) {
+          options.livePolls--;
+          return serverFn({ ...thread, isLive: true });
+        }
+        return serverFn([...list.page, ...search.page].find(thread => thread.id === args.threadId) ?? null);
+      case 'threadList':
+        return serverFn(args.cursor ? { page: [list.page[0]], isDone: true, continueCursor: '' }
+          : { ...list, page: firstPage });
+      case 'threadSearch':
+        searches.push(args.query!);
+        return serverFn(search);
+    }
+    unexpected.push(url.pathname);
+    throw new Error('Unexpected fetch in offline chat test');
+  });
+
+  async function open(flags: Partial<Parameters<typeof chatCommand>[0]> = {}) {
+    const tty = terminal();
+    const controller = new AbortController();
+    const exit = chatCommand({ timeout: 30, lockWait: 0, ...flags }, controller.signal, tty.io);
+    running.push({ controller, exit });
+    // If startup unexpectedly ends, surface its diagnostic instead of waiting for a prompt.
+    await Promise.race([tty.waitFor('› '), exit.then(code => {
+      throw new Error('Chat exited ' + code + ' before prompting.\n' + tty.log.all);
+    })]);
+    return { ...tty, exit, controller, async quit(command = '/exit') {
+      tty.io.stdin.write(command === '\x04' ? command : command + '\r');
+      expect(await exit).toBe(0);
+      expect(unexpected).toEqual([]);
+    } };
+  }
+
+  return { storage, open, chats, options, estimates, economy, quota, messages, thread, threadCalls,
+    searches, textEvents, toolEvents, messageId, fetcher, get quotaCalls() { return quotaCalls; } };
+}
+
+test('new chat adopts the stream thread, announces its title once, and uses exact usage in the footer and cost', async () => {
+  const api = await setup();
+  const tty = await api.open();
+  expect(tty.log.stdout).toContain('kai chat · gpt-6-1-sol · effort medium · web off · today 16.8% left\n');
+  expect(tty.log.stdout).not.toContain(api.thread.title);
+  await tty.send('first');
+  await tty.send('second');
+  expect(api.chats[0]).not.toHaveProperty('id');
+  expect(api.chats[1]?.id).toBe(threadId);
+  expect(tty.log.stderr.match(/Chat: File Writing Test/g)).toHaveLength(1);
+  expect(tty.log.stderr).toMatch(/— Gemini 3.1 Flash Lite · \$0\.0021 \(≈0\.21% of today\) · 8085 tok · \d+\.\ds\n\n/);
+  expect((await readHistory(api.storage.history)).map(row => [row.cmd, row.cost, row.ok])).toEqual([
+    ['chat', null, true], ['chat', null, true],
+  ]);
+  const before = api.quotaCalls;
+  await tty.send('/cost');
+  expect(api.quotaCalls).toBe(before + 1);
+  expect(tty.log.stdout).toContain('This session: 2 messages · $0.0043 (≈0.43% of today) · today 16.8% left (was 16.8%)');
+  await tty.quit();
+  expect(tty.log.stderr).toContain('Session: 2 messages · $0.0043 · continue with: kai chat --select ' + threadId);
+});
+
+test('select renders show history, maps the last model and feeds assistant tokens into preflight', async () => {
+  const api = await setup();
+  const preflight = vi.spyOn(request, 'preflight');
+  const tty = await api.open({ select: threadId, history: 1, full: true });
+  expect(tty.log.stdout).toContain(renderHistory(api.thread, api.messages, { limit: 1, full: true }).join('\n'));
+  expect(tty.log.stdout).toContain('kai chat · gemini-3.1-flash-lite');
+  await tty.send('test');
+  expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ chars: 4 + 4 * (7995 + 90) }));
+  expect(api.chats[0]).toMatchObject({ id: threadId, model: 'gemini-3.1-flash-lite' });
+  await tty.quit();
+});
+
+test('select falls back for an unavailable model and honors starting flag and profile precedence', async () => {
+  const api = await setup();
+  api.messages[1]!.metadata!.modelId = 'provider/removed-model';
+  const unavailable = await api.open({ select: threadId, all: true });
+  expect(unavailable.log.stderr).toContain("(this chat last used provider/removed-model; that model isn't available now, using gpt-6-1-sol)");
+  expect(unavailable.log.stdout).toContain('kai chat · gpt-6-1-sol');
+  await unavailable.quit();
+  const profile = await api.open({ select: threadId, profile: 'cheap', web: true });
+  expect(profile.log.stdout).toContain('kai chat · gemini-3.8-flash · effort low · web on');
+  await profile.quit();
+  const flag = await api.open({ select: threadId, profile: 'cheap', model: 'FABLE', effort: 'high' });
+  expect(flag.log.stdout).toContain('kai chat · claude-fable-5-2 · effort high · web off');
+  await flag.quit();
+});
+
+test('invalid select references fail before fetch and unknown models fail before opening the terminal', async () => {
+  const api = await setup();
+  const signal = new AbortController().signal;
+  const invalid = terminal();
+  expect(await chatCommand({ timeout: 30, select: 'junk' }, signal, invalid.io)).toBe(1);
+  expect(api.fetcher).not.toHaveBeenCalled();
+  expect(invalid.log.stderr).toContain('kai: Not a chat id or list number: junk');
+  const unknown = terminal();
+  expect(await chatCommand({ timeout: 30, model: 'unknown' }, signal, unknown.io)).toBe(1);
+  expect(unknown.log.stderr).toContain('kai: Unknown model. Valid ids: ');
+  expect(unknown.io.stdin.setRawMode).not.toHaveBeenCalled();
+  expect(unknown.log.stdout).not.toContain('kai chat ·');
+});
+
+test('slash settings stay local, list commands cache a generation, /select resolves it and /new resets context', async () => {
+  const api = await setup();
+  api.economy.enabled = true;
+  api.economy.allowedModelIds.push('gpt-6-1-sol', 'gemini-3.1-flash-lite');
+  const tty = await api.open();
+  await tty.send('/help');
+  expect(tty.log.stdout).toContain('Use // for a literal slash.');
+  await tty.send('/history');
+  expect(tty.log.stdout).toContain('Nothing to show yet; this chat has no messages.');
+  await tty.send('/model');
+  expect(tty.log.stdout).toMatch(/\* gpt-6-1-sol +2/);
+  expect(tty.log.stdout).toMatch(/claude-opus-5-5 +8.4 \(economy blocked\)/);
+  await tty.send('/model opus');
+  expect(tty.log.stderr).toContain('"opus" matches several models: claude-opus-5, claude-opus-5-5.');
+  await tty.send('/model nowhere');
+  expect(tty.log.stderr).toContain('No model matches "nowhere". Type /model to list them.');
+  await tty.send('/model claude-opus-5-5');
+  expect(tty.log.stderr).toContain('Economy Mode may swap claude-opus-5-5 to gemini-3.8-flash.');
+  await tty.send('/MoDeL 3.8');
+  expect(tty.log.stdout).toContain('Model: gemini-3.8-flash (≈0.5% of the week per 100k tokens)');
+  await tty.send('/model gpt-6-1-sol');
+  expect(tty.log.stdout).toContain('Model: gpt-6-1-sol (≈2% of the week per 100k tokens)');
+  await tty.send('/effort high');
+  await tty.send('/web');
+  await tty.send('/web off');
+  await tty.send('/web on');
+  expect(tty.log.stdout).toContain('Effort: high');
+  expect(tty.log.stdout).toContain('Web search: off');
+  expect(tty.log.stdout).toContain('Web search: on');
+  await tty.send('/quota');
+  expect(tty.log.stdout).toMatch(/today    \[.*\] 16.828% remaining/);
+  expect(tty.log.stdout).toContain('Economy Mode: on');
+  await tty.send('/unknown');
+  await tty.send('/effort absurd');
+  expect(tty.log.stderr).toContain('kai: Unknown command /unknown. Type /help.');
+  expect(tty.log.stderr).toContain('kai: Usage: /effort [low|medium|high]');
+  await tty.send('/list');
+  const list = await readListCache(api.storage.listCache);
+  expect(list?.items[0]?.id).toBe(threadId);
+  expect(list?.generation).toBeTruthy();
+  expect(tty.log.stderr).toContain('More: kai list --more');
+  await tty.send('/list --more');
+  expect((await readListCache(api.storage.listCache))?.generation).toBe(list?.generation);
+  await tty.send('/select 1');
+  expect(tty.log.stdout).toContain('── Gemini 3.1 Flash Lite');
+  expect(tty.log.stderr).toContain('(this chat last used gemini-3.1-flash-lite; still using gpt-6-1-sol, /model to switch)');
+  await tty.send('/history 1');
+  expect(tty.log.stdout).toContain('1 earlier message hidden');
+  await tty.send('//literal');
+  expect(api.chats[0]).toMatchObject({ id: threadId, model: 'gpt-6-1-sol', reasoningEffort: 'high',
+    enabledTools: ['web_search'], message: { parts: [{ text: '/literal' }] } });
+  await tty.send('/new');
+  await tty.send('next');
+  expect(tty.log.stdout).toContain('New chat.');
+  expect(api.chats[1]).not.toHaveProperty('id');
+  await tty.send('/list --search two  words');
+  expect(api.searches).toEqual(['two  words']);
+  const search = await readListCache(api.storage.listCache);
+  expect(search).toMatchObject({ mode: 'search', query: 'two  words' });
+  expect(search?.generation).not.toBe(list?.generation);
+  await expect(readFile(api.storage.configFile)).rejects.toMatchObject({ code: 'ENOENT' });
+  await tty.quit('/quit');
+});
+
+test('a budget rejection reports the error and a smaller next message works', async () => {
+  const api = await setup();
+  api.estimates['gpt-6-1-sol'].weeklyPercentPer100kTokens = 10_000;
+  const tty = await api.open({ maxCost: 1 });
+  await tty.send('blocked');
+  expect(tty.log.stderr).toContain('kai: Estimated daily cost 5.25% exceeds the 1% limit.');
+  expect(api.chats).toHaveLength(0);
+  await tty.send('x');
+  expect(api.chats).toHaveLength(1);
+  expect(await readHistory(api.storage.history)).toHaveLength(1);
+  await tty.quit();
+});
+
+test('confirmation is per message, with no send or history on no and force skipping the question', async () => {
+  const api = await setup();
+  api.estimates['gpt-6-1-sol'].weeklyPercentPer100kTokens = 100_000;
+  const tty = await api.open();
+  const question = "This message is estimated at ≈7.5% of today's budget (chat context ≈0k tokens). Send? [y/N] ";
+  await tty.send('x', question);
+  await tty.send('n');
+  expect(tty.log.stdout).toContain('Not sent.');
+  expect(api.chats).toHaveLength(0);
+  expect(await readHistory(api.storage.history)).toEqual([]);
+  await tty.send('x', question);
+  await tty.send('YES');
+  expect(api.chats).toHaveLength(1);
+  await tty.quit();
+  const forced = await api.open({ force: true, maxCost: 0 });
+  await forced.send('x');
+  expect(api.chats).toHaveLength(2);
+  expect(forced.log.stdout).not.toContain('Send? [y/N]');
+  await forced.quit();
+});
+
+test('request lock covers the send only and the wait notice appears once when a turn is cancelled', async () => {
+  const api = await setup();
+  const tty = await api.open({ lockWait: 600 });
+  const release = await takeLock(api.storage.lock, 0, tty.controller.signal, () => {});
+  try {
+    const notice = 'Waiting for another kai request… (Ctrl-C to cancel)';
+    await tty.send('cancel me', notice);
+    const at = tty.log.all.length;
+    tty.io.stdin.write('\x03');
+    await tty.waitFor('› ', at);
+    expect(tty.log.stderr.split(notice)).toHaveLength(2);
+    expect(tty.log.stderr).toContain('(cancelled; not sent)');
+    expect(api.chats).toHaveLength(0);
+    expect(await readHistory(api.storage.history)).toEqual([]);
+  } finally {
+    await release();
+  }
+  const check = vi.fn();
+  api.options.hook = async url => {
+    if (url.pathname === '/api/chat' || url.pathname === '/_serverFn/' + fns.messages) {
+      check(url.pathname, await lockfile.check(api.storage.lock));
+    }
+    return undefined;
+  };
+  await tty.send('sent');
+  expect(check.mock.calls).toEqual([['/api/chat', true], ['/_serverFn/' + fns.messages, false]]);
+  expect(await lockfile.check(api.storage.lock)).toBe(false);
+  await tty.quit();
+});
+
+test('Ctrl-C stops only the stream, saves metadata, polls live state before the next send and supports EOF', async () => {
+  const api = await setup();
+  const firstText = api.textEvents.slice(0, api.textEvents.indexOf('data: {"type":"text-end"'));
+  api.options.hook = (_url, init) => {
+    if (_url.pathname !== '/api/chat' || api.chats.length !== 1) return undefined;
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(firstText));
+        init.signal!.addEventListener('abort', () => controller.error(init.signal!.reason), { once: true });
+      },
+    });
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  };
+  const tty = await api.open();
+  await tty.send('stop me', 'pong');
+  tty.io.stdin.write('throw this away');
+  const from = tty.log.all.length;
+  tty.io.stdin.write('\x03');
+  await tty.waitFor('› ', from);
+  expect(tty.log.stderr).toContain('(stopped — the site may still finish and bill this answer)');
+  expect(tty.log.stdout).not.toContain('throw this away');
+  expect((await readHistory(api.storage.history))[0]).toMatchObject({
+    cmd: 'chat', threadId, ok: false, errorCode: 'INTERRUPTED', usage: { usdMicros: 2134 },
+  });
+
+  api.options.livePolls = 1;
+  let continuePoll!: () => void;
+  vi.mocked(delay).mockImplementationOnce(ms => new Promise<void>(done => {
+    expect(ms).toBe(2000);
+    continuePoll = done;
+  }));
+  const calls = api.threadCalls.length;
+  const next = tty.send('next');
+  await tty.waitFor('The site is still finishing the previous answer; waiting… (Ctrl-C to cancel)');
+  expect(api.chats).toHaveLength(1);
+  continuePoll();
+  await next;
+  expect(api.threadCalls.slice(calls)).toEqual([threadId, threadId]);
+  expect(api.chats[1]?.id).toBe(threadId);
+  await tty.quit('\x04');
+  expect(tty.log.stderr).toContain(' · continue with: kai chat --select ' + threadId);
+});
+
+test('double Ctrl-C uses a two-second window and exits cleanly from an empty prompt', async () => {
+  const api = await setup();
+  const tty = await api.open();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  tty.io.stdin.write('clear this\x03');
+  expect(tty.log.stderr).not.toContain('press Ctrl-C again');
+  tty.io.stdin.write('\x03');
+  expect(tty.log.stderr).toContain('(press Ctrl-C again or Ctrl-D to exit)');
+  vi.advanceTimersByTime(2001);
+  tty.io.stdin.write('\x03');
+  expect(tty.log.stderr.match(/press Ctrl-C again/g)).toHaveLength(2);
+  vi.advanceTimersByTime(1500);
+  tty.io.stdin.write('\x03');
+  expect(await tty.exit).toBe(0);
+  expect(tty.log.stderr).toContain('Session: 0 messages · $0.0000');
+  expect(tty.io.stdin.setRawMode.mock.calls).toEqual([[true], [false]]);
+});
+
+test('an expired session submits one Keycloak password across turns and picks up an external login', async () => {
+  const api = await setup();
+  const keycloak = await fixture('keycloak-login-excerpt.html');
+  vi.stubEnv('KAI_USERNAME', 'synthetic-user');
+  vi.stubEnv('KAI_PASSWORD', 'synthetic-auth-password');
+  let passwordPosts = 0;
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat') {
+      const latest = api.chats.at(-1)!.message.parts[0]!.text;
+      if ((latest === 'first' && passwordPosts === 0) || latest === 'second') return new Response(null, { status: 401 });
+      if (latest === 'third') expect(new Headers(init.headers).get('cookie')).toContain('external-session');
+      return undefined;
+    }
+    if (url.pathname === '/api/auth/sign-in/sso') return Response.json({ url: SSO + '/realms/kmitl/auth-fixture' });
+    if (url.pathname === '/realms/kmitl/auth-fixture') return new Response(keycloak);
+    if (url.pathname === '/realms/kmitl/login-actions/authenticate') {
+      expect(init.method).toBe('POST');
+      passwordPosts++;
+      return new Response(null, { status: 302, headers: { location: SITE + '/api/auth/sso/callback/kmitl' } });
+    }
+    if (url.pathname === '/api/auth/sso/callback/kmitl') return new Response(null, {
+      headers: { 'set-cookie': 'session=synthetic-refreshed-session; Secure; Path=/' },
+    });
+    if (url.pathname === '/api/auth/get-session') return Response.json({ user: { id: 'synthetic-user' } });
+    if (url.pathname === '/api/auth/token') return Response.json({ token: token() });
+    return undefined;
+  };
+  const tty = await api.open();
+  await tty.send('first');
+  expect(passwordPosts).toBe(1);
+  await tty.send('second');
+  expect(passwordPosts).toBe(1);
+  expect(tty.log.stderr).toContain('kai: Not signed in. Run: kai login\nSign in from another terminal (kai login), then send again.');
+  const external = new SessionStore(api.storage.session);
+  await external.load();
+  await external.freshLogin(async () => {
+    external.jar.setCookieSync('session=external-session; Secure; Path=/', SITE);
+    external.setToken(token());
+  });
+  await tty.send('third');
+  expect(api.chats).toHaveLength(4);
+  expect(passwordPosts).toBe(1);
+  await tty.quit();
+});
+
+test.each(['slash', 'eof', 'sigint', 'stream error'] as const)('restores raw mode and paste mode on %s exit', async path => {
+  const api = await setup();
+  const oldExitListeners = process.listenerCount('exit');
+  const tty = await api.open();
+  expect(tty.log.stdout).toContain('\x1b[?2004h');
+  expect(process.listenerCount('exit')).toBe(oldExitListeners + 1);
+  if (path === 'slash') tty.io.stdin.write('/exit\r');
+  if (path === 'eof') tty.io.stdin.write('\x04');
+  if (path === 'sigint') tty.controller.abort();
+  if (path === 'stream error') tty.io.stdin.destroy(new Error('fixture I/O crash'));
+  expect(await tty.exit).toBe(path === 'sigint' ? 130 : path === 'stream error' ? 1 : 0);
+  expect(tty.io.stdin.setRawMode.mock.calls).toEqual([[true], [false]]);
+  expect(tty.log.stdout).toContain('\x1b[?2004l');
+  expect(process.listenerCount('exit')).toBe(oldExitListeners);
+  if (path === 'stream error') {
+    expect(tty.log.all.indexOf('\x1b[?2004l')).toBeLessThan(tty.log.all.indexOf('kai: An unexpected local error occurred.'));
+  }
+});
+
+test('redacts errors and stream fields, strips delta controls and handles tools, truncation and unknown costs', async () => {
+  const api = await setup();
+  const secret = 'synthetic-redaction-password';
+  vi.stubEnv('KAI_PASSWORD', secret);
+  api.options.silenceUsage = true;
+  api.options.events = api.toolEvents.replace('"delta":"done."', '"delta":' + JSON.stringify('\x1b[31m\rtext\tend'));
+  api.options.hook = url => {
+    if (url.pathname === '/api/chat' && api.chats.length === 1) {
+      return Response.json({ message: 'Backend said ' + secret }, { status: 400 });
+    }
+    return undefined;
+  };
+  const tty = await api.open();
+  await tty.send('trigger error');
+  expect(tty.log.stderr).toContain('kai: Backend said [redacted]');
+  await tty.send('try again');
+  expect(tty.log.stdout).toContain('[31mtext\tend');
+  expect(tty.log.stdout).not.toContain('\x1b[31m\rtext');
+  expect(tty.log.stderr).toContain('· write_file probe.txt');
+  expect(tty.log.stderr).toContain('(cut off at the output limit)');
+  expect(tty.log.stderr).toContain('cost unknown');
+  expect(tty.log.all).not.toContain(secret);
+  expect((await readHistory(api.storage.history)).map(row => row.errorCode)).toEqual(['API_ERROR', 'TRUNCATED']);
+  await tty.send('/cost');
+  expect(tty.log.stdout).toContain('2 without exact cost');
+  await tty.quit();
+  expect(tty.log.stderr).toContain('Session: 2 messages · $0.0000 · 2 without exact cost');
+});
+
+test('quiet hides warnings while preserving turn errors, tools and footers', async () => {
+  const api = await setup();
+  api.options.events = api.toolEvents;
+  const tty = await api.open({ quiet: true });
+  await tty.send('/bad');
+  await tty.send('ok');
+  expect(tty.log.stderr).toContain('kai: Unknown command /bad.');
+  expect(tty.log.stderr).not.toContain('The site used');
+  expect(tty.log.stderr).toContain('· write_file probe.txt');
+  expect(tty.log.stderr).toContain('— Gemini 3.1 Flash Lite');
+  await tty.quit();
+});
+
+test.each([
+  [['chat', '--json'], 'kai chat is interactive; use kai ask --json for scripts.'],
+  [['--stream-json', 'chat'], 'kai chat is interactive; use kai ask --json for scripts.'],
+  [['chat', '--history', '3'], '--history, --all and --full need --select.'],
+  [['chat', '--full'], '--history, --all and --full need --select.'],
+  [['chat', '--all'], '--history, --all and --full need --select.'],
+  [['chat', '--select', threadId, '--history', '3', '--all'], 'Choose either --history or --all.'],
+  [['chat', 'hello'], 'kai chat takes no arguments. Use kai ask "…" for a one-shot question, or --select <chat> to open a chat.'],
+  [['--force', '--lock-wait', '0', 'chat'], 'kai chat needs an interactive terminal; use kai ask for scripts and agents.'],
+  [['chat'], 'kai chat needs an interactive terminal; use kai ask for scripts and agents.'],
+])('real commander rejects %j before making a network call', async (args, message) => {
+  const dir = await temp();
+  const offline = 'data:text/javascript,' + encodeURIComponent('globalThis.fetch = () => { process.exit(99); };');
+  const result = spawnSync(process.execPath, ['--import', offline, 'dist/cli.js', ...args], {
+    input: 'hi\n', env: { ...process.env, KAI_HOME: dir }, encoding: 'utf8', timeout: 4000, windowsHide: true,
+  });
+  if (result.error) throw result.error;
+  expect(result.status).toBe(1);
+  expect(result.stderr.trim()).toBe('kai: ' + message);
+  expect(result.stdout).toBe('');
+});

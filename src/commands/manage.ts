@@ -1,7 +1,7 @@
 import { access, mkdir, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { input, password } from '@inquirer/prompts';
-import { SiteData, type QuotaBucket } from '../api/data.js';
+import { SiteData } from '../api/data.js';
 import { Discovery, getCachedEndpoints } from '../api/discovery.js';
 import { availableBrowserChannels, clearBrowserCookies } from '../auth/login-browser.js';
 import { keychain, rejectedCredentials, rejectionTime } from '../auth/creds.js';
@@ -10,6 +10,7 @@ import { defaults, getConfig, loadConfig, saveConfig, setConfig } from '../confi
 import { allSettledOrThrow, KaiError } from '../errors.js';
 import { json, Output, type OutputOptions } from '../output.js';
 import { isMissing, paths } from '../paths.js';
+import { localTime, quotaLines } from '../render/quota.js';
 import { modelMultiplier, readHistory, round } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 
@@ -220,12 +221,7 @@ export async function manageCommand(
       enabled: economy?.enabled ?? null, allowedModelIds: economy?.allowedModelIds ?? [], fallbackModelId: economy?.fallbackModelId ?? null,
     } });
     else {
-      // "combined" is the figure in the site's own top-left bar. It resets with the daily bucket;
-      // "weekly" is a separate bucket that has read 0% used so far (2026-11-23).
-      console.log(quotaBar('today   ', quota.daily));
-      console.log(quotaBar('site bar', quota.combined));
-      console.log(quotaBar('weekly  ', quota.weekly));
-      console.log('Economy Mode: ' + (!economy ? 'unknown' : economy.enabled ? 'on' + (economy.title ? ' — ' + economy.title : '') : 'off'));
+      for (const line of quotaLines(quota, economy)) console.log(line);
     }
     return 0;
   }
@@ -249,15 +245,4 @@ export async function manageCommand(
     }
   }
   return 0;
-}
-
-function localTime(time: string | number | null) {
-  return time === null ? 'unknown' : new Date(time).toLocaleString();
-}
-
-function quotaBar(name: string, quota: QuotaBucket) {
-  const filled = Math.max(0, Math.min(20, Math.round(quota.remainingPercent / 5)));
-  const minutes = Math.ceil(Math.max(0, quota.resetAt - Date.now()) / 60_000);
-  return name + ' [' + '#'.repeat(filled) + '.'.repeat(20 - filled) + '] ' + round(quota.remainingPercent) +
-    '% remaining · resets ' + localTime(quota.resetAt) + ' (in ' + Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm)';
 }

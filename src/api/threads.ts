@@ -80,9 +80,9 @@ export class Threads {
     }, isServerPage));
   }
 
-  getThread(threadId: string): Promise<Thread | null> {
+  getThread(threadId: string, signal?: AbortSignal): Promise<Thread | null> {
     return this.discovery.callThread('thread', { threadId },
-      (value): value is Thread | null => value === null || (isThread(value) && value.id === threadId));
+      (value): value is Thread | null => value === null || (isThread(value) && value.id === threadId), signal);
   }
 
   getMessages(threadId: string): Promise<Message[]> {

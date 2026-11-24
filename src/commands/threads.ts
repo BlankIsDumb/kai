@@ -49,10 +49,13 @@ function titleColumn(title: string, width: number) {
   return title + ' '.repeat(width - used);
 }
 
-function printRows(rows: { n: number; thread: Thread }[], redact: (text: string) => string) {
+export function printRows(
+  rows: { n: number; thread: Thread }[], redact: (text: string) => string,
+  out: (text: string) => void = text => process.stdout.write(text), columns = process.stdout.columns ?? 100,
+) {
   const numberWidth = Math.max(3, String(rows.at(-1)!.n).length);
   const idWidth = Math.max(2, ...rows.map(({ thread }) => thread.id.length));
-  const width = process.stdout.columns ?? 100;
+  const width = columns;
   const narrow = width < 70;
   const titleWidth = Math.max(1, width - numberWidth - 13 - 4 - (narrow ? 0 : idWidth + 2));
   const now = new Date();
@@ -67,7 +70,7 @@ function printRows(rows: { n: number; thread: Thread }[], redact: (text: string)
       redact(thread.title).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
     lines.push(row(String(n), relativeTime(thread.updatedAt, now), title, redact(thread.id)));
   }
-  process.stdout.write(lines.join('\n') + '\n');
+  out(lines.join('\n') + '\n');
 }
 
 export async function listCommand(options: ListOptions, signal: AbortSignal) {

@@ -383,20 +383,24 @@ export class Discovery {
     throw new KaiError('SITE_CHANGED', 'Server function not found: ' + kind + '.');
   }
 
-  async callThread<T>(kind: ThreadKind, args: unknown, valid: (value: unknown) => value is T): Promise<T> {
+  async callThread<T>(
+    kind: ThreadKind, args: unknown, valid: (value: unknown) => value is T, signal?: AbortSignal,
+  ): Promise<T> {
     const options = { recover: false };
     let initial = await this.endpoints(false, options);
     if (!initial.candidates) initial = await this.repair(initial, options);
     const id = await this.threadEndpoint(initial, kind);
     const call = async (id: string | null) => {
+      signal?.throwIfAborted();
       const value = id === null ? { page: [], isDone: true, continueCursor: '' }
-        : await this.readResult(await this.serverFn(id, args));
+        : await this.readResult(await this.serverFn(id, args, signal ? this.http.shortSignal(signal) : undefined));
       if (!valid(value)) throw new KaiError('SITE_CHANGED', 'Unexpected result for ' + kind + '.');
       return value;
     };
     try {
       return await call(id);
     } catch (error) {
+      signal?.throwIfAborted();
       if (!(error instanceof KaiError) || error.code !== 'SITE_CHANGED') throw error;
       return call(await this.threadEndpoint(await this.repair(initial, options), kind));
     }

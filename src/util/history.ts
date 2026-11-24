@@ -12,7 +12,7 @@ export type Usage = {
   quotaCharged: boolean | null; modelId: string | null;
 };
 export type HistoryRow = {
-  ts: string; cmd: 'ask' | 'review'; model: string; effort: Effort; modelUsed: string | null; threadId: string | null;
+  ts: string; cmd: 'ask' | 'review' | 'chat'; model: string; effort: Effort; modelUsed: string | null; threadId: string | null;
   promptChars: number; estimatedCombinedPctRaw: number | null; estimatedCombinedPct: number | null; cost: Cost | null;
   usage: Usage | null; durationSec: number; finishReason: string | null; swapped: boolean; ok: boolean; errorCode?: ErrorCode;
 };

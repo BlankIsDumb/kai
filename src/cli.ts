@@ -2,6 +2,7 @@
 import { Command, CommanderError, Help, InvalidArgumentError, Option } from 'commander';
 import { Http } from './api/http.js';
 import { SessionStore } from './auth/cookies.js';
+import { chatCommand } from './commands/chat.js';
 import { configCommand, manageCommand } from './commands/manage.js';
 import { runRequest, type AskOptions, type ReviewOptions, type SharedOptions } from './commands/request.js';
 import { listCommand, showCommand } from './commands/threads.js';
@@ -111,6 +112,26 @@ requestOptions(program.command('review').description('Check a patch against a br
     process.exitCode = await runRequest(shared, options, [], run.signal, options);
   });
 
+program.command('chat').description('Open an interactive chat (new, or --select an existing one)')
+  .allowExcessArguments(true) // The action supplies chat's own positional-argument diagnostic.
+  .option('--select <chat>', 'open a chat by id or last-list number')
+  .option('--history <n>', 'number of recent messages (default: 10)', numeric('History', 1, 500, true))
+  .option('--all', 'show every message')
+  .option('--full', 'disable text truncation')
+  .option('-m, --model <id>', 'starting model id or unique substring')
+  .addOption(new Option('-e, --effort <level>', 'reasoning effort').choices(['low', 'medium', 'high']))
+  .option('-p, --profile <name>', 'use a config profile')
+  .option('--web', 'enable the web_search tool')
+  .option('--no-web', 'disable web search from the selected config')
+  .option('--max-cost <pct>', 'maximum estimated percent of the daily budget per message', numeric('Max cost', 0))
+  .option('--allow-swap', 'permit an Economy Mode swap')
+  .option('--force', 'skip the budget guard and cost confirmation')
+  .addOption(lockWaitOption().default(600))
+  .option('--timeout <sec>', 'chat stream timeout per message', numeric('Timeout', 1, 2_147_483, true), 900)
+  .action(async (options: Parameters<typeof chatCommand>[0], command: Command) => {
+    process.exitCode = await chatCommand({ ...options, ...sharedOptions(command), positionals: command.args }, run.signal);
+  });
+
 function rejectStreamJson(command: Command) {
   return command.hook('preAction', (_command, action) => {
     if (action.optsWithGlobals().streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
@@ -191,13 +212,16 @@ try {
     let error = cause instanceof CommanderError ? new KaiError('USAGE', cause.message.replace(/^error: /, ''))
       : failure(cause, run.signal);
     const command = program.args[0] ?? flags.find(arg => arg === 'ask' || arg === 'review');
-    // An unknown option can echo user input before list or show creates its HTTP client.
-    if (cause instanceof CommanderError && (command === 'list' || command === 'show')) {
+    // An unknown option can echo user input before the command creates its HTTP client.
+    if (cause instanceof CommanderError && (command === 'list' || command === 'show' || command === 'chat')) {
       const session = new SessionStore(paths().session);
       await session.load(false).catch(() => {});
       error = new KaiError(error.code, new Http(session, run.signal).redact(error.message));
     }
-    if (command === 'ask' || command === 'review') {
+    if (command === 'chat') {
+      // Chat usage errors are human-readable even if the rejected flags request JSON.
+      process.stderr.write('kai: ' + error.message.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') + '\n');
+    } else if (command === 'ask' || command === 'review') {
       const result = emptyResult(command === 'review');
       result.error = { code: error.code, message: error.message };
       output.finish(result);

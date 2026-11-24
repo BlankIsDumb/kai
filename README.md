@@ -27,6 +27,11 @@ Headless environments can supply both `KAI_USERNAME` and `KAI_PASSWORD`. They ov
 | `kai models --sort cost` | Show supported models, estimates and historical cost multipliers. |
 | `kai list`, `kai list --more`, `kai list --search physics` | List recent chats, show the next page or search by title. |
 | `kai show 2`, `kai show 2 --history 4 --full` | Print chat history or show the last four messages in full. |
+| `kai chat` | Open a new interactive chat with the config defaults. |
+| `kai chat --model claude-opus-5-5 --effort high` | Start a chat with the selected model and effort. |
+| `kai chat --profile cheap --web` | Start a chat with the cheap profile and web search. |
+| `kai chat --select 2` | Open chat #2 from the last list. |
+| `kai chat --select CHAT_ID --history 4 --full` | Open a chat by id and show its last four messages in full. |
 | `kai ask "Explain this file" -f src/cli.ts --max-cost 2` | Stream a prompt with one text attachment and cap estimated daily cost. |
 | `kai ask --thread THREAD_ID --pull output "Update the notes"` | Continue a thread and download files written by the model. |
 | `kai ask --thread 2 "and now in Thai?"` | Continue chat #2 from the last list. |
@@ -39,6 +44,31 @@ Headless environments can supply both `KAI_USERNAME` and `KAI_PASSWORD`. They ov
 `kai ask` reads stdin when the prompt is omitted or `-`. Use `--thread` to continue a conversation and `--web` to enable search. `--force` skips kai's estimated cost guard and local quota check. The site's own limits still apply. `--no-lock` skips the request lock.
 
 Chat numbers refer to the last `kai list` and expire after 24 hours.
+
+## Inside the chat
+
+| Command | What it does |
+|---|---|
+| `/help` | Show commands and keys. |
+| `/model [id]` | Show model estimates or select a model by id or unique substring. |
+| `/effort [low, medium, high]` | Show or change reasoning effort. |
+| `/web [on, off]` | Toggle or set web search. |
+| `/quota` | Refresh quota and show Economy Mode. |
+| `/cost` | Show session spending and refresh the remaining daily budget. |
+| `/history [n]` | Show the last n messages in this chat (default 10). |
+| `/list`, `/list --more`, `/list --search <text>` | List, page through, or search chats. |
+| `/select <chat>` | Switch chats by id or recent list number. |
+| `/new` | Start a new chat in the same session. |
+| `/exit`, `/quit` | Leave chat and print the session total. |
+
+Enter sends. End a line with one `\` to continue on the next line. Ctrl-C stops an answer or clears the input.
+Ctrl-D or two Ctrl-C presses at an empty prompt exit. Up and Down recall input during the session, and Tab
+completes slash commands and model ids. Use `//` to send a literal leading slash.
+
+Multi-line pastes appear as `[Pasted text #k …]` and expand when you press Enter to send. Model, effort and web
+settings apply only to this session.
+
+The request lock is taken per message, so agents' `kai ask` calls can run between your messages.
 
 ## Exit codes
 

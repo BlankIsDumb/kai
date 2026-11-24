@@ -173,7 +173,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
       if (!failed && !deps.signal.aborted) render.warn('Could not read the exact cost: ' + failure(error).message);
     }
   }
-  const showAccounting = !failed || usage !== null;
+  const showAccounting = !failed || usage?.usd != null;
   if (showAccounting && !deps.signal.aborted && createdThread) {
     try {
       const thread = await threads.getThread(threadId);

@@ -265,6 +265,7 @@ export class ChatInput {
   private finish(error?: Error) {
     if (this.closing) return;
     this.closing = true;
+    if (this.asking) this.interrupt?.();
     try {
       if (error) this.restore();
       this.options.close(error);

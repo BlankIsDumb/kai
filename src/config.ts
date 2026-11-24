@@ -1,4 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import lockfile from 'proper-lockfile';
 import { KaiError, readObject } from './errors.js';
 import { isMissing, writeAtomic } from './paths.js';
 
@@ -9,6 +11,7 @@ export type Config = {
   defaults: Preferences;
   profiles: Record<string, Partial<Preferences>>;
   auth: { username: string | null };
+  chat: { autopull: boolean };
 };
 
 export function defaults(): Config {
@@ -19,6 +22,7 @@ export function defaults(): Config {
       cheap: { model: 'gpt-6-luna', effort: 'low' },
     },
     auth: { username: null },
+    chat: { autopull: false },
   };
 }
 
@@ -51,6 +55,9 @@ function validate(config: Config): void {
   if (!readObject(config.auth) || (config.auth.username !== null && typeof config.auth.username !== 'string')) {
     throw new KaiError('USAGE', 'Auth username must be null or a string.');
   }
+  if (!readObject(config.chat) || typeof config.chat.autopull !== 'boolean') {
+    throw new KaiError('USAGE', 'Chat autopull must be true or false.');
+  }
 }
 
 export async function loadConfig(path: string): Promise<Config> {
@@ -60,7 +67,8 @@ export async function loadConfig(path: string): Promise<Config> {
     if (!readObject(stored)) throw new KaiError('USAGE', 'Config must be an object.');
     if ((stored.defaults !== undefined && !readObject(stored.defaults)) ||
         (stored.profiles !== undefined && !readObject(stored.profiles)) ||
-        (stored.auth !== undefined && !readObject(stored.auth))) {
+        (stored.auth !== undefined && !readObject(stored.auth)) ||
+        (stored.chat !== undefined && !readObject(stored.chat))) {
       throw new KaiError('USAGE', 'Config sections must be objects.');
     }
     const merged = {
@@ -68,6 +76,7 @@ export async function loadConfig(path: string): Promise<Config> {
       defaults: { ...config.defaults, ...stored.defaults },
       profiles: { ...config.profiles, ...stored.profiles },
       auth: { ...config.auth, ...stored.auth },
+      chat: { ...config.chat, ...stored.chat },
     };
     validate(merged);
     return merged;
@@ -81,6 +90,21 @@ export async function loadConfig(path: string): Promise<Config> {
 export async function saveConfig(path: string, config: Config) {
   validate(config);
   await writeAtomic(path, JSON.stringify(config, null, 2) + '\n');
+}
+
+export async function updateConfig(path: string, update: (config: Config) => void) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  // Both chat and config set hold this short lock across the read and atomic replacement.
+  const release = await lockfile.lock(path, {
+    realpath: false, retries: { retries: 30, minTimeout: 20, maxTimeout: 100 },
+  });
+  try {
+    const config = await loadConfig(path);
+    update(config);
+    await saveConfig(path, config);
+  } finally {
+    await release();
+  }
 }
 
 function segments(key: string): string[] {

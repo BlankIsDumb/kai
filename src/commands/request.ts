@@ -1,8 +1,10 @@
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createInterface } from 'node:readline/promises';
 import { appearsSwapped, sendChat } from '../api/chat.js';
+import { maxUploadBytes } from '../api/files.js';
 import { Discovery } from '../api/discovery.js';
 import { SiteData, type Economy, type Estimates, type Quota } from '../api/data.js';
 import { ChatStream } from '../api/sse.js';
@@ -10,22 +12,25 @@ import { Threads } from '../api/threads.js';
 import { pullFiles } from '../api/workspace.js';
 import { keychain } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
+import { ChatRenderer } from '../chat/render.js';
 import { loadConfig, preferences, validateEffort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import { emptyResult, Output, type OutputOptions, type RequestResult } from '../output.js';
 import { paths } from '../paths.js';
+import { looksSecret, prepareAttachment, readAttachment, uniqueAttachments, uploadAttachments,
+  type Attachment } from '../util/attachments.js';
 import { ChatReferences, parseChatRef } from '../util/chatref.js';
 import { inlineFiles, inputGuard } from '../util/files.js';
 import { appendHistory, estimateCost, exactUsage, readHistory, round } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
-import { assembleReview, verdict } from '../util/review.js';
+import { assembleReview, inlineReview, verdict, workspaceReview } from '../util/review.js';
 
 export type SharedOptions = OutputOptions & {
   maxInput: number; lockWait: number; lock: boolean; force?: boolean;
 };
 export type AskOptions = {
   model?: string; effort?: string; profile?: string; maxCost?: number; timeout: number; allowSwap?: boolean;
-  thread?: string; web?: boolean; file?: string[]; pull?: string;
+  thread?: string; web?: boolean; file?: string[]; pull?: string; inline?: boolean;
 };
 export type ReviewOptions = AskOptions & {
   brief: string; base: string; diff?: string; include?: string[]; diffOnly?: boolean; out?: string;
@@ -136,6 +141,50 @@ async function promptFromArgs(words: string[], signal: AbortSignal) {
   }
 }
 
+async function confirmSecret(path: string, signal: AbortSignal, redact: (text: string) => string) {
+  const name = redact(path).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+  const question = name + ' looks like it may contain secrets. Attach it anyway? [y/N] ';
+  if (!process.stdin.isTTY) {
+    process.stderr.write(question + 'n\n');
+    return false;
+  }
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  const questionSignal = new AbortController();
+  rl.once('close', () => questionSignal.abort());
+  try {
+    const answer = await rl.question(question, { signal: AbortSignal.any([signal, questionSignal.signal]) });
+    return /^(?:y|yes)$/i.test(answer.trim());
+  } catch (error) {
+    if (!signal.aborted && questionSignal.signal.aborted) return false;
+    throw error;
+  } finally {
+    rl.close();
+  }
+}
+
+function reviewAttachments(
+  review: Awaited<ReturnType<typeof assembleReview>>, cwd: string, warn: (message: string) => void,
+) {
+  const required = (name: string, content: string, alternative: string) => {
+    const bytes = Buffer.from(content, 'utf8');
+    if (bytes.byteLength > maxUploadBytes) {
+      throw new KaiError('USAGE', name + ' is ' + (bytes.byteLength / (1024 * 1024)).toFixed(1) +
+        " MB; the site's limit is 5 MB per file. Try " + alternative + '.');
+    }
+    return prepareAttachment(name, bytes, cwd);
+  };
+  const files = [required('brief.md', review.brief, '--inline'), required('changes.diff.txt', review.diff, '--inline')];
+  for (const { label, content } of review.files) {
+    const bytes = Buffer.from(content, 'utf8');
+    if (bytes.byteLength > maxUploadBytes) {
+      warn('Skipped ' + label + ' (' + (bytes.byteLength / (1024 * 1024)).toFixed(1) + " MB); the site's limit is 5 MB per file.");
+      continue;
+    }
+    files.push(prepareAttachment(label, bytes, cwd));
+  }
+  return files;
+}
+
 async function saveReview(options: ReviewOptions, result: RequestResult, chars: number) {
   if (!options.out) return;
   const path = resolve(options.out);
@@ -155,12 +204,15 @@ async function saveReview(options: ReviewOptions, result: RequestResult, chars: 
 export async function runRequest(
   shared: SharedOptions, options: AskOptions, words: string[], runSignal: AbortSignal, review?: ReviewOptions,
 ) {
-  const output = new Output(shared);
+  let auth: Auth | undefined;
+  const redact = (text: string) => auth?.http.redact(text) ?? text;
+  const output = new Output(shared, redact);
   const result = emptyResult(!!review);
   if (review) result.base = review.base;
   const start = performance.now();
   const duration = () => round((performance.now() - start) / 1000);
   const storage = paths();
+  const cwd = process.cwd();
   const lockLost = new AbortController();
   const signal = AbortSignal.any([runSignal, lockLost.signal]);
   let release: (() => Promise<void>) | undefined;
@@ -169,19 +221,18 @@ export async function runRequest(
   let chars = 0;
   let raw: number | null = null;
   let requestError: KaiError | undefined;
-  let auth: Auth | undefined;
   const warn = (message: string) => {
     message = auth?.http.redact(message) ?? message;
     result.warnings.push(message);
     output.event({ type: 'warning', message });
   };
-  const stream = new ChatStream(event => output.event(event), message => auth?.http.redact(message) ?? message);
+  const stream = new ChatStream(event => output.event(event), redact);
   const copyStream = () => {
-    result.text = stream.text;
-    result.threadId = stream.threadId ?? result.threadId;
-    result.modelUsed = stream.modelUsed;
+    result.text = redact(stream.text);
+    result.threadId = stream.threadId === null ? result.threadId : redact(stream.threadId);
+    result.modelUsed = stream.modelUsed === null ? null : redact(stream.modelUsed);
     swapped ||= !!result.model && !!result.modelUsed && appearsSwapped(result.model, result.modelUsed);
-    result.finishReason = stream.finishReason;
+    result.finishReason = stream.finishReason === null ? null : redact(stream.finishReason);
     result.toolCalls = stream.toolCalls;
     result.truncated = stream.finishReason === 'length';
   };
@@ -201,16 +252,22 @@ export async function runRequest(
     output.event({ type: 'start', model: selected.model, effort: selected.effort });
 
     let prompt: string;
+    let attachments: Attachment[] = [];
     if (review) {
-      const assembled = await assembleReview(review, process.cwd(), signal);
-      prompt = assembled.prompt;
-      result.files = assembled.files;
+      const assembled = await assembleReview(review, cwd, signal);
+      if (review.inline) {
+        prompt = inlineReview(assembled);
+        result.files = assembled.files.map(file => file.label);
+      } else {
+        attachments = reviewAttachments(assembled, cwd, warn);
+        result.files = attachments.map(file => file.name);
+        prompt = workspaceReview(result.files.slice(2));
+      }
     } else {
       prompt = await promptFromArgs(words, signal);
       if (!prompt.trim()) throw new KaiError('USAGE', 'A prompt is required.');
-      prompt = await inlineFiles(prompt, options.file ?? []);
+      if (options.inline) prompt = await inlineFiles(prompt, options.file ?? [], cwd);
     }
-    chars = prompt.length;
     inputGuard(prompt, shared.maxInput, !!review);
 
     auth = new Auth(storage, config, keychain, signal, warn);
@@ -218,6 +275,18 @@ export async function runRequest(
     const discovery = new Discovery(storage.endpoints, http, warn);
     const threads = new Threads(discovery);
     const refs = new ChatReferences(threads, storage.listCache, text => http.redact(text));
+    if (!review && !options.inline) {
+      for (const path of options.file ?? []) {
+        const absolute = resolve(cwd, path);
+        const file = await readAttachment(cwd, absolute, signal);
+        if (!looksSecret(absolute) || await confirmSecret(basename(absolute), signal, redact)) attachments.push(file);
+      }
+      if (attachments.length) prompt += '\nAttached files: ' + attachments.map(file => file.name).join(', ');
+      inputGuard(prompt, shared.maxInput, false);
+    }
+    uniqueAttachments(attachments);
+    chars = prompt.length;
+    const attachmentChars = attachments.reduce((total, file) => total + file.chars, 0);
     let verifiedEpoch: typeof auth.store.loadedEpoch;
     if (!review && options.thread !== undefined) {
       await auth.load();
@@ -226,31 +295,61 @@ export async function runRequest(
       result.threadId = (await refs.resolveChat(options.thread)).id;
       verifiedEpoch = auth.store.loadedEpoch;
     }
-    if (shared.lock) {
+    const holdLock = async () => {
+      if (!shared.lock) return;
       release = await takeLock(storage.lock, shared.lockWait, signal, error => lockLost.abort(error));
       // Reload under the lock in case another command changed the session, keeping this
       // command's password budget and known secrets in the same Auth and Http instances.
-      if (result.threadId !== null) await auth.reload();
-    }
-    if (shared.lock || result.threadId === null) await auth.ensure();
-    if (result.threadId !== null && verifiedEpoch !== auth.store.loadedEpoch) await refs.verifyThread(result.threadId);
+      if (result.threadId !== null || attachments.length) await auth!.reload();
+    };
     const data = new SiteData(discovery);
-    const [quota, estimates, economy, history] = await allSettledOrThrow([
-      data.quota(), data.estimates(), data.economy(), readHistory(storage.history),
-    ] as const);
-    result.quota.before = quota;
-    const checked = preflight({ quota, estimates, economy, history, model: selected.model, chars,
-      maxCost: selected.maxCost, force: !!shared.force, allowSwap: !!options.allowSwap, warn });
-    const { estimated } = checked;
-    swapped = checked.swapped;
-    raw = estimated.raw;
-    result.estimate = { dailyPct: estimated.dailyPct, combinedPct: estimated.combinedPct };
+    const check = async (fresh = false) => {
+      const [quota, estimates, economy, history] = await allSettledOrThrow([
+        data.quota(fresh), data.estimates(), data.economy(), readHistory(storage.history),
+      ] as const);
+      result.quota.before = quota;
+      const { estimated, swapped: maySwap } = preflight({
+        quota, estimates, economy, history, model: selected.model, chars: chars + attachmentChars,
+        maxCost: selected.maxCost, force: !!shared.force, allowSwap: !!options.allowSwap,
+        warn: message => { if (!fresh || !result.warnings.includes(redact(message))) warn(message); },
+      });
+      swapped = maySwap;
+      raw = estimated.raw;
+      result.estimate = { dailyPct: estimated.dailyPct, combinedPct: estimated.combinedPct };
+      return quota;
+    };
+    let files;
+    let beforeUpload: Quota | undefined;
+    let uploadEpoch: typeof auth.store.loadedEpoch;
+    if (attachments.length) {
+      if (result.threadId === null) await auth.ensure(signal);
+      beforeUpload = await check();
+      const progress = !shared.quiet && !shared.json && !shared.streamJson ? new ChatRenderer(process, redact) : undefined;
+      try {
+        files = await uploadAttachments(http, attachments, signal,
+          (n, name) => progress?.startSpinner('uploading ' + n + '/' + attachments.length + ' ' + name),
+          ({ path, name, bytes }) => {
+            result.attachments.push({ path: redact(path), uploadedAs: redact(name), bytes: bytes.byteLength });
+          });
+      } finally {
+        progress?.stopSpinner();
+      }
+      uploadEpoch = auth.store.loadedEpoch;
+    }
+    await holdLock();
+    if (shared.lock || (result.threadId === null && !attachments.length)) await auth.ensure();
+    if (files && uploadEpoch !== auth.store.loadedEpoch) {
+      throw new KaiError('AUTH_REQUIRED', 'The sign-in changed after upload. Run the request again.');
+    }
+    if (result.threadId !== null && verifiedEpoch !== auth.store.loadedEpoch) await refs.verifyThread(result.threadId);
+    const quota = beforeUpload && !shared.lock ? beforeUpload : await check(!!files);
 
+    signal.throwIfAborted();
     sent = true;
     const startedAt = Date.now();
     const proposedId = await sendChat(auth.http, stream, {
       model: selected.model, effort: selected.effort, prompt,
-      thread: result.threadId ?? undefined, web: !review && selected.web,
+      thread: result.threadId ?? undefined, web: !review && selected.web, files, signal,
     }, options.timeout);
     copyStream();
 

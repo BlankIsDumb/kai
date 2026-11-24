@@ -3,12 +3,14 @@ import type { Economy, Estimates } from '../api/data.js';
 import type { Message } from '../api/threads.js';
 import { economySwapMessage } from '../commands/request.js';
 import { printRows } from '../commands/threads.js';
-import { efforts, type Effort } from '../config.js';
+import { efforts, updateConfig, type Effort } from '../config.js';
 import { allSettledOrThrow, KaiError } from '../errors.js';
 import { renderHistory } from '../render/history.js';
 import { quotaLines } from '../render/quota.js';
 import { newChatList, parseChatRef, readListSnapshot } from '../util/chatref.js';
 import { formatUsd } from '../util/history.js';
+import { emptyAnswer, lastWrittenFiles, namedVersions, savedLine, saveWorkspace, titleForPull, workspaceLines } from '../util/workspace.js';
+import { completeAttachment, detachPaths, pathArgs, stagePaths } from './attachments.js';
 import { resolvePendingUsage, type ChatServices, type ChatState } from './turn.js';
 
 const descriptions = {
@@ -19,11 +21,36 @@ const descriptions = {
   quota: 'Refresh and show quota and Economy Mode.',
   cost: 'Show session costs and refresh the remaining budget.',
   history: 'Show the last 10 messages, or specify a count.',
+  attach: 'Stage local files or folders for the next message.',
+  detach: 'Remove staged attachments.',
+  pull: 'Save files from the last answer or workspace.',
+  files: "List this chat's workspace files.",
+  autopull: 'Show or save the automatic download setting.',
   list: 'List recent chats, show more, or search titles.',
   select: 'Switch to a chat by id or list number.',
   new: 'Start a new chat with the current settings.',
   exit: 'Exit the session.',
   quit: 'Exit the session.',
+};
+
+const details: Record<keyof typeof descriptions, [string, string]> = {
+  help: ['/help [command] shows commands and keys or details for one command.', 'Example: /help pull'],
+  model: ['/model [id or substring] lists estimates and selects a model when given an id or unique match.', 'Example: /model luna'],
+  effort: ['/effort [low|medium|high] shows or sets reasoning effort for this session.', 'Example: /effort high'],
+  web: ['/web [on|off] toggles web search without an argument or sets it explicitly.', 'Example: /web off'],
+  quota: ['/quota refreshes the quota bars and Economy Mode. It takes no arguments.', 'Example: /quota'],
+  cost: ['/cost shows this session’s spending and refreshes the daily budget. It takes no arguments.', 'Example: /cost'],
+  history: ['/history [n] shows the last n messages (1–500, default 10).', 'Example: /history 25'],
+  attach: ['/attach [paths…] stages files or tracked folders. With no paths it lists staged files and sizes.', 'Example: /attach "project notes.md" src'],
+  detach: ['/detach <path> | --all removes a staged path (including its folder expansion) or clears the list.', 'Example: /detach --all'],
+  pull: ['/pull [--to <dir>] [paths…] saves last-answer files or the latest versions of named workspace files.', 'Example: /pull --to output report.md'],
+  files: ['/files lists workspace versions, sizes, kinds, sources and update times. It takes no arguments.', 'Example: /files'],
+  autopull: ['/autopull [on|off] shows or saves whether chat automatically downloads files after each answer.', 'Example: /autopull on'],
+  list: ['/list [--more | --search <text>] lists recent chats, loads the next page or searches titles.', 'Example: /list --search project notes'],
+  select: ['/select <chat> switches to the specified chat id or list number and shows its recent history.', 'Example: /select 2'],
+  new: ['/new opens a fresh chat with the current settings. It takes no arguments.', 'Example: /new'],
+  exit: ['/exit leaves chat and prints session costs. It takes no arguments.', 'Example: /exit'],
+  quit: ['/quit leaves chat and prints session costs. It takes no arguments.', 'Example: /quit'],
 };
 
 type SlashCommand = { kind: 'command'; name: string; args: string[] };
@@ -33,8 +60,10 @@ export function parseSlash(line: string): SlashInput {
   const start = line.trimStart();
   if (!start.startsWith('/')) return { kind: 'message', text: line };
   if (start.startsWith('//')) return { kind: 'message', text: start.slice(1) };
-  const [name = '', ...args] = start.slice(1).trimEnd().split(/\s+/);
-  return { kind: 'command', name: name.toLowerCase(), args };
+  const [verb = '', ...words] = start.slice(1).trimEnd().split(/\s+/);
+  const name = verb.toLowerCase();
+  const args = name === 'attach' || name === 'detach' || name === 'pull' ? pathArgs(start.slice(verb.length + 1)) : words;
+  return { kind: 'command', name, args };
 }
 
 const safeModelId = (id: string, redact: (text: string) => string) =>
@@ -44,7 +73,9 @@ export function chatEstimates(estimates: Estimates, redact: (text: string) => st
   return Object.fromEntries(Object.entries(estimates).filter(([id]) => safeModelId(id, redact)));
 }
 
-export function slashCompleter(models: () => string[], redact = (text: string) => text): Completer {
+export function slashCompleter(
+  models: () => string[], redact = (text: string) => text, state?: Pick<ChatState, 'base' | 'staged'>,
+): Completer {
   return line => {
     const query = /^\/model[ \t]+(\S*)$/i.exec(line);
     if (query) {
@@ -52,6 +83,10 @@ export function slashCompleter(models: () => string[], redact = (text: string) =
       const prefix = line.slice(0, line.length - partial.length);
       return [models().filter(id => id.toLowerCase().startsWith(partial.toLowerCase()) && safeModelId(id, redact)).sort()
         .map(id => prefix + id), line];
+    }
+    if (state) {
+      const hits = completeAttachment(line, state.base, state.staged, redact);
+      if (hits) return [hits, line];
     }
     return [line.startsWith('/') ? Object.keys(descriptions).map(name => '/' + name)
       .filter(name => name.startsWith(line.toLowerCase())) : [], line];
@@ -147,12 +182,69 @@ export async function dispatchSlash(
   const say = (text: string) => render.out(render.safeLine(text));
   switch (name) {
     case 'help': {
-      noArgs();
+      if (args.length > 1) usage('/help [command]');
+      if (arg !== undefined) {
+        const command = arg.replace(/^\//, '').toLowerCase();
+        if (!Object.hasOwn(details, command)) say('No help for /' + command + '. Type /help.');
+        else render.out(details[command as keyof typeof details].join('\n'));
+        return;
+      }
       const commands = Object.entries(descriptions);
-      const width = Math.max(...commands.map(([verb]) => verb.length + 1)) + 2;
-      render.out(commands.map(([verb, description]) => ('/' + verb).padEnd(width) + description).join('\n') +
+      const fileCommands = new Set(['attach', 'detach', 'pull', 'files', 'autopull']);
+      const row = ([verb, description]: [string, string]) => ('/' + verb).padEnd(10) + description;
+      render.out(commands.filter(([verb]) => !fileCommands.has(verb)).map(row).join('\n') +
         '\nEnter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits' +
-        '\nUse // for a literal slash.');
+        '\nUse // for a literal slash.\n\n' + commands.filter(([verb]) => fileCommands.has(verb)).map(row).join('\n') +
+        '\n/help <command> for details.');
+      return;
+    }
+    case 'attach':
+      await stagePaths(state.base, args, state.staged, render, signal);
+      return;
+    case 'detach':
+      if (!args.length) usage('/detach <path> | --all');
+      detachPaths(state.base, args, state.staged, render);
+      return;
+    case 'autopull': {
+      if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/autopull [on|off]');
+      if (arg === undefined) {
+        say('Autopull: ' + (state.autopull ? 'on' : 'off'));
+      } else {
+        const autopull = arg === 'on';
+        await updateConfig(deps.storage.configFile, config => { config.chat.autopull = autopull; });
+        state.autopull = autopull;
+        say('Autopull: ' + arg + ' (saved; applies to future kai chat sessions)');
+      }
+      return;
+    }
+    case 'files':
+      noArgs();
+      if (!state.threadId) say('No chat yet; nothing in the workspace.');
+      else {
+        await auth.ensure();
+        render.out(workspaceLines(await threads.listWorkspace(state.threadId, signal), text => render.safeLine(text)).join('\n'));
+      }
+      return;
+    case 'pull': {
+      const to = arg === '--to' ? args[1] : undefined;
+      const paths = arg === '--to' ? args.slice(2) : args;
+      if ((arg === '--to' && (!to || to.startsWith('--'))) || paths.includes('--to')) usage('/pull [--to <dir>] [paths…]');
+      const id = state.threadId;
+      if (!id) {
+        if (paths.length) throw new KaiError('USAGE', 'No workspace file named ' + paths[0] + '. Use /files.');
+        say(emptyAnswer);
+        return;
+      }
+      await auth.ensure();
+      const files = paths.length ? namedVersions(await threads.listWorkspace(id, signal), paths)
+        : state.lastWritten ?? lastWrittenFiles(await threads.getMessages(id));
+      if (!files.length) {
+        say(emptyAnswer);
+        return;
+      }
+      if (to === undefined && !state.title) state.title = await titleForPull(threads, id, signal);
+      await saveWorkspace(threads, files, { base: state.base, id, title: state.title, to }, render.warn,
+        file => render.note(savedLine(file)), signal);
       return;
     }
     case 'model': {
@@ -223,6 +315,8 @@ export async function dispatchSlash(
       showHistory(thread, messages, render, 10);
       const last = newestAssistant(messages);
       state.threadId = thread.id;
+      state.title = thread.title;
+      state.lastWritten = null;
       state.contextTokens = last.contextTokens;
       if (last.model) {
         const model = mapHistoryModel(last.model, state.estimates) ?? last.model;
@@ -234,6 +328,8 @@ export async function dispatchSlash(
     case 'new':
       noArgs();
       state.threadId = null;
+      state.title = '';
+      state.lastWritten = null;
       state.contextTokens = 0;
       say('New chat.');
       return;

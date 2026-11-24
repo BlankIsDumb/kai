@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KaiError } from '../errors.js';
 import { binaryFile, fileBlock, portablePath } from './files.js';
 
@@ -19,7 +19,7 @@ export function runGit(cwd: string, args: string[], signal?: AbortSignal, extraE
   });
 }
 
-async function gitRoot(cwd: string, signal?: AbortSignal) {
+export async function gitRoot(cwd: string, signal?: AbortSignal, git = runGit) {
   // Discover the candidate root before calling git so the ownership override is repo-specific.
   let candidate = cwd;
   while (true) {
@@ -33,7 +33,7 @@ async function gitRoot(cwd: string, signal?: AbortSignal) {
     }
   }
   try {
-    return (await runGit(candidate, ['rev-parse', '--show-toplevel'], signal)).trim() || undefined;
+    return (await git(candidate, ['rev-parse', '--show-toplevel'], signal)).trim() || undefined;
   } catch (error) {
     if (signal?.aborted) throw error;
     return;
@@ -154,7 +154,7 @@ function outside(root: string, path: string) {
   return isAbsolute(relative(root, path)) || rel === '..' || rel.startsWith('../');
 }
 
-export async function assembleReview(options: ReviewInput, cwd = process.cwd(), signal?: AbortSignal) {
+export async function assembleReview(options: ReviewInput & { inline?: boolean }, cwd = process.cwd(), signal?: AbortSignal) {
   const brief = await readInput(resolve(cwd, options.brief), 'brief');
   const root = await gitRoot(cwd, signal);
   if (!root && !options.diff) throw new KaiError('USAGE', 'Run review inside a Git work tree or use --diff.');
@@ -184,8 +184,7 @@ export async function assembleReview(options: ReviewInput, cwd = process.cwd(), 
     }
   }
 
-  const files: string[] = [];
-  const full: string[] = [];
+  const files: { label: string; content: string }[] = [];
   if (!options.diffOnly) {
     const explicit = new Set((options.include ?? []).map(path => resolve(cwd, path)));
     const paths = new Set([...changed.map(path => resolve(fileRoot, path)), ...explicit]);
@@ -194,7 +193,9 @@ export async function assembleReview(options: ReviewInput, cwd = process.cwd(), 
       // A patch can name local files or symlinks outside the review tree. Never inline those.
       if (!included && outside(fileRoot, path)) continue;
       if (binaryFile(path)) continue;
-      const label = portablePath(included ? (outside(cwd, path) ? path : relative(cwd, path)) : relative(fileRoot, path));
+      const label = portablePath(options.inline && included
+        ? (outside(cwd, path) ? path : relative(cwd, path))
+        : (outside(fileRoot, path) ? basename(path) : relative(fileRoot, path)));
       let content: Buffer;
       try {
         if (included) {
@@ -206,11 +207,22 @@ export async function assembleReview(options: ReviewInput, cwd = process.cwd(), 
         throw new KaiError('USAGE', 'Could not read review file: ' + label);
       }
       if (binaryFile(path, content)) continue;
-      files.push(label);
-      full.push(fileBlock(label, content.toString('utf8')));
+      files.push({ label, content: content.toString('utf8') });
     }
   }
 
-  const prompt = instructions + '\n\n# BRIEF\n' + brief + '\n\n# DIFF\n' + diff + '\n\n# FULL FILES\n' + full.join('\n\n');
-  return { prompt, files, base: options.base };
+  return { brief, diff, files };
+}
+
+export function inlineReview({ brief, diff, files }: Awaited<ReturnType<typeof assembleReview>>) {
+  const full = files.map(({ label, content }) => fileBlock(label, content));
+  return instructions + '\n\n# BRIEF\n' + brief + '\n\n# DIFF\n' + diff + '\n\n# FULL FILES\n' + full.join('\n\n');
+}
+
+export function workspaceReview(paths: string[]) {
+  return [instructions, '', 'The review material is in your workspace:',
+    '- brief.md: the requirements (read it first)', '- changes.diff.txt: the patch under review',
+    ...paths.map(path => '- ' + path + ': full file'),
+    'Read the brief and the diff, then read whichever full files you need to check the changes. Do not edit any file.',
+  ].join('\n');
 }

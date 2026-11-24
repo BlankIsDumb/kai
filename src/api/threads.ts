@@ -1,5 +1,6 @@
 import { readObject } from '../errors.js';
 import type { Discovery } from './discovery.js';
+import { downloadVersion } from './workspace.js';
 
 export type Thread = {
   id: string; title: string; createdAt: number; updatedAt: number; pinned?: boolean | null; isLive: boolean;
@@ -18,6 +19,10 @@ export type Message = {
   [key: string]: unknown;
 };
 export type ThreadPage = { page: Thread[]; isDone: boolean; cursor: string | null };
+export type WorkspaceFile = {
+  id: string; path: string; versionId: string; version: number; size: number; kind: string; contentType: string;
+  source: string; editable: boolean; createdAt: number; updatedAt: number; [key: string]: unknown;
+};
 type ServerPage = { page: Thread[]; isDone: boolean; continueCursor: string };
 
 export function isTimestamp(value: unknown): value is number {
@@ -67,7 +72,16 @@ function normalizePage({ page, isDone, continueCursor }: ServerPage): ThreadPage
   return { page, isDone, cursor: isDone ? null : continueCursor };
 }
 
+function isWorkspaceFile(value: unknown): value is WorkspaceFile {
+  const file = readObject(value);
+  return !!file && ['id', 'path', 'versionId', 'kind', 'contentType', 'source'].every(key => typeof file[key] === 'string') &&
+    ['version', 'size'].every(key => typeof file[key] === 'number' && Number.isFinite(file[key])) &&
+    typeof file.editable === 'boolean' && isTimestamp(file.createdAt) && isTimestamp(file.updatedAt);
+}
+
 export class Threads {
+  private uploadedThread?: string;
+
   constructor(private readonly discovery: Discovery) {}
 
   async listThreads(opts: { numItems: number; cursor?: string }): Promise<ThreadPage> {
@@ -89,5 +103,27 @@ export class Threads {
     return this.discovery.callThread('messages', { threadId }, (value): value is Message[] =>
       Array.isArray(value) && value.every(message => isMessage(message) &&
         (message.threadId === undefined || message.threadId === threadId)));
+  }
+
+  hintWorkspace(threadId: string) {
+    this.uploadedThread = threadId;
+  }
+
+  listWorkspace(threadId: string, signal?: AbortSignal): Promise<WorkspaceFile[]> {
+    const find = async () => {
+      const hints = this.uploadedThread ? [this.uploadedThread, threadId] : [threadId];
+      const id = await this.discovery.findWorkspaceFn(hints, signal);
+      if (id) return id;
+      signal?.throwIfAborted();
+      const recent = await this.listThreads({ numItems: 10 });
+      return this.discovery.findWorkspaceFn(recent.page.slice(0, 10).map(thread => thread.id)
+        .filter(id => !hints.includes(id)), signal);
+    };
+    return this.discovery.callThread('workspaceFiles', { threadId }, (value): value is WorkspaceFile[] =>
+      Array.isArray(value) && value.every(isWorkspaceFile), signal, find);
+  }
+
+  downloadVersion(versionId: string, signal?: AbortSignal): Promise<Uint8Array> {
+    return downloadVersion(this.discovery.http, versionId, signal);
   }
 }

@@ -1,7 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { toJSON } from 'seroval';
 import { afterEach, expect, test } from 'vitest';
+import { SessionStore, SITE, SSO } from '../src/auth/cookies.js';
 import { takeLock } from '../src/util/lock.js';
 
 const scratch: string[] = [];
@@ -52,7 +54,7 @@ test.each([
   await writeFile(diff, 'Fixture diff\n');
   const release = await takeLock(join(home, 'kai.lock'), 0, new AbortController().signal, error => { throw error; });
   try {
-    const run = kai(home, [...args, '--brief', brief, '--diff', diff, '--diff-only', '--json']);
+    const run = kai(home, [...args, '--brief', brief, '--diff', diff, '--diff-only', '--inline', '--json']);
     expect(run.status).toBe(1);
     expect(JSON.parse(run.stdout)).toMatchObject({ error: {
       code: 'USAGE', message: 'Another kai request holds the lock. Increase --lock-wait to queue.',
@@ -98,4 +100,121 @@ test('list and show redact option errors raised before the command action', asyn
     expect(run.stdout + run.stderr).not.toContain(password);
     expect(JSON.parse(run.stdout)).toMatchObject({ error: { code: 'USAGE', message: "unknown option '[redacted]'" } });
   }
+}, 15_000);
+
+const fileThread = 'TMtYWB_eUvllGCXcOwtl9';
+const fixtureTitle = 'File Création Task';
+const workspaceId = '5'.repeat(64);
+const workspaceThreadId = '6'.repeat(64);
+const workspaceMessagesId = '7'.repeat(64);
+const wire = (result: unknown) => JSON.stringify(toJSON({ result }).t);
+
+function workspaceKai(home: string, args: string[], script: string) {
+  const importScript = 'data:text/javascript,' + encodeURIComponent(script);
+  const result = spawnSync(process.execPath, ['--import', importScript, resolve('dist/cli.js'), ...args], {
+    cwd: home, env: { ...process.env, KAI_HOME: home, KAI_USERNAME: 'fixture', KAI_PASSWORD: 'fixture-password' },
+    encoding: 'utf8', timeout: 4000, windowsHide: true,
+  });
+  if (result.error) throw result.error;
+  return result;
+}
+
+test('files and pull parse real CLI arguments, resolve list numbers, and share download behavior in human and JSON modes', async () => {
+  const home = await tmp();
+  const stamp = Date.now();
+  const session = new SessionStore(join(home, 'session.json'));
+  await session.jar.setCookie('session=synthetic; Secure; Path=/', SITE);
+  await session.save();
+  await writeFile(join(home, 'endpoints.json'), JSON.stringify({
+    bundle: 'index-fixture.js', discoveredAt: stamp, checkedAt: stamp, candidates: [], fns: {
+      quota: '1'.repeat(64), estimates: '2'.repeat(64), economy: '3'.repeat(64), settings: '4'.repeat(64),
+      workspaceFiles: workspaceId, thread: workspaceThreadId, messages: workspaceMessagesId,
+    },
+  }));
+  await writeFile(join(home, 'list-cache.json'), JSON.stringify({
+    savedAt: new Date(stamp).toISOString(), mode: 'recent', query: null, isDone: true, cursor: null,
+    items: [{ n: 1, id: fileThread, title: fixtureTitle, updatedAt: stamp }],
+  }));
+  const workspace = (path: string, versionId: string) => ({
+    id: versionId, path, versionId, version: 2, size: 3, contentType: 'text/plain', kind: 'text', source: 'upload',
+    editable: true, createdAt: stamp, updatedAt: stamp, extra: 'allowed',
+  });
+  const entries = [workspace('z.txt', 'zzz'), workspace('src/a.txt', 'aaa'), workspace('../unsafe.txt', 'unsafe')];
+  const responsePaths = {
+    ['/_serverFn/' + workspaceThreadId]: wire({
+      id: fileThread, title: fixtureTitle, isLive: false, createdAt: stamp, updatedAt: stamp,
+    }),
+    ['/_serverFn/' + workspaceId]: wire(entries),
+    ['/_serverFn/' + workspaceMessagesId]: wire([
+      { id: 'assistant', messageId: 'assistant', role: 'assistant', createdAt: stamp, parts: [
+        { type: 'tool-edit_file', state: 'output-available', output: { path: 'z.txt', versionId: 'old', size: 3 } },
+      ] },
+      { id: 'user', messageId: 'user', role: 'user', createdAt: stamp, parts: [{ type: 'text', text: 'later' }] },
+    ]),
+  };
+  const script = String.raw`
+    const responsePaths = ${JSON.stringify(responsePaths)};
+    globalThis.fetch = async (request, init) => {
+      const url = new URL(request);
+      if (new Headers(init.headers).has('authorization')) return new Response(null, { status: 403 });
+      if (url.pathname === '/api/workspace/file') {
+        const version = url.searchParams.get('v');
+        if (version === 'unsafe') return new Response(null, { status: 500 });
+        return new Response(version);
+      }
+      if (Object.hasOwn(responsePaths, url.pathname)) return new Response(responsePaths[url.pathname]);
+      throw new Error('Unexpected request');
+    };
+  `;
+  const run = (args: string[]) => workspaceKai(home, args, script);
+  const text = run(['files', '1']);
+  expect(text.status).toBe(0);
+  expect(text.stdout).toMatch(/src\/a\.txt · v2 · 3 B · text · upload · .+\nz\.txt/);
+  const json = run(['files', fileThread, '--json']);
+  expect(json.status).toBe(0);
+  expect(JSON.parse(json.stdout).map((item: { path: string; updatedAt: string; extra: string }) =>
+    [item.path, item.updatedAt, item.extra])).toEqual(['../unsafe.txt', 'src/a.txt', 'z.txt'].map(path =>
+    [path, new Date(stamp).toISOString(), 'allowed']));
+  const last = run(['pull', fileThread]);
+  expect(last.status).toBe(0);
+  expect(last.stdout).toContain('· saved z.txt (3 B)');
+  expect(await readFile(join(home, 'kai-files', 'file-création-task-TMtYWB', 'z.txt'), 'utf8')).toBe('old');
+  const all = run(['pull', '1', '--all', '--to', 'my output', '--json']);
+  expect(all.status).toBe(0);
+  expect(JSON.parse(all.stdout)).toEqual({
+    saved: [{ path: 'z.txt', savedAs: 'z.txt', bytes: 3 }, { path: 'src/a.txt', savedAs: 'src/a.txt', bytes: 3 }],
+    skipped: ['../unsafe.txt'],
+  });
+  expect(await readFile(join(home, 'my output', 'src', 'a.txt'), 'utf8')).toBe('aaa');
+  const named = run(['pull', '1', 'z.txt', '--to', 'my output']);
+  expect(named.status).toBe(0);
+  expect(named.stdout).toContain('· saved z.txt as z (2).txt (z.txt already exists)');
+  expect(run(['files', '1', '--stream-json']).stderr).toContain('--stream-json is only available for ask.');
+}, 20_000);
+
+test.each(['files', 'pull'])('%s never submits a password even when credentials are configured', async cmd => {
+  const home = await tmp();
+  const script = `
+    globalThis.fetch = async (request, init) => {
+      const url = new URL(request);
+      if (url.pathname === '/api/auth/sign-in/sso') return Response.json({ url: '${SSO}/login' });
+      if (url.pathname === '/login') {
+        return new Response('const kcContext = {"pageId":"login","url":{"loginAction":"/realms/kmitl/login-actions/authenticate"}}');
+      }
+      if (init.method === 'POST') process.stderr.write('Unexpected password form POST');
+      return new Response(null, { status: 401 });
+    };
+  `;
+  const result = workspaceKai(home, [cmd, fileThread, '--json'], script);
+  expect(result.status).toBe(2);
+  expect(result.stderr).not.toContain('Unexpected password form POST');
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code: 'AUTH_REQUIRED' } });
+});
+
+test('config get and set support the validated chat.autopull preference', async () => {
+  const home = await tmp();
+  expect(kai(home, ['config', 'get', 'chat.autopull']).stdout.trim()).toBe('false');
+  expect(kai(home, ['config', 'set', 'chat.autopull', 'true']).status).toBe(0);
+  expect(kai(home, ['config', 'get', 'chat.autopull', '--json']).stdout.trim()).toBe('true');
+  expect(kai(home, ['config', 'set', 'chat.autopull', '1']).stderr).toContain('Chat autopull must be true or false.');
 }, 15_000);

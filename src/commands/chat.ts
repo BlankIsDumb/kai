@@ -7,6 +7,7 @@ import { SessionStore } from '../auth/cookies.js';
 import { keychain } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
 import { ChatInput, type ChatIO } from '../chat/input.js';
+import { stagedCount } from '../chat/attachments.js';
 import { ChatRenderer } from '../chat/render.js';
 import {
   chatEstimates, dispatchSlash, mapHistoryModel, matchModel, newestAssistant, parseSlash, sessionTotals,
@@ -48,7 +49,8 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   let closing = false;
 
   const prompt = () => render.style.dim(render.safeLine(state.model) + ' · ' + state.effort +
-    (state.web ? ' · web' : '') + (Number.isFinite(state.dailyRemaining) ? ' · ' + Math.round(state.dailyRemaining) + '%' : '') +
+    (state.web ? ' · web' : '') + (state.staged.length ? ' · +' + stagedCount(state.staged.length) : '') +
+    (Number.isFinite(state.dailyRemaining) ? ' · ' + Math.round(state.dailyRemaining) + '%' : '') +
     ' ') + render.style.bold('› ');
   const complete = async (error?: Error) => {
     closing = true;
@@ -79,8 +81,8 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   });
 
   const submit = async (line: string) => {
-    const parsed = parseSlash(line);
     try {
+      const parsed = parseSlash(line);
       if (parsed.kind === 'command') {
         input.setBusy(true);
         if ((await dispatchSlash(parsed, line, state, deps, !!options.allowSwap, turnSignal)) === 'exit') input.close();
@@ -105,7 +107,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   };
 
   const input = new ChatInput(render.io, {
-    prompt, dim: render.style.dim, completer: slashCompleter(() => Object.keys(state.estimates), render.redact),
+    prompt, dim: render.style.dim, completer: slashCompleter(() => Object.keys(state.estimates), render.redact, state),
     close: finish,
     submit: line => {
       if (closing || pending || turnSignal.aborted) return;
@@ -133,7 +135,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   }
 }
 
-export async function chatCommand(options: ChatOptions, signal: AbortSignal, io: ChatIO = process) {
+export async function chatCommand(options: ChatOptions, signal: AbortSignal, io: ChatIO = process, base = process.cwd()) {
   const storage = paths();
   let auth: Auth | undefined;
   let earlyHttp: Http | undefined;
@@ -161,12 +163,14 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     await auth.ensure();
 
     let threadId: string | null = null;
+    let title = '';
     let last = { model: null as string | null, contextTokens: 0 };
     if (options.select !== undefined) {
       const thread = await refs.resolveChat(options.select);
       const messages = await threads.getMessages(thread.id);
       showHistory(thread, messages, render, options.all ? undefined : options.history ?? 10, options.full);
       threadId = thread.id;
+      title = thread.title;
       last = newestAssistant(messages);
     }
     const [quota, rawEstimates, economy] = await allSettledOrThrow([data.quota(true), data.estimates(), data.economy()] as const);
@@ -185,11 +189,12 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
       ...selected, model, threadId, contextTokens: last.contextTokens, previousStopped: new Set(),
       dailyRemaining, dailyAtStart: dailyRemaining, estimates, economy, count: 0, usdMicros: 0,
       unknownCost: 0, reloadBeforeTurn: false, pendingUsage: [],
+      base, title, staged: [], autopull: config.chat.autopull, lastWritten: null,
     };
     if (options.select !== undefined) render.out('');
     render.out('kai chat · ' + render.safeLine(model) + ' · effort ' + selected.effort + ' · web ' +
       (selected.web ? 'on' : 'off') + ' · today ' + dailyRemaining.toFixed(1) + '% left' +
-      '\n/help for commands · Enter sends · Ctrl-C stops an answer · Ctrl-D exits\n');
+      '\n/help for commands · Enter sends · \\ + Enter for a new line · Ctrl-C stops an answer · Ctrl-D exits\n');
     return await chatLoop(state, { auth, data, discovery, threads, refs, storage, render }, options, signal);
   } catch (cause) {
     const error = failure(cause, signal);

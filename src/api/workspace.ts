@@ -32,24 +32,7 @@ export async function pullFiles(
       warn('Skipped unsafe workspace path: ' + JSON.stringify(path.path));
       continue;
     }
-    const path0 = '/api/workspace/file?' + new URLSearchParams({ v: version });
-    let response = await http.request(path0, { signal });
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      // The site answers with a pre-signed object-storage link. Follow it once, without credentials.
-      const location = response.headers.get('location');
-      await response.body?.cancel();
-      if (!location) throw new KaiError('SITE_CHANGED', 'Workspace download redirected without a location.');
-      response = await http.storage(location, new URL(path0, SITE), signal);
-      if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel();
-        throw new KaiError('SITE_CHANGED', 'Workspace storage redirected again; refusing to follow.');
-      }
-    }
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new KaiError('API_ERROR', 'Workspace download failed (HTTP ' + response.status + ').');
-    }
-    const content = new Uint8Array(await http.body(response, () => response.arrayBuffer()));
+    const content = await downloadVersion(http, version, signal);
     if (!await checkPullPath(root, path)) {
       warn('Skipped unsafe workspace path: ' + JSON.stringify(path.path));
       continue;
@@ -57,4 +40,26 @@ export async function pullFiles(
     await writePulledFile(path.target, content);
     onWrite({ path: path.path, bytes: content.byteLength });
   }
+}
+
+export async function downloadVersion(http: Http, versionId: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const path = '/api/workspace/file?' + new URLSearchParams({ v: versionId });
+  let response = await http.request(path, { signal });
+  if ([301, 302, 303, 307, 308].includes(response.status)) {
+    // The site answers with a pre-signed object-storage link. Follow it once, without credentials.
+    const location = response.headers.get('location');
+    await response.body?.cancel();
+    if (!location) throw new KaiError('SITE_CHANGED', 'Workspace download redirected without a location.');
+    response = await http.storage(location, new URL(path, SITE), signal);
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel();
+      throw new KaiError('SITE_CHANGED', 'Workspace storage redirected again; refusing to follow.');
+    }
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new KaiError('API_ERROR', 'Workspace download failed (HTTP ' + response.status + ').');
+  }
+  return new Uint8Array(await http.body(response, () => response.arrayBuffer()));
 }

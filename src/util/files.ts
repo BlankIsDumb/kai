@@ -1,4 +1,4 @@
-import { mkdir, lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, extname, relative, resolve, sep, posix, win32 } from 'node:path';
 import { KaiError } from '../errors.js';
@@ -57,13 +57,15 @@ export function pullPath(root: string, path: string) {
   return { path: normalized, target: resolve(root, ...parts), parts };
 }
 
-export async function checkPullPath(root: string, path: NonNullable<ReturnType<typeof pullPath>>) {
+export async function checkPullPath(root: string, path: NonNullable<ReturnType<typeof pullPath>>, allowDirectory = false) {
   let current = root;
   for (const [i, segment] of path.parts.entries()) {
     current = resolve(current, segment);
     try {
       const stat = await lstat(current);
-      if (stat.isSymbolicLink() || (i === path.parts.length - 1 ? !stat.isFile() : !stat.isDirectory())) {
+      const last = i === path.parts.length - 1;
+      // New pulls may safely pick a different filename when a directory occupies the leaf.
+      if (stat.isSymbolicLink() || (last ? !(stat.isFile() || (allowDirectory && stat.isDirectory())) : !stat.isDirectory())) {
         return false;
       }
     } catch (error) {
@@ -73,15 +75,16 @@ export async function checkPullPath(root: string, path: NonNullable<ReturnType<t
   return true;
 }
 
-export async function writePulledFile(target: string, content: Uint8Array) {
+export async function writePulledFile(target: string, content: Uint8Array, overwrite = true) {
   await mkdir(dirname(target), { recursive: true });
   // Replace the directory entry atomically. Writing in place could modify a hard-linked file.
   const temporary = resolve(dirname(target), '.kai-' + randomUUID() + '.tmp');
   try {
     await writeFile(temporary, content, { flag: 'wx' });
-    await rename(temporary, target);
+    // A hard link publishes the completed file atomically and fails if another writer got there first.
+    if (overwrite) await rename(temporary, target);
+    else await link(temporary, target);
   } finally {
     await rm(temporary, { force: true });
   }
 }
-

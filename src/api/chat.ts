@@ -6,12 +6,16 @@ import type { ChatStream } from './sse.js';
 
 const id = () => randomBytes(16).toString('base64url').slice(0, 21);
 
-export function chatBody(request: { model: string; effort: Effort; prompt: string; thread?: string; web: boolean }) {
+export function chatBody(request: {
+  model: string; effort: Effort; prompt: string; thread?: string; web: boolean;
+  files?: { key: string; mimeType: string; filename: string }[];
+}) {
+  const files = (request.files ?? []).map(({ key, mimeType, filename }) => ({ type: 'file', data: key, mimeType, filename }));
   return {
     ...(request.thread === undefined ? {} : { id: request.thread }),
     proposedNewAssistantId: id(),
     model: request.model,
-    message: { role: 'user', messageId: id(), parts: [{ type: 'text', text: request.prompt }] },
+    message: { role: 'user', messageId: id(), parts: [...files, { type: 'text', text: request.prompt }] },
     enabledTools: request.web ? ['web_search'] : [],
     tutorMode: false, imageSize: '1:1', reasoningEffort: request.effort,
     mcpOverrides: {}, trigger: 'submit-message',

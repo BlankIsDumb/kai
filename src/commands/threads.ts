@@ -15,16 +15,16 @@ type ShowOptions = OutputOptions & { history: number; all?: boolean; full?: bool
 
 const colors = () => createColors(process.stdout.isTTY === true && process.env.NO_COLOR === undefined);
 
-async function threadClient(options: OutputOptions, signal: AbortSignal, storage = paths()) {
+export async function threadClient(options: OutputOptions, signal: AbortSignal, storage = paths(), allowPassword = true) {
   const output = new Output(options);
   const warn = (message: string) => output.event({ type: 'warning', message: redact(message) });
-  const auth = new Auth(storage, await loadConfig(storage.configFile), keychain, signal, warn);
+  const auth = new Auth(storage, await loadConfig(storage.configFile), keychain, signal, warn, undefined, allowPassword);
   const redact = (text: string) => auth.http.redact(text);
   const threads = new Threads(new Discovery(storage.endpoints, auth.http, warn));
   return { auth, threads, refs: new ChatReferences(threads, storage.listCache, redact), redact, warn };
 }
 
-function redactError(error: unknown, redact: (text: string) => string): never {
+export function redactError(error: unknown, redact: (text: string) => string): never {
   if (error instanceof KaiError) throw new KaiError(error.code, redact(error.message));
   throw error;
 }

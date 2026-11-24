@@ -6,7 +6,7 @@ import { KaiError, type ErrorCode } from '../src/errors.js';
 import { paths, writeAtomic } from '../src/paths.js';
 import { inlineFiles, portablePath, pullPath } from '../src/util/files.js';
 import { estimateCost, modelMultiplier } from '../src/util/history.js';
-import { assembleReview, diffPaths, runGit, verdict } from '../src/util/review.js';
+import { assembleReview, diffPaths, inlineReview, runGit, verdict } from '../src/util/review.js';
 import { takeLock } from '../src/util/lock.js';
 
 vi.mock('node:fs/promises', async importOriginal => {
@@ -141,15 +141,15 @@ test('assembles review diff and current content from a temp Git repository', asy
   await writeFile(join(dir, 'untracked.txt'), 'extra\n');
   await writeFile(join(dir, 'binary.png'), Buffer.from([0, 1]));
   const result = await assembleReview({ brief: 'brief.md', base: 'HEAD' }, dir);
-  expect(result.files).toEqual(['tracked.txt', 'untracked.txt']);
-  expect(result.prompt).toContain('# BRIEF\nRequirement\n\n# DIFF');
-  expect(result.prompt).toContain('-old');
-  expect(result.prompt).toContain('+new again');
-  expect(result.prompt).toContain('+++ b/untracked.txt');
-  expect(result.prompt).toContain('+extra');
-  expect(result.prompt).toContain('<file path="tracked.txt">\nnew again\nkeep\n\n</file>');
-  expect(result.prompt).toContain('<file path="untracked.txt">\nextra\n\n</file>');
-  expect(result.prompt).not.toContain('ignored.txt');
+  expect(result.files.map(file => file.label)).toEqual(['tracked.txt', 'untracked.txt']);
+  expect(inlineReview(result)).toContain('# BRIEF\nRequirement\n\n# DIFF');
+  expect(inlineReview(result)).toContain('-old');
+  expect(inlineReview(result)).toContain('+new again');
+  expect(inlineReview(result)).toContain('+++ b/untracked.txt');
+  expect(inlineReview(result)).toContain('+extra');
+  expect(inlineReview(result)).toContain('<file path="tracked.txt">\nnew again\nkeep\n\n</file>');
+  expect(inlineReview(result)).toContain('<file path="untracked.txt">\nextra\n\n</file>');
+  expect(inlineReview(result)).not.toContain('ignored.txt');
 });
 
 test('uses an explicit patch verbatim outside Git and includes its changed text files', async () => {
@@ -163,8 +163,8 @@ test('uses an explicit patch verbatim outside Git and includes its changed text 
   await writeFile(join(dir, 'brief'), 'Requirement');
   const result = await assembleReview({ brief: 'brief', base: 'HEAD', diff: 'patch' }, dir);
   expect(diffPaths(patch)).toEqual(['a.txt']);
-  expect(result.files).toEqual(['a.txt']);
-  expect(result.prompt).toContain('# DIFF\n' + patch + '\n\n# FULL FILES');
+  expect(result.files.map(file => file.label)).toEqual(['a.txt']);
+  expect(inlineReview(result)).toContain('# DIFF\n' + patch + '\n\n# FULL FILES');
 });
 
 test('includes mode-only patch context and accepts an explicit include outside the review tree', async () => {
@@ -183,13 +183,13 @@ test('includes mode-only patch context and accepts an explicit include outside t
   await writeFile(join(dir, 'patch'), patch);
   const options = { brief: 'brief', base: 'HEAD', diff: 'patch' };
   const implicit = await assembleReview(options, dir);
-  expect(implicit.files).toEqual(['run script.sh']);
-  expect(implicit.prompt).toContain('<file path="run script.sh">\necho fixture\n\n</file>');
-  expect(implicit.prompt).not.toContain('Explicit context');
+  expect(implicit.files.map(file => file.label)).toEqual(['run script.sh']);
+  expect(inlineReview(implicit)).toContain('<file path="run script.sh">\necho fixture\n\n</file>');
+  expect(inlineReview(implicit)).not.toContain('Explicit context');
   const label = portablePath(outside);
-  const explicit = await assembleReview({ ...options, include: ['../extra.txt'] }, dir);
-  expect(explicit.files).toEqual(['run script.sh', label]);
-  expect(explicit.prompt).toContain('<file path="' + label + '">\nExplicit context\n</file>');
+  const explicit = await assembleReview({ ...options, inline: true, include: ['../extra.txt'] }, dir);
+  expect(explicit.files.map(file => file.label)).toEqual(['run script.sh', label]);
+  expect(inlineReview(explicit)).toContain('<file path="' + label + '">\nExplicit context\n</file>');
 });
 
 test('deduplicates Git headers, decodes quoted paths and skips deletions', () => {

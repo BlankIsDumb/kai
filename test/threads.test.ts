@@ -44,7 +44,7 @@ async function result<T>(name: string): Promise<T> {
 
 type StaleReply = 404 | 'malformed' | 'unknown-id' | 'ordinary-500';
 
-async function fakeSite({ single = false, empty = false, extraChats = 0, requireQuery = false } = {}) {
+async function fakeSite({ single = false, empty = false, extraChats = 0, requireQuery = false, workspaceHints = false } = {}) {
   const storage = await tmp();
   const [recent, search, messages, workspace, quota, estimates, economy] = await Promise.all([
     result<{ page: Thread[] }>('thread-list'), result<{ page: Thread[] }>('thread-search'),
@@ -58,6 +58,9 @@ async function fakeSite({ single = false, empty = false, extraChats = 0, require
   await session.save();
   const requests: { path: string; args?: { numItems?: number; query?: string; threadId?: string; cursor?: string } }[] = [];
   let stale: StaleReply | undefined;
+  let workspaceStale = false;
+  let workspaceAvailable = workspaceHints;
+  const emptyCandidates = ['50', '51', '52'].map(prefix => prefix.padEnd(64, '0'));
   let blockedProbe: 401 | 403 | 'network' | undefined;
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
@@ -66,10 +69,12 @@ async function fakeSite({ single = false, empty = false, extraChats = 0, require
     const args = payload ? (fromJSON(JSON.parse(payload)) as { data: (typeof requests)[number]['args'] }).data : undefined;
     requests.push({ path, args });
     const messagesId = stale ? id('8') : ids.messages;
-    if (path === '/chat') return new Response(`<script type="module" src="/assets/index-${stale ? 'two' : 'one'}.js"></script>`);
+    const workspaceId = workspaceStale ? id('0') : ids.workspaceFiles;
+    if (path === '/chat') return new Response(`<script type="module" src="/assets/index-${stale || workspaceStale ? 'two' : 'one'}.js"></script>`);
     if (path.startsWith('/assets/index-')) {
       const all = [ids.quota, ids.estimates, ids.economy, ids.settings, ids.threadList, ids.threadSearch,
-        ids.thread, messagesId, ids.workspaceFiles, ids.unavailable].filter(hash => !single || hash !== ids.threadSearch);
+        ids.thread, messagesId, workspaceId, ...(workspaceHints ? emptyCandidates : [ids.unavailable])]
+        .filter(hash => !single || hash !== ids.threadSearch);
       return new Response(all.map(hash => 'X=pe({method:`GET`}).handler(de(`' + hash + '`))').join(';'));
     }
     expect(new Headers(init?.headers).get('referer')).toBe(SITE + '/chat');
@@ -104,7 +109,11 @@ async function fakeSite({ single = false, empty = false, extraChats = 0, require
       }
       if (hash === ids.thread) return response([...recent.page, ...search.page].find(thread => thread.id === args.threadId) ?? null);
       if (hash === messagesId) return response(messages.map(message => ({ ...message, threadId: args.threadId })));
-      if (hash === ids.workspaceFiles) return response(workspace);
+      if (workspaceStale && hash === ids.workspaceFiles) return new Response(null, { status: 404 });
+      if (hash === workspaceId) {
+        return response(!workspaceHints || (workspaceAvailable && args.threadId === fileChat.id) ? workspace : []);
+      }
+      if (workspaceHints && emptyCandidates.includes(hash)) return response([]);
     }
     return new Response(null, { status: 500 });
   });
@@ -113,7 +122,9 @@ async function fakeSite({ single = false, empty = false, extraChats = 0, require
   const discovery = () => new Discovery(storage.endpoints, http(), warn);
   return { discovery, http, storage, requests, warn, fileChat, fetcher, recent: recent.page, search: search.page,
     redeploy: (failure: StaleReply) => { stale = failure; },
-    blockProbe: (failure: typeof blockedProbe) => { blockedProbe = failure; } };
+    blockProbe: (failure: typeof blockedProbe) => { blockedProbe = failure; },
+    redeployWorkspace: () => { workspaceStale = true; },
+    setWorkspaceAvailable: (available: boolean) => { workspaceAvailable = available; } };
 }
 
 test('lazily classifies all thread kinds, ignores a 500 and reuses the on-disk results without probes', async () => {
@@ -575,4 +586,56 @@ test('relative times use the specified buckets', () => {
   const earlier = (minutes: number) => now.getTime() - minutes * 60_000;
   expect([0, 5, 180, 1440, 4320, 10080].map(minutes => relativeTime(earlier(minutes), now)))
     .toEqual(['just now', '5 min ago', '3 h ago', 'yesterday', 'Fri 21:07', '2026-11-16']);
+});
+
+test('identifies workspace files only from nonempty hints and caches the correct candidate', async () => {
+  const { discovery, storage, requests, recent, fileChat } = await fakeSite({ workspaceHints: true });
+  const instance = discovery();
+  const threads = new Threads(instance);
+  await threads.listThreads({ numItems: 10 });
+  expect((await getCachedEndpoints(storage.endpoints))?.fns.workspaceFiles).toBeUndefined();
+  requests.length = 0;
+  const files = await threads.listWorkspace(fileChat.id);
+  expect(files).toMatchObject([{ path: 'probe.txt', version: 1, kind: 'text', source: 'model' }]);
+  expect(requests[0]?.args).toEqual({ threadId: fileChat.id });
+  expect(requests.every(({ args }) => args?.threadId === fileChat.id)).toBe(true);
+  expect((await getCachedEndpoints(storage.endpoints))?.fns.workspaceFiles).toBe(ids.workspaceFiles);
+  requests.length = 0;
+  expect(await new Threads(discovery()).listWorkspace(recent[0]!.id)).toEqual([]);
+  expect(requests).toEqual([{ path: '/_serverFn/' + ids.workspaceFiles, args: { threadId: recent[0]!.id } }]);
+});
+
+test('does not cache an empty probe and retries uploaded hints before the current and recent chats', async () => {
+  const { discovery, storage, requests, recent, fileChat, setWorkspaceAvailable } = await fakeSite({ workspaceHints: true });
+  setWorkspaceAvailable(false);
+  const threads = new Threads(discovery());
+  await threads.listThreads({ numItems: 10 });
+  requests.length = 0;
+  const current = recent[0]!.id;
+  expect(await threads.listWorkspace(current)).toEqual([]);
+  expect((await getCachedEndpoints(storage.endpoints))?.fns.workspaceFiles).toBeUndefined();
+  const emptyProbes = requests.filter(({ args }) => args?.threadId === fileChat.id);
+  expect(emptyProbes).toHaveLength(4);
+  expect(requests.some(({ args }) => args?.numItems === 10)).toBe(true);
+  setWorkspaceAvailable(true);
+  requests.length = 0;
+  threads.hintWorkspace(fileChat.id);
+  expect(await threads.listWorkspace(current)).toEqual([]);
+  expect(requests[0]?.args).toEqual({ threadId: fileChat.id });
+  expect(requests.at(-1)?.args).toEqual({ threadId: current });
+  expect((await getCachedEndpoints(storage.endpoints))?.fns.workspaceFiles).toBe(ids.workspaceFiles);
+});
+
+test('uses up to ten recent threads as fallback hints and repairs stale workspace endpoints', async () => {
+  const { discovery, storage, requests, recent, fileChat, redeployWorkspace } = await fakeSite({ workspaceHints: true });
+  const threads = new Threads(discovery());
+  const current = recent[0]!.id;
+  expect(await threads.listWorkspace(current)).toEqual([]);
+  expect((await getCachedEndpoints(storage.endpoints))?.fns.workspaceFiles).toBe(ids.workspaceFiles);
+  expect(requests.some(({ args }) => args?.numItems === 10)).toBe(true);
+  redeployWorkspace();
+  requests.length = 0;
+  expect(await threads.listWorkspace(fileChat.id)).toMatchObject([{ path: 'probe.txt' }]);
+  expect(requests[0]?.path).toBe('/_serverFn/' + ids.workspaceFiles);
+  expect((await getCachedEndpoints(storage.endpoints))?.fns.workspaceFiles).toBe(id('0'));
 });

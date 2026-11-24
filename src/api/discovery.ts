@@ -34,6 +34,13 @@ function probePage(value: unknown) {
   if (result.page.every(probeThread)) return { page: result.page, isDone: result.isDone };
 }
 
+function probeWorkspace(value: unknown) {
+  return Array.isArray(value) && value.length > 0 && value.every(entry => {
+    const item = readObject(entry);
+    return typeof item?.path === 'string' && typeof item.versionId === 'string' && typeof item.kind === 'string';
+  });
+}
+
 function searchWord(page: NonNullable<ReturnType<typeof probePage>>['page']) {
   for (const thread of page) {
     let longest = '';
@@ -124,7 +131,7 @@ export class Discovery {
   private threadProbes = new WeakMap<Cache, Promise<ThreadProbe>>();
   private warned = new Set<Kind | ThreadKind>();
 
-  constructor(private readonly path: string, private readonly http: Http,
+  constructor(private readonly path: string, readonly http: Http,
     private readonly warn: (message: string) => void = () => {}) {}
 
   async endpoints(force = false, { recover }: DiscoveryOptions = { recover: true }) {
@@ -274,12 +281,15 @@ export class Discovery {
     return repair;
   }
 
-  private async argumentProbe(id: string, args: unknown, failed: () => void) {
+  private async argumentProbe(id: string, args: unknown, failed: () => void, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     try {
-      const response = await this.serverFn(id, args, AbortSignal.timeout(10_000), false);
+      const timeout = AbortSignal.timeout(10_000);
+      const response = await this.serverFn(id, args, signal ? AbortSignal.any([signal, timeout]) : timeout, false);
       if (response.status === 401 || response.status === 403) failed();
       return await this.readResult(response);
     } catch (error) {
+      signal?.throwIfAborted();
       if (error instanceof KaiError && error.code === 'INTERRUPTED') throw error;
       if (error instanceof KaiError && error.code === 'NETWORK') failed();
       // A wrong argument, missing permission or failed probe cannot identify this candidate.
@@ -311,7 +321,7 @@ export class Discovery {
         if (!Array.isArray(value) || !value.length) return;
         const items = value.map(readObject);
         if (items.every(item => item && 'role' in item && Array.isArray(item.parts))) matches.set(id, 'messages');
-        else if (items.every(item => item && 'path' in item && 'versionId' in item)) matches.set(id, 'workspaceFiles');
+        else if (probeWorkspace(value)) matches.set(id, 'workspaceFiles');
       });
       for (const id of remaining) {
         const kind = matches.get(id);
@@ -398,16 +408,42 @@ export class Discovery {
     throw new KaiError('SITE_CHANGED', 'Server function not found: ' + kind + '.');
   }
 
+  async findWorkspaceFn(hintThreadIds: string[], signal?: AbortSignal): Promise<string | null> {
+    const options = { recover: false };
+    let cache = await this.endpoints(false, options);
+    if (!cache.candidates) cache = await this.repair(cache, options);
+    // If general thread discovery is in flight, let its cache write settle first.
+    await this.threadProbes.get(cache);
+    if (cache.fns.workspaceFiles) return cache.fns.workspaceFiles;
+    const known = new Set(Object.values(cache.fns));
+    const ids = (cache.candidates ?? []).filter(id => !known.has(id));
+    for (const threadId of new Set(hintThreadIds)) {
+      for (const id of ids) {
+        const result = await this.argumentProbe(id, { threadId }, () => {}, signal);
+        if (!probeWorkspace(result)) continue;
+        const updated = { ...cache, fns: { ...cache.fns, workspaceFiles: id } };
+        if (await this.cache === cache) await writeAtomic(this.path, JSON.stringify(updated));
+        cache.fns = updated.fns;
+        return id;
+      }
+    }
+    // An empty result cannot identify this function. Try again when another chat may have files.
+    return null;
+  }
+
   async callThread<T>(
     kind: ThreadKind, args: unknown, valid: (value: unknown) => value is T, signal?: AbortSignal,
+    workspaceHint?: () => Promise<string | null>,
   ): Promise<T> {
     const options = { recover: false };
     let initial = await this.endpoints(false, options);
     if (!initial.candidates) initial = await this.repair(initial, options);
-    const id = await this.threadEndpoint(initial, kind);
+    const endpoint = (cache: Cache) => workspaceHint
+      ? cache.fns.workspaceFiles ?? workspaceHint() : this.threadEndpoint(cache, kind);
+    const id = await endpoint(initial);
     const call = async (id: string | null) => {
       signal?.throwIfAborted();
-      const value = id === null ? { page: [], isDone: true, continueCursor: '' }
+      const value = id === null ? (kind === 'workspaceFiles' ? [] : { page: [], isDone: true, continueCursor: '' })
         : await this.readResult(await this.serverFn(id, args, signal ? this.http.shortSignal(signal) : undefined));
       if (!valid(value)) throw new KaiError('SITE_CHANGED', 'Unexpected result for ' + kind + '.');
       return value;
@@ -417,7 +453,7 @@ export class Discovery {
     } catch (error) {
       signal?.throwIfAborted();
       if (!(error instanceof KaiError) || error.code !== 'SITE_CHANGED') throw error;
-      return call(await this.threadEndpoint(await this.repair(initial, options), kind));
+      return call(await endpoint(await this.repair(initial, options)));
     }
   }
 

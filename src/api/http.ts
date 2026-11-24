@@ -7,6 +7,8 @@ const { version } = JSON.parse(readFileSync(new URL('../../package.json', import
 const storageHost = /^[a-z0-9-]+\.s3\.kmitl\.ac\.th$/i;
 const httpsUrl = /https:\/\/[^\s<>"'`]+/gi;
 const storageSignature = /[?&](?:X-Amz-Signature|X-Goog-Signature)=/i;
+// A rejected upload may mention a storage key before the client has received it.
+const uploadKey = /attachments\/[^/\s<>"'\u0060]+\/\d+-[a-f0-9-]{36}-[^\s<>"'\u0060]+/gi;
 const userAgent = `kai-cli/${version} (node ${process.version}; ${process.platform})`;
 
 export class Http {
@@ -40,7 +42,7 @@ export class Http {
         }
       }
     }
-    return message;
+    return message.replace(uploadKey, '[redacted]');
   }
 
   signal(signal?: AbortSignal) {

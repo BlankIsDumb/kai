@@ -21,12 +21,13 @@ export class Auth {
     private readonly signal: AbortSignal,
     private readonly warn: (message: string) => void,
     fetcher?: typeof fetch,
+    private readonly allowPassword = true,
   ) {
     this.store = new SessionStore(paths.session, warn, paths.lock);
     this.http = new Http(this.store, signal, fetcher);
     this.http.recover = async (requestSignal, refreshToken) => {
       await this.relogin(requestSignal);
-      if (refreshToken) await this.refreshToken(requestSignal, false);
+      if (refreshToken && this.allowPassword) await this.refreshToken(requestSignal, false);
     };
   }
 
@@ -109,6 +110,7 @@ export class Auth {
       }
       let used = false;
       if (!session) {
+        if (!this.allowPassword) throw cookieError ?? authRequired();
         await this.checkRejectedCredentials();
         if (this.submittedPassword) throw authRequired();
         const credentials = await this.credentials();
@@ -163,5 +165,10 @@ export class Auth {
     if (!this.store.jwt || this.store.jwt.exp - Date.now() / 1000 < 3600) {
       await this.refreshToken(signal, hadCookies);
     }
+  }
+
+  async ensureCookies(signal = this.signal) {
+    await this.load();
+    if (!this.store.hasCookies()) await this.http.recoverSession(signal, false);
   }
 }

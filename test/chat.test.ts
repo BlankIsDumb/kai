@@ -27,7 +27,7 @@ vi.mock('node:timers/promises', async original => {
 
 const scratch: string[] = [];
 const running: { controller: AbortController; exit: Promise<number> }[] = [];
-const names = ['quota', 'estimates', 'economy', 'thread', 'messages', 'threadList', 'threadSearch', 'settings'] as const;
+const names = ['quota', 'estimates', 'economy', 'thread', 'messages', 'threadList', 'threadSearch', 'settings', 'workspaceFiles'] as const;
 const fns = Object.fromEntries(names.map((name, i) => [name, String(i + 1).repeat(64)]));
 const fixture = (name: string) => readFile(join('docs', 'fixtures', name), 'utf8');
 const value = async <T>(name: string) => (decodeServerFn(JSON.parse(await fixture(name))) as { result: T }).result;
@@ -57,7 +57,7 @@ function deferred<T>() {
 type WirePage = { page: Thread[]; isDone: boolean; continueCursor: string };
 type Body = {
   id?: string; model: string; reasoningEffort: string; proposedNewAssistantId: string; enabledTools: string[];
-  message: { parts: { text: string }[] };
+  message: { parts: { type: string; text?: string; data?: string; mimeType?: string; filename?: string }[] };
 };
 type FetchHook = (url: URL, init: RequestInit) => Promise<Response | undefined> | Response | undefined;
 
@@ -156,6 +156,7 @@ async function setup() {
     silenceUsage: false,
     livePolls: 0,
     events: textEvents,
+    workspace: [] as unknown[],
   };
   const chats: Body[] = [];
   const threadCalls: string[] = [];
@@ -174,6 +175,7 @@ async function setup() {
       data: { threadId?: string; cursor?: string; query?: string };
     }).data : {};
     switch (kind) {
+      case 'workspaceFiles': return serverFn(options.workspace);
       case 'quota': quotaCalls++; return serverFn(quota);
       case 'estimates': return serverFn({ estimates });
       case 'economy': return serverFn(economy);
@@ -199,7 +201,7 @@ async function setup() {
   async function open(flags: Partial<Parameters<typeof chatCommand>[0]> = {}) {
     const tty = terminal();
     const controller = new AbortController();
-    const exit = chatCommand({ timeout: 30, lockWait: 0, ...flags }, controller.signal, tty.io);
+    const exit = chatCommand({ timeout: 30, lockWait: 0, ...flags }, controller.signal, tty.io, home);
     running.push({ controller, exit });
     // If startup unexpectedly ends, surface its diagnostic instead of waiting for a prompt.
     await Promise.race([tty.waitFor('› '), exit.then(code => {
@@ -1016,4 +1018,221 @@ test.each([
   expect(result.status).toBe(1);
   expect(result.stderr.trim()).toBe('kai: ' + message);
   expect(result.stdout).toBe('');
+});
+
+test('stages, lists, completes, detaches, and uploads local mentions with their final workspace names', async () => {
+  vi.stubEnv('TERM', 'xterm');
+  const api = await setup();
+  await mkdir(join(api.storage.data, 'src'));
+  await writeFile(join(api.storage.data, 'src', 'Foo.cs'), 'fixture source');
+  await writeFile(join(api.storage.data, 'keep.txt'), 'kept');
+  await writeFile(join(api.storage.data, 'some notes.txt'), 'notes');
+  const uploads: string[] = [];
+  api.options.hook = async (url, init) => {
+    if (url.pathname !== '/api/files/upload') return;
+    expect(await lockfile.check(api.storage.lock, { realpath: false })).toBe(false);
+    const form = await new Response(init.body).formData();
+    const name = form.get('fileName') as string;
+    uploads.push(name);
+    expect((form.get('file') as File).name).toBe(name);
+    return Response.json({ key: 'fixture-key-' + uploads.length });
+  };
+  const checked = vi.spyOn(request, 'preflight');
+  const tty = await api.open();
+  expect(tty.log.stdout).toContain('/help for commands · Enter sends · \\ + Enter for a new line · Ctrl-C stops an answer · Ctrl-D exits\n');
+  await tty.send('/attach keep.txt "some notes.txt"');
+  expect(tty.log.stdout).toContain('Attached: keep.txt, some notes.txt (9 B)');
+  expect(tty.log.stdout).toContain('Staged: 2 files');
+  expect(tty.log.stdout).toMatch(/· \+2 files · \d+%/);
+  await tty.send('/attach');
+  expect(tty.log.stdout).toContain('some notes.txt (5 B)');
+  tty.io.stdin.write('/detach "some n');
+  tty.io.stdin.write('\t');
+  await tty.send('');
+  expect(tty.log.stdout).toContain('Detached: some notes.txt');
+  expect(tty.log.stdout).toMatch(/· \+1 file · \d+%/);
+  const prompt = 'review ' + '\u0060src/Foo.cs.txt\u0060' + ' @nothing a@b.c';
+  await tty.send('review @src/Foo.cs @nothing a@b.c');
+  expect(uploads).toEqual(['keep.txt', 'src/Foo.cs.txt']);
+  expect(api.chats[0]?.message.parts).toEqual([
+    { type: 'file', filename: 'keep.txt', mimeType: 'text/plain', data: 'fixture-key-1' },
+    { type: 'file', filename: 'src/Foo.cs.txt', mimeType: 'text/plain', data: 'fixture-key-2' },
+    { type: 'text', text: prompt },
+  ]);
+  expect(checked.mock.lastCall?.[0].chars).toBe(prompt.length + 4 + 14);
+  await tty.send('see @"some notes.txt"');
+  expect(api.chats[1]?.message.parts).toMatchObject([
+    { type: 'file', filename: 'some notes.txt' }, { type: 'text', text: 'see ' + '\u0060some notes.txt\u0060' },
+  ]);
+  await tty.send('/attach');
+  expect(tty.log.stdout).toContain('No files staged.');
+  await tty.send('/attach keep.txt');
+  await tty.send('/detach --all');
+  expect(tty.log.stdout).toContain('Detached: keep.txt');
+  await tty.quit();
+});
+
+test('asks about secret-like attachments and sends the accepted file only', async () => {
+  const api = await setup();
+  await writeFile(join(api.storage.data, '.env.local'), 'secret fixture');
+  await writeFile(join(api.storage.data, '.npmrc'), 'npm fixture');
+  const uploads: string[] = [];
+  api.options.hook = async (url, init) => {
+    if (url.pathname !== '/api/files/upload') return;
+    uploads.push((await new Response(init.body).formData()).get('fileName') as string);
+    return Response.json({ key: 'fixture-upload' });
+  };
+  const tty = await api.open();
+  await tty.send('/attach .env.local .npmrc');
+  await tty.send('check', '.env.local looks like it may contain secrets. Attach it anyway? [y/N] ');
+  await tty.send('n', '.npmrc looks like it may contain secrets. Attach it anyway? [y/N] ');
+  await tty.send('y');
+  expect(uploads).toEqual(['.npmrc.txt']);
+  expect(api.chats[0]?.message.parts.map(part => part.type)).toEqual(['file', 'text']);
+  await tty.quit();
+});
+
+test('rejected or interrupted uploads retain staging and leave history untouched', async () => {
+  const api = await setup();
+  await writeFile(join(api.storage.data, 'retry.txt'), 'retry');
+  const tty = await api.open();
+  api.options.hook = url => url.pathname === '/api/files/upload'
+    ? Response.json({ error: 'synthetic rejection' }, { status: 400 }) : undefined;
+  await tty.send('review @retry.txt');
+  expect(tty.log.stderr).toContain('kai: The site rejected retry.txt: synthetic rejection');
+  expect(tty.log.stderr).toContain('Nothing was sent; your attachments are still staged.');
+  expect(tty.log.stdout).toMatch(/· \+1 file · \d+%/);
+  expect(await readHistory(api.storage.history)).toEqual([]);
+  expect(api.chats).toEqual([]);
+
+  const uploading = deferred<void>();
+  api.options.hook = async (url, init) => {
+    if (url.pathname !== '/api/files/upload') return;
+    uploading.resolve();
+    return new Promise<Response>((_accept, reject) => {
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+    });
+  };
+  const sent = tty.send('retry it');
+  await uploading.promise;
+  tty.io.stdin.write('\x03');
+  await sent;
+  expect(tty.log.stderr).toContain('(cancelled; not sent)');
+  expect(await readHistory(api.storage.history)).toEqual([]);
+  expect(api.chats).toEqual([]);
+
+  api.options.hook = url => url.pathname === '/api/files/upload' ? Response.json({ key: 'fixture-retry' }) : undefined;
+  await tty.send('retry @retry.txt');
+  expect(api.chats).toHaveLength(1);
+  expect(api.chats[0]?.message.parts[0]?.filename).toBe('retry.txt');
+  expect((await readHistory(api.storage.history)).map(row => row.cmd)).toEqual(['chat']);
+  await tty.quit();
+});
+
+const workspaceFile = (path: string, versionId: string, version = 1) => ({
+  id: 'file-' + versionId, path, versionId, version, size: 2217, kind: 'text',
+  contentType: 'text/plain', source: 'model', editable: true, createdAt: Date.now(), updatedAt: Date.now(),
+});
+
+const writesSse = (files: [string, string][]) => files.flatMap(([path, versionId], index) => [
+  { type: 'tool-input-available', toolCallId: String(index), toolName: index ? 'edit_file' : 'write_file', input: { path } },
+  { type: 'tool-output-available', toolCallId: String(index), output: { path, versionId, size: 2217 } },
+]).map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('');
+
+test('lists the last version per written path, caps the note at five, and pulls the last answer into a reused folder', async () => {
+  const api = await setup();
+  const previous = join(api.storage.data, 'kai-files', 'old-title-' + threadId.slice(0, 6));
+  await mkdir(previous, { recursive: true });
+  const files: [string, string][] = [
+    ['report.md', 'old'], ['report.md', 'new'], ['a.txt', 'a'], ['b.txt', 'b'],
+    ['c.txt', 'c'], ['d.txt', 'd'], ['e.txt', 'e'], ['../escape.txt', 'unsafe'],
+  ];
+  api.options.events = api.textEvents.replace('data: [DONE]', writesSse(files) + 'data: [DONE]');
+  const versions: string[] = [];
+  api.options.hook = url => {
+    if (url.pathname !== '/api/workspace/file') return;
+    const version = url.searchParams.get('v')!;
+    versions.push(version);
+    return new Response(version);
+  };
+  const tty = await api.open();
+  await tty.send('write');
+  expect(tty.log.stderr).toContain('· wrote report.md (2.2 KB), a.txt (2.2 KB), b.txt (2.2 KB), c.txt (2.2 KB), d.txt (2.2 KB) and 2 more — /pull to save');
+  await tty.send('/pull');
+  await tty.send('/pull');
+  await tty.send('/pull');
+  expect(await readFile(join(previous, 'report.md'), 'utf8')).toBe('new');
+  expect(await readFile(join(previous, 'report (2).md'), 'utf8')).toBe('new');
+  expect(await readFile(join(previous, 'report (3).md'), 'utf8')).toBe('new');
+  expect(tty.log.stderr).toContain('· saved report.md as report (3).md (report.md already exists)');
+  expect(tty.log.stderr).toContain('Skipped unsafe workspace path: "../escape.txt"');
+  expect(versions).not.toContain('old');
+  expect(versions).not.toContain('unsafe');
+  api.options.events = api.textEvents;
+  await tty.send('plain answer');
+  await tty.send('/pull');
+  expect(tty.log.stdout).toContain("The last answer didn't write any files. Use /files to see the workspace.");
+  await tty.quit();
+});
+
+test('pulls from selected chat history, lists sorted workspace files, and saves named latest versions to --to', async () => {
+  const api = await setup();
+  const downloads: string[] = [];
+  api.options.hook = url => {
+    if (url.pathname !== '/api/workspace/file') return;
+    const version = url.searchParams.get('v')!;
+    downloads.push(version);
+    return new Response(version);
+  };
+  const newChat = await api.open();
+  await newChat.send('/files');
+  expect(newChat.log.stdout).toContain('No chat yet; nothing in the workspace.');
+  await newChat.quit();
+
+  const tty = await api.open({ select: threadId });
+  await tty.send('/files');
+  expect(tty.log.stdout).toContain("This chat's workspace is empty.");
+  await tty.send('/pull --to "history output"');
+  expect(downloads).toHaveLength(2);
+  expect(tty.log.stderr).toContain('· saved ');
+  api.options.workspace = [
+    workspaceFile('z.txt', 'old'), workspaceFile('a/a.txt', 'a'), workspaceFile('z.txt', 'latest', 2),
+  ];
+  await tty.send('/files');
+  expect(tty.log.stdout).toMatch(/a\/a\.txt · v1 · 2\.2 KB · text · model · just now\nz\.txt · v1/);
+  await tty.send('/pull --to "named output" z.txt a/a.txt');
+  expect(downloads.slice(-2)).toEqual(['latest', 'a']);
+  expect(await readFile(join(api.storage.data, 'named output', 'a', 'a.txt'), 'utf8')).toBe('a');
+  await tty.send('/pull missing.md');
+  expect(tty.log.stderr).toContain('No workspace file named missing.md. Use /files.');
+  await tty.send('/help pull');
+  expect(tty.log.stdout).toContain('Example: /pull --to output report.md');
+  await tty.send('/help x');
+  expect(tty.log.stdout).toContain('No help for /x. Type /help.');
+  await tty.quit();
+});
+
+test('saves autopull to fresh config, restores it for the next chat, and uses the full id when title is empty', async () => {
+  const api = await setup();
+  api.thread.title = '';
+  api.options.events = api.toolEvents;
+  api.options.hook = url => url.pathname === '/api/workspace/file' ? new Response('saved') : undefined;
+  const first = await api.open();
+  await first.send('/autopull');
+  expect(first.log.stdout).toContain('Autopull: off');
+  await writeFile(api.storage.configFile, '{"defaults":{"web":true}}');
+  await first.send('/autopull on');
+  expect(first.log.stdout).toContain('Autopull: on (saved; applies to future kai chat sessions)');
+  expect(JSON.parse(await readFile(api.storage.configFile, 'utf8'))).toMatchObject({
+    chat: { autopull: true }, defaults: { web: true },
+  });
+  await first.quit();
+  const next = await api.open();
+  await next.send('/autopull');
+  expect(next.log.stdout).toContain('Autopull: on');
+  await next.send('write');
+  expect(next.log.stderr).toContain('· saved probe.txt (5 B)');
+  expect(next.log.stderr).not.toContain('— /pull to save');
+  expect(await readFile(join(api.storage.data, 'kai-files', threadId, 'probe.txt'), 'utf8')).toBe('saved');
+  await next.quit();
 });

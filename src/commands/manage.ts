@@ -6,7 +6,7 @@ import { Discovery, getCachedEndpoints } from '../api/discovery.js';
 import { availableBrowserChannels, clearBrowserCookies } from '../auth/login-browser.js';
 import { keychain, rejectedCredentials, rejectionTime } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
-import { defaults, getConfig, loadConfig, saveConfig, setConfig } from '../config.js';
+import { defaults, getConfig, loadConfig, saveConfig, setConfig, updateConfig } from '../config.js';
 import { allSettledOrThrow, KaiError } from '../errors.js';
 import { json, Output, type OutputOptions } from '../output.js';
 import { isMissing, paths } from '../paths.js';
@@ -16,20 +16,16 @@ import { takeLock } from '../util/lock.js';
 
 export async function configCommand(action: 'get' | 'set' | 'list', asJson: boolean, key?: string, value?: string) {
   const { configFile } = paths();
-  const config = await loadConfig(configFile);
-  if (action === 'get') {
-    const result = getConfig(config, key!);
-    if (!asJson && typeof result === 'string') process.stdout.write(result + '\n');
-    else json(result);
-  } else if (action === 'set') {
-    setConfig(config, key!, value!);
-    await saveConfig(configFile, config);
+  if (action === 'set') {
+    await updateConfig(configFile, config => setConfig(config, key!, value!));
     if (asJson) json({ ok: true });
-  } else if (asJson) {
-    json(config);
-  } else {
-    process.stdout.write(JSON.stringify(config, null, 2) + '\n');
+    return 0;
   }
+  const config = await loadConfig(configFile);
+  const result = action === 'get' ? getConfig(config, key!) : config;
+  if (!asJson && action === 'list') process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+  else if (!asJson && typeof result === 'string') process.stdout.write(result + '\n');
+  else json(result);
   return 0;
 }
 

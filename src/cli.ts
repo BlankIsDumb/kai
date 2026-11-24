@@ -6,6 +6,7 @@ import { chatCommand } from './commands/chat.js';
 import { configCommand, manageCommand } from './commands/manage.js';
 import { runRequest, type AskOptions, type ReviewOptions, type SharedOptions } from './commands/request.js';
 import { listCommand, showCommand } from './commands/threads.js';
+import { filesCommand, pullCommand } from './commands/workspace.js';
 import { failure, KaiError } from './errors.js';
 import { emptyResult, Output } from './output.js';
 import { paths } from './paths.js';
@@ -89,7 +90,8 @@ function requestOptions(command: Command) {
 }
 
 requestOptions(program.command('ask [prompt...]').description('Send a prompt and stream the answer'))
-  .option('-f, --file <path>', 'inline a text file (repeatable)', collect)
+  .option('-f, --file <path>', 'upload a file to the workspace (repeatable)', collect)
+  .option('--inline', 'paste text attachments into the prompt')
   .option('--thread <chat>', 'continue a chat by id or list number')
   .option('--web', 'enable the web_search tool')
   .option('--no-web', 'disable web search from the selected config')
@@ -103,7 +105,8 @@ requestOptions(program.command('review').description('Check a patch against a br
   .option('--base <git-ref>', 'git diff base', 'HEAD')
   .option('--diff <patch-file>', 'use a supplied patch')
   .option('--include <path>', 'include another text file (repeatable)', collect)
-  .option('--diff-only', 'omit full file blocks')
+  .option('--diff-only', 'omit full changed files')
+  .option('--inline', 'paste the brief, diff and full files into one prompt')
   .option('--out <file>', 'save the review to Markdown')
   .addOption(new Option('--fail-on <level>', 'which verdicts set exit code 10').choices(['fail', 'issues', 'never']).default('fail'))
   .action(async (options: ReviewOptions, command: Command) => {
@@ -154,6 +157,18 @@ rejectStreamJson(program.command('show <chat>').description("Print a chat's hist
   .option('--reasoning', 'include model reasoning')
   .action(async (ref: string, _options: unknown, command: Command) => {
     process.exitCode = await showCommand(ref, command.optsWithGlobals<Parameters<typeof showCommand>[1]>(), run.signal);
+  });
+
+rejectStreamJson(program.command('files <chat>').description("List a chat's workspace files"))
+  .action(async (ref: string, _options: unknown, command: Command) => {
+    process.exitCode = await filesCommand(ref, command.optsWithGlobals<Parameters<typeof filesCommand>[1]>(), run.signal);
+  });
+
+rejectStreamJson(program.command('pull <chat> [paths...]').description("Save files from a chat's workspace"))
+  .option('--to <dir>', 'download directly into this directory')
+  .option('--all', 'download every latest workspace file')
+  .action(async (ref: string, names: string[], _options: unknown, command: Command) => {
+    process.exitCode = await pullCommand(ref, names, command.optsWithGlobals<Parameters<typeof pullCommand>[2]>(), run.signal);
   });
 
 function manage(command: Command) {
@@ -213,7 +228,7 @@ try {
       : failure(cause, run.signal);
     const command = program.args[0] ?? flags.find(arg => arg === 'ask' || arg === 'review');
     // An unknown option can echo user input before the command creates its HTTP client.
-    if (cause instanceof CommanderError && (command === 'list' || command === 'show' || command === 'chat')) {
+    if (cause instanceof CommanderError && command && ['list', 'show', 'chat', 'files', 'pull'].includes(command)) {
       const session = new SessionStore(paths().session);
       await session.load(false).catch(() => {});
       error = new KaiError(error.code, new Http(session, run.signal).redact(error.message));

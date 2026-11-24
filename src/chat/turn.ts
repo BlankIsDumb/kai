@@ -13,8 +13,11 @@ import type { Paths } from '../paths.js';
 import { abortable } from '../util/abortable.js';
 import type { ChatReferences } from '../util/chatref.js';
 import { inputGuard } from '../util/files.js';
+import { uploadAttachments, type LocalAttachment } from '../util/attachments.js';
 import { appendHistory, exactUsage, readHistory, round, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
+import { savedLine, saveWorkspace, titleForPull, writtenFiles, writtenLine } from '../util/workspace.js';
+import { resolveMessageAttachments } from './attachments.js';
 import type { ChatInput } from './input.js';
 import type { ChatRenderer } from './render.js';
 import { chatEstimates } from './slash.js';
@@ -25,6 +28,8 @@ export type ChatState = {
   dailyRemaining: number; dailyAtStart: number; estimates: Estimates; economy: Economy | undefined;
   count: number; usdMicros: number; unknownCost: number; reloadBeforeTurn: boolean;
   pendingUsage: { threadId: string; ids: string[] }[];
+  title: string; base: string; staged: LocalAttachment[]; autopull: boolean;
+  lastWritten: ReturnType<typeof writtenFiles> | null;
 };
 
 export type ChatServices = {
@@ -109,6 +114,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   let sent: { before: Quota; checked: ReturnType<typeof preflight>; startedAt: number; timerStart: number } | undefined;
   let durationSec = 0;
   let caught: { error: unknown } | undefined;
+  let attached = false;
 
   input.setBusy(true, interrupt, () => sendComplete);
   try {
@@ -123,6 +129,9 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     await abortable(auth.ensure(signal), signal);
     state.reloadBeforeTurn = false;
     signal.throwIfAborted();
+    const resolved = await resolveMessageAttachments(state.base, text, state.staged, input, render, signal);
+    text = resolved.prompt;
+    const attachments = resolved.files.map(({ file }) => file);
     const [quota, rawEstimates, economy, history] = await abortable(allSettledOrThrow([
       data.quota(true), data.estimates(), data.economy(), readHistory(storage.history),
     ] as const), signal);
@@ -130,7 +139,8 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     const estimates = chatEstimates(rawEstimates, render.redact);
     Object.assign(state, { estimates, economy, dailyRemaining: quota.daily.remainingPercent });
     const checked = preflight({ quota, estimates, economy, history, model: state.model,
-      chars: text.length + 4 * state.contextTokens, maxCost: state.maxCost,
+      chars: text.length + 4 * state.contextTokens + attachments.reduce((total, file) => total + file.chars, 0),
+      maxCost: state.maxCost,
       force: deps.force, allowSwap: deps.allowSwap, warn: render.warn });
 
     const { dailyPct } = checked.estimated;
@@ -145,6 +155,30 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
       render.startSpinner();
     }
 
+    // Keep resolved mentions available for a retry, including when upload or lock acquisition fails.
+    const previouslyStaged = new Set(state.staged);
+    state.staged.splice(0, state.staged.length, ...resolved.files.map<LocalAttachment>(({ local }) =>
+      previouslyStaged.has(local) ? local : { ...local, recovered: true }));
+    let files;
+    try {
+      files = await uploadAttachments(auth.http, attachments, signal, (n, name) =>
+        render.startSpinner('uploading ' + n + '/' + attachments.length + ' ' + name));
+    } catch (error) {
+      if (!signal.aborted) {
+        const problem = failure(error);
+        render.diagnostic('kai: ' + problem.message);
+        render.note('Nothing was sent; your attachments are still staged.');
+        if (problem.code === 'AUTH_REQUIRED' || problem.code === 'AUTH_BAD_CREDENTIALS') {
+          state.reloadBeforeTurn = true;
+          render.diagnostic('Sign in from another terminal (kai login), then send again.');
+        }
+        return { sent: false };
+      }
+      throw error;
+    }
+    if (files.length) render.startSpinner();
+    const uploadEpoch = auth.store.loadedEpoch;
+
     release = await takeLock(storage.lock, deps.lockWait, signal, error => lockLost.abort(error),
       () => render.note('Waiting for another kai request… (Ctrl-C to cancel)'));
     signal.throwIfAborted();
@@ -152,11 +186,17 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     signal.throwIfAborted();
     await abortable(auth.ensure(signal), signal);
     signal.throwIfAborted();
+    if (files.length && uploadEpoch !== auth.store.loadedEpoch) {
+      throw new KaiError('AUTH_REQUIRED', 'The sign-in changed after upload. Send the message again.');
+    }
     sent = { before: quota, checked, startedAt: Date.now(), timerStart: performance.now() };
-    await sendChat(auth.http, stream, {
+    attached = files.length > 0;
+    const sending = sendChat(auth.http, stream, {
       model: state.model, effort: state.effort, prompt: text, thread: originalThread ?? undefined,
-      web: state.web, signal,
+      web: state.web, signal, files,
     }, deps.timeout);
+    state.staged.length = 0;
+    await sending;
   } catch (error) {
     caught = { error: lockLost.signal.aborted ? lockLost.signal.reason : error };
   } finally {
@@ -181,6 +221,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
 
   const { before, checked, startedAt } = sent;
   const threadId = stream.threadId ?? originalThread;
+  if (attached && threadId) threads.hintWorkspace(threadId);
   const createdThread = originalThread === null && threadId !== null;
   const modelUsed = stream.modelUsed;
   const actualSwap = modelUsed !== null && appearsSwapped(state.model, modelUsed);
@@ -202,9 +243,11 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     }
   }
   const showAccounting = !failed || usage?.usd != null;
+  const writes = writtenFiles(stream.toolOutputs);
   if (showAccounting && !deps.signal.aborted && createdThread) {
     try {
       const thread = await threads.getThread(threadId);
+      state.title = thread?.title ?? '';
       if (thread?.title.trim() && !deps.signal.aborted) render.note('Chat: ' + thread.title + ' · ' + threadId);
     } catch { /* The server can fill the title in later. */ }
   }
@@ -213,6 +256,17 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     if (truncated) render.note('(cut off at the output limit)');
     if (stopped) render.stopped();
     else render.footer(modelUsed ?? state.model, usage, durationSec);
+    if (writes.length) {
+      if (state.autopull && threadId) {
+        try {
+          if (!createdThread && !state.title) state.title = await titleForPull(threads, threadId, deps.signal);
+          await saveWorkspace(threads, writes, { base: state.base, id: threadId, title: state.title },
+            render.warn, file => render.note(savedLine(file)), deps.signal);
+        } catch (error) {
+          if (!deps.signal.aborted) render.warn(failure(error).message);
+        }
+      } else render.note(writtenLine(writes));
+    }
   }
 
   const safe = (value: string | null) => value === null ? null : render.redact(value);
@@ -230,6 +284,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   }
 
   state.threadId = threadId;
+  if (!failed || writes.length) state.lastWritten = writes;
   if (stopped && threadId) state.previousStopped.add(threadId);
   state.contextTokens = usage?.promptTokens != null && usage.completionTokens != null
     ? usage.promptTokens + usage.completionTokens

@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fromJSON, toJSON } from 'seroval';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -9,7 +9,9 @@ import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
 import { budgetGuard, runRequest, setTerminalCheck, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
 import { emptyResult, Output } from '../src/output.js';
 import { paths } from '../src/paths.js';
+import { inlineFiles, portablePath } from '../src/util/files.js';
 import { takeLock } from '../src/util/lock.js';
+import { assembleReview, inlineReview } from '../src/util/review.js';
 
 vi.mock('node:timers/promises', async importOriginal => ({
   ...await importOriginal<typeof import('node:timers/promises')>(),
@@ -64,9 +66,18 @@ async function setup(events: string, economyEnabled = false, messagesStatus = 20
 
   const chats: unknown[] = [];
   const downloads: string[] = [];
+  const uploads: { name: string; filename: string; content: string; mimeType: string }[] = [];
   let quotaCalls = 0;
   const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = new URL(String(input));
+    if (url.pathname === '/api/files/upload') {
+      await expect(stat(storage.lock + '.lock')).rejects.toMatchObject({ code: 'ENOENT' });
+      const form = await new Response(init?.body).formData();
+      const file = form.get('file') as File;
+      const name = form.get('fileName') as string;
+      uploads.push({ name, filename: file.name, content: await file.text(), mimeType: file.type });
+      return Response.json({ key: 'fixture-key-' + uploads.length });
+    }
     if (url.pathname === '/api/chat') {
       chats.push(JSON.parse(String(init?.body)));
       return new Response(events, { headers: { 'content-type': 'text/event-stream' } });
@@ -93,7 +104,7 @@ async function setup(events: string, economyEnabled = false, messagesStatus = 20
     }
     throw new Error('Unstubbed request: ' + url.pathname);
   });
-  return { storage, chats, downloads, fetcher, checks };
+  return { storage, chats, downloads, uploads, fetcher, checks };
 }
 
 async function capture(fn: () => Promise<number>, machine = true) {
@@ -237,7 +248,7 @@ test('uses the reviewer profile, writes a report and maps the verdict to exit 10
   const out = join(storage.data, 'reports', 'review.md');
   await writeFile(brief, 'Work item');
   await writeFile(diff, 'Supplied patch\n');
-  const review: ReviewOptions = { ...ask, brief, diff, out, base: 'HEAD', failOn: 'fail', web: true, diffOnly: true };
+  const review: ReviewOptions = { ...ask, brief, diff, out, base: 'HEAD', failOn: 'fail', web: true, diffOnly: true, inline: true };
   const response = await capture(() => runRequest(shared, review, [], signal(), review));
   expect(response.exit).toBe(10);
   expect(response.stderr).toEqual([]);
@@ -438,4 +449,117 @@ test('budget guard: "low" is a warning, used-up or blocked buckets stop, and est
   const warnings: string[] = [];
   budgetGuard(quota(bucket('mystery', 50)), { dailyPct: 1 }, null, message => warnings.push(message));
   expect(warnings).toEqual(['Unrecognised daily quota status "mystery"; continuing.']);
+});
+
+test('ask uploads --file attachments with the manifest line and returns NDJSON metadata', async () => {
+  const { storage, chats, uploads, downloads } = await setup(sse(
+    { type: 'tool-input-available', toolCallId: 'write', toolName: 'write_file', input: { path: 'out.txt' } },
+    { type: 'tool-output-available', toolCallId: 'write', output: { path: 'out.txt', versionId: 'v', size: 12 } },
+    { type: 'finish', finishReason: 'stop' }, '[DONE]',
+  ));
+  const source = join(storage.data, 'class.cs');
+  const image = join(storage.data, 'photo.png');
+  await writeFile(source, 'class Fixture {}');
+  await writeFile(image, Buffer.from([0, 1]));
+  await writeFile(storage.configFile, '{"chat":{"autopull":true}}');
+  const label = portablePath(relative(process.cwd(), source));
+  const picture = portablePath(relative(process.cwd(), image));
+  const response = await capture(() => runRequest({ ...shared, json: false, streamJson: true },
+    { ...ask, file: [source, image] }, ['review it'], signal()));
+  expect(response.exit).toBe(0);
+  expect(uploads).toMatchObject([
+    { name: label + '.txt', filename: label + '.txt', content: 'class Fixture {}', mimeType: 'text/plain' },
+    { name: picture, filename: picture, mimeType: 'image/png' },
+  ]);
+  expect(chats[0]).toMatchObject({ message: { parts: [
+    { type: 'file', data: 'fixture-key-1', mimeType: 'text/plain', filename: label + '.txt' },
+    { type: 'file', data: 'fixture-key-2', mimeType: 'image/png', filename: picture },
+    { type: 'text', text: 'review it\nAttached files: ' + label + '.txt, ' + picture },
+  ] } });
+  expect(response.events.at(-1)).toMatchObject({ type: 'result', attachments: [
+    { path: label, uploadedAs: label + '.txt', bytes: 16 }, { path: picture, uploadedAs: picture, bytes: 2 },
+  ] });
+  expect(downloads).toEqual([]);
+  expect(JSON.stringify(response.events)).not.toContain('fixture-key-');
+  expect(await readFile(storage.history, 'utf8')).not.toContain('fixture-key-');
+});
+
+test('ask --inline reproduces the old prompt byte for byte', async () => {
+  const { storage, chats, uploads } = await setup(sse({ type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const path = join(storage.data, 'code.cs');
+  await writeFile(path, 'with final newline\r\n');
+  const result = await capture(() => runRequest(shared, { ...ask, inline: true, file: [path] }, ['read this'], signal()));
+  expect(chats[0]).toMatchObject({ message: { parts: [{ type: 'text', text: await inlineFiles('read this', [path]) }] } });
+  expect(result.events[0]).toMatchObject({ ok: true, attachments: [] });
+  expect(uploads).toEqual([]);
+});
+
+test.each([false, true])('review workspace prompt and uploads honor --diff-only (%s)', async diffOnly => {
+  const { storage, chats, uploads } = await setup(sse({ type: 'text-delta', id: 't', delta: 'VERDICT: PASS' },
+    { type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const brief = join(storage.data, 'requirements.textile');
+  const diff = join(storage.data, 'patch.diff');
+  const source = join(storage.data, 'Foo.cs');
+  await writeFile(brief, 'Requirement fixture');
+  await writeFile(diff, 'Diff fixture');
+  await writeFile(source, 'class Foo {}');
+  const label = portablePath(relative(process.cwd(), source)) + '.txt';
+  const options: ReviewOptions = { ...ask, brief, diff, base: 'HEAD', include: [source], diffOnly, failOn: 'fail' };
+  const result = await capture(() => runRequest(shared, options, [], signal(), options));
+  expect(result.exit).toBe(0);
+  const expected = ['brief.md', 'changes.diff.txt', ...(diffOnly ? [] : [label])];
+  expect(uploads.map(({ name, filename, content }) => [name, filename, content])).toEqual(expected.map((name, i) =>
+    [name, name, ['Requirement fixture', 'Diff fixture', 'class Foo {}'][i]]));
+  const parts = (chats[0] as { message: { parts: { filename?: string; text?: string }[] } }).message.parts;
+  expect(parts.slice(0, -1).map(part => part.filename)).toEqual(expected);
+  const tail = [
+    'The review material is in your workspace:',
+    '- brief.md: the requirements (read it first)',
+    '- changes.diff.txt: the patch under review',
+    ...(diffOnly ? [] : ['- ' + label + ': full file']),
+    'Read the brief and the diff, then read whichever full files you need to check the changes. Do not edit any file.',
+  ].join('\n');
+  expect(parts.at(-1)?.text).toContain('\n\n' + tail);
+  expect(parts.at(-1)?.text).not.toContain('Requirement fixture');
+  expect(result.events[0]).toMatchObject({ files: expected, verdict: 'PASS' });
+});
+
+test.each([false, true])('review --inline preserves the legacy prompt and respects --diff-only (%s)', async diffOnly => {
+  const { storage, chats, uploads } = await setup(sse({ type: 'text-delta', id: 't', delta: 'VERDICT: PASS' },
+    { type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const brief = join(storage.data, 'brief.md');
+  const diff = join(storage.data, 'patch.diff');
+  const source = join(storage.data, 'Foo.cs');
+  await writeFile(brief, 'requirement\r\n');
+  await writeFile(diff, 'patch\r\n');
+  await writeFile(source, 'context\r\n');
+  const label = portablePath(relative(process.cwd(), source));
+  const options: ReviewOptions = { ...ask, brief, diff, base: 'HEAD', include: [source], inline: true, diffOnly, failOn: 'fail' };
+  const result = await capture(() => runRequest(shared, options, [], signal(), options));
+  const prompt = inlineReview(await assembleReview(options));
+  expect(prompt).toContain('\n\n# BRIEF\nrequirement\r\n\n\n# DIFF\npatch\r\n\n\n# FULL FILES\n' +
+    (diffOnly ? '' : '<file path="' + label + '">\ncontext\r\n\n</file>'));
+  expect(chats[0]).toMatchObject({ message: { parts: [{ type: 'text', text: prompt }] } });
+  expect(result.events[0]).toMatchObject({ ok: true, files: diffOnly ? [] : [label] });
+  expect(uploads).toEqual([]);
+});
+
+test('workspace reviews skip oversize changed files and reject an oversize mandatory file before upload', async () => {
+  const { storage, uploads } = await setup(sse({ type: 'text-delta', id: 't', delta: 'VERDICT: PASS' },
+    { type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const brief = join(storage.data, 'brief.md');
+  const diff = join(storage.data, 'patch.diff');
+  const large = join(storage.data, 'big.txt');
+  await writeFile(brief, 'brief');
+  await writeFile(diff, 'patch');
+  await writeFile(large, 'x'.repeat(6 * 1024 * 1024));
+  const options: ReviewOptions = { ...ask, brief, diff, base: 'HEAD', include: [large], failOn: 'fail' };
+  const result = await capture(() => runRequest(shared, options, [], signal(), options));
+  expect(result.events[0]).toMatchObject({ ok: true, files: ['brief.md', 'changes.diff.txt'],
+    warnings: expect.arrayContaining([expect.stringContaining("big.txt (6.0 MB); the site's limit is 5 MB per file.")]) });
+  expect(uploads).toHaveLength(2);
+  const failure = await capture(() => runRequest(shared, options, [], signal(), { ...options, brief: large }));
+  expect(failure.exit).toBe(1);
+  expect(failure.events[0].error).toMatchObject({ code: 'USAGE', message: expect.stringContaining('Try --inline.') });
+  expect(uploads).toHaveLength(2);
 });

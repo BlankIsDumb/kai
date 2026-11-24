@@ -10,6 +10,7 @@ export type ReviewFields = { verdict: Verdict; base: string; files: string[]; ou
 export type RequestResult = {
   ok: boolean; model: string | null; modelUsed: string | null; effort: Effort | null; threadId: string | null;
   text: string; finishReason: string | null; truncated: boolean; toolCalls: ToolCall[]; pulled: Pulled[];
+  attachments: { path: string; uploadedAs: string; bytes: number }[];
   quota: { before: Quota | null; after: Quota | null }; cost: Cost | null; usage: Usage | null;
   estimate: { dailyPct: number | null; combinedPct: number | null }; durationSec: number; warnings: string[];
   error: { code: ErrorCode; message: string } | null;
@@ -22,7 +23,7 @@ type StreamEvent = ChatEvent | ({ type: 'pulled' } & Pulled) |
 export function emptyResult(review = false): RequestResult {
   return {
     ok: false, model: null, modelUsed: null, effort: null, threadId: null, text: '', finishReason: null,
-    truncated: false, toolCalls: [], pulled: [], quota: { before: null, after: null },
+    truncated: false, toolCalls: [], pulled: [], attachments: [], quota: { before: null, after: null },
     cost: null, usage: null, estimate: { dailyPct: null, combinedPct: null }, durationSec: 0, warnings: [], error: null,
     ...(review ? { verdict: 'UNKNOWN', base: 'HEAD', files: [], out: null } : {}),
   };
@@ -41,14 +42,14 @@ function diagnostic(line: string) {
 export class Output {
   private needsNewline = false;
 
-  constructor(readonly options: OutputOptions) {}
+  constructor(readonly options: OutputOptions, private readonly redact = (text: string) => text) {}
 
   private get human() { return !this.options.json && !this.options.streamJson; }
 
   event(event: StreamEvent) {
-    if (this.options.streamJson && !this.options.json) json(event);
+    if (this.options.streamJson && !this.options.json) json(event, this.redact);
     if (this.human && event.type === 'text' && event.delta) {
-      process.stdout.write(event.delta);
+      process.stdout.write(this.redact(event.delta));
       this.needsNewline = !event.delta.endsWith('\n');
     }
     if (this.options.quiet) return;
@@ -60,14 +61,14 @@ export class Output {
     if (event.type === 'warning') diagnostic('kai: ' + event.message);
     if (this.human && event.type === 'tool') {
       const path = readObject(event.input)?.path ?? readObject(event.output)?.path;
-      diagnostic('· ' + event.name + (typeof path === 'string' ? ' ' + path : ''));
+      diagnostic(this.redact('· ' + event.name + (typeof path === 'string' ? ' ' + path : '')));
     }
     if (this.human && event.type === 'pulled') diagnostic('· pulled ' + event.path + ' (' + event.bytes + ' bytes)');
   }
 
   finish(result: RequestResult) {
-    if (this.options.json) json(result);
-    else if (this.options.streamJson) json({ type: 'result', ...result });
+    if (this.options.json) json(result, this.redact);
+    else if (this.options.streamJson) json({ type: 'result', ...result }, this.redact);
     else if (this.needsNewline) {
       process.stdout.write('\n');
       this.needsNewline = false;

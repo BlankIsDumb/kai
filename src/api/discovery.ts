@@ -128,7 +128,12 @@ export class Discovery {
     private readonly warn: (message: string) => void = () => {}) {}
 
   async endpoints(force = false, { recover }: DiscoveryOptions = { recover: true }) {
-    if (force || !this.cache) this.cache = this.discover(force, { recover });
+    if (force || !this.cache) {
+      const pending = this.discover(force, { recover });
+      this.cache = pending;
+      // A newer forced refresh may already have replaced this one.
+      void pending.catch(() => { if (this.cache === pending) this.cache = undefined; });
+    }
     const cache = await this.cache;
     for (const kind of ['economy', 'settings'] as const) {
       if (!cache.fns[kind] && !this.warned.has(kind)) {
@@ -264,6 +269,7 @@ export class Discovery {
       // Stale calls from the same bundle share a full pass, including a legacy-cache upgrade.
       repair = this.endpoints(false, options).then(current => current === cache ? this.endpoints(true, options) : current);
       this.repairs.set(cache, repair);
+      void repair.catch(() => this.repairs.delete(cache));
     }
     return repair;
   }
@@ -345,12 +351,20 @@ export class Discovery {
     }
     const empty = pageIds.length > 0 && threadId === undefined;
     const exhausted = empty && [...pages.values()].every(result => result.isDone);
-    // An empty account supplies no thread ID for probing messages. A future invocation can try
-    // again after the user starts a chat, while this invocation shares the probe result.
+    // An empty account supplies no thread ID for probing messages. Share the result until
+    // chat creates a thread, and keep the disk cache eligible for another probe on startup.
     const updated: Cache = { ...cache, fns, threadProbeVersion, threadProbed: failed || empty ? undefined : true };
     if (await this.cache === cache) await writeAtomic(this.path, JSON.stringify(updated));
     Object.assign(cache, updated);
     return { empty, exhausted, singleList, failed };
+  }
+
+  async forgetEmptyThreadProbe(): Promise<void> {
+    const cache = await this.cache?.catch(() => undefined);
+    if (!cache) return;
+    const pending = this.threadProbes.get(cache);
+    const probe = await pending?.catch(() => undefined);
+    if (probe?.empty && this.threadProbes.get(cache) === pending) this.threadProbes.delete(cache);
   }
 
   private async threadEndpoint(cache: Cache, kind: ThreadKind): Promise<string | null> {
@@ -361,6 +375,7 @@ export class Discovery {
       if (!pending) {
         pending = this.probeThreadKinds(cache);
         this.threadProbes.set(cache, pending);
+        void pending.catch(() => this.threadProbes.delete(cache));
       }
       probe = await pending;
     }

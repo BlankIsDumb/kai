@@ -16,7 +16,7 @@ export function defaults(): Config {
     defaults: { model: 'gpt-6-1-sol', effort: 'medium', maxCost: null, web: false },
     profiles: {
       reviewer: { model: 'gpt-6-1-sol', effort: 'high' },
-      cheap: { model: 'gemini-3.8-flash', effort: 'low' },
+      cheap: { model: 'gpt-6-luna', effort: 'low' },
     },
     auth: { username: null },
   };

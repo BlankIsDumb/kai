@@ -7,6 +7,8 @@ import lockfile from 'proper-lockfile';
 import { fromJSON, toJSON } from 'seroval';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { Economy, Estimates, Quota } from '../src/api/data.js';
+import { Discovery } from '../src/api/discovery.js';
+import { Http } from '../src/api/http.js';
 import { decodeServerFn } from '../src/api/seroval.js';
 import type { Message, Thread } from '../src/api/threads.js';
 import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
@@ -35,6 +37,12 @@ const token = () => 'header.' + Buffer.from(JSON.stringify({ exp: Math.floor(Dat
   .toString('base64url') + '.signature';
 const serverFn = (result: unknown) => Response.json(toJSON({ result }).t);
 const stream = (text: string) => new Response(text, { headers: { 'content-type': 'text/event-stream' } });
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 type WirePage = { page: Thread[]; isDone: boolean; continueCursor: string };
 type Body = {
   id?: string; model: string; reasoningEffort: string; proposedNewAssistantId: string; enabledTools: string[];
@@ -117,6 +125,7 @@ async function setup() {
     'claude-opus-5': { weeklyPercent: 2, weeklyPercentPer100kTokens: 7 },
     'gemini-3.1-flash-lite': { weeklyPercent: 0.3, weeklyPercentPer100kTokens: 1 },
     'gemini-3.8-flash': { weeklyPercent: 0.2, weeklyPercentPer100kTokens: 0.5 },
+    'gpt-6-luna': { weeklyPercent: 0.1, weeklyPercentPer100kTokens: 0.4 },
   } satisfies Estimates;
   const thread = list.page.find(thread => thread.id === threadId)!;
   const firstPage = [thread, ...Array.from({ length: 9 }, (_, i) =>
@@ -211,6 +220,40 @@ test('new chat adopts the stream thread, announces its title once, and uses exac
   expect(tty.log.stderr).toContain('Session: 2 messages · $0.0043 · continue with: kai chat --select ' + threadId);
 });
 
+test('two turns with distinct assistant ids use their own exact USD in the footer', async () => {
+  const api = await setup();
+  const first = structuredClone(api.messages[1]!);
+  const secondId = 'synthetic-second-assistant';
+  api.messages.push({ ...first, id: secondId, messageId: secondId, createdAt: Date.now() + 60_000,
+    metadata: { ...first.metadata, usdMicros: 8700 } });
+  const tty = await api.open();
+  await tty.send('first');
+  expect(tty.log.stderr).toContain('· $0.0021 (≈0.21% of today)');
+  expect(tty.log.stderr).not.toContain('$0.0087');
+  api.options.events = api.textEvents.replace(api.messageId, secondId);
+  await tty.send('second');
+  expect(tty.log.stderr).toContain('· $0.0087 (≈0.87% of today)');
+  const rows = await readHistory(api.storage.history);
+  expect(rows.map(row => row.usage)).toMatchObject([{ usdMicros: 2134 }, { usdMicros: 8700 }]);
+  await tty.quit();
+  expect(tty.log.stderr).toContain('Session: 2 messages · $0.0108');
+});
+
+test('chat leaves usage unknown when only an unrelated newer assistant is saved', async () => {
+  const api = await setup();
+  const tty = await api.open();
+  await tty.send('first');
+  const unrelated = api.messages[1]!;
+  unrelated.messageId = 'synthetic-unrelated-assistant';
+  unrelated.createdAt = Date.now() + 60_000;
+  api.options.events = api.textEvents.replace(api.messageId, 'synthetic-missing-assistant');
+  await tty.send('second');
+  expect(tty.log.stderr).toMatch(/— Gemini 3\.1 Flash Lite · cost unknown · \d+\.\ds/);
+  expect((await readHistory(api.storage.history))[1]).toMatchObject({ usage: null });
+  await tty.quit();
+  expect(tty.log.stderr).toContain('Session: 2 messages · $0.0021 · 1 without exact cost');
+});
+
 test('select renders show history, maps the last model and feeds assistant tokens into preflight', async () => {
   const api = await setup();
   const preflight = vi.spyOn(request, 'preflight');
@@ -231,7 +274,7 @@ test('select falls back for an unavailable model and honors starting flag and pr
   expect(unavailable.log.stdout).toContain('kai chat · gpt-6-1-sol');
   await unavailable.quit();
   const profile = await api.open({ select: threadId, profile: 'cheap', web: true });
-  expect(profile.log.stdout).toContain('kai chat · gemini-3.8-flash · effort low · web on');
+  expect(profile.log.stdout).toContain('kai chat · gpt-6-luna · effort low · web on');
   await profile.quit();
   const flag = await api.open({ select: threadId, profile: 'cheap', model: 'FABLE', effort: 'high' });
   expect(flag.log.stdout).toContain('kai chat · claude-fable-5-2 · effort high · web off');
@@ -250,6 +293,37 @@ test('invalid select references fail before fetch and unknown models fail before
   expect(unknown.log.stderr).toContain('kai: Unknown model. Valid ids: ');
   expect(unknown.io.stdin.setRawMode).not.toHaveBeenCalled();
   expect(unknown.log.stdout).not.toContain('kai chat ·');
+});
+
+test('unsafe and redacted server model ids stay out of readline completion, lists and errors', async () => {
+  const api = await setup();
+  const escapeId = 'gpt-x\x1b[31m';
+  const secretId = 'gpt-x-synthetic-secret';
+  vi.stubEnv('TERM', 'xterm');
+  vi.stubEnv('KAI_PASSWORD', secretId);
+  api.estimates[escapeId] = { ...api.estimates['gpt-6-1-sol'] };
+  api.estimates[secretId] = { ...api.estimates['gpt-6-1-sol'] };
+  const tty = await api.open();
+  tty.io.stdin.write('/model gpt-x');
+  tty.io.stdin.write('\t');
+  await tty.send('');
+  expect(tty.log.stderr).toContain('No model matches "gpt-x".');
+  await tty.send('/model');
+  const beforeCompletion = tty.log.stdout.length;
+  tty.io.stdin.write('/model gpt-6-lun');
+  tty.io.stdin.write('\t');
+  expect(tty.log.stdout.slice(beforeCompletion)).toContain('/model gpt-6-luna');
+  await tty.send('');
+  await tty.quit();
+  const unknown = terminal();
+  expect(await chatCommand({ timeout: 30, model: 'gpt-x' }, tty.controller.signal, unknown.io)).toBe(1);
+  expect(unknown.log.stderr).toContain('Unknown model. Valid ids:');
+  for (const output of [tty.log.all, unknown.log.all]) {
+    expect(output).not.toContain(escapeId);
+    expect(output).not.toContain('[31m');
+    expect(output).not.toContain(secretId);
+    expect(output).not.toContain('[redacted]');
+  }
 });
 
 test('slash settings stay local, list commands cache a generation, /select resolves it and /new resets context', async () => {
@@ -380,6 +454,160 @@ test('request lock covers the send only and the wait notice appears once when a 
   await tty.quit();
 });
 
+test('discards input during exact usage accounting and accepts the next message after the prompt', async () => {
+  const api = await setup();
+  const reading = deferred<void>();
+  const usage = deferred<Response>();
+  api.options.hook = url => {
+    if (url.pathname !== '/_serverFn/' + fns.messages) return;
+    reading.resolve();
+    return usage.promise;
+  };
+  const tty = await api.open();
+  const nextPrompt = tty.send('first');
+  await reading.promise;
+  try {
+    tty.io.stdin.write('discard during accounting\r');
+    tty.io.stdin.write('\x03');
+    expect(tty.log.stdout).not.toContain('discard during accounting');
+    expect(tty.log.stderr).not.toContain('press Ctrl-C again');
+    expect(api.chats).toHaveLength(1);
+  } finally {
+    api.options.hook = undefined;
+    usage.resolve(serverFn(api.messages));
+  }
+  await nextPrompt;
+  await tty.send('second');
+  expect(api.chats.map(chat => chat.message.parts[0]?.text)).toEqual(['first', 'second']);
+  expect((await readHistory(api.storage.history))[0]).toMatchObject({ ok: true, usage: { usdMicros: 2134 } });
+  await tty.quit();
+});
+
+test('Ctrl-D during accounting waits for the message count, cost and continuation id', async () => {
+  const api = await setup();
+  const reading = deferred<void>();
+  const usage = deferred<Response>();
+  api.options.hook = url => {
+    if (url.pathname !== '/_serverFn/' + fns.messages) return;
+    reading.resolve();
+    return usage.promise;
+  };
+  const tty = await api.open();
+  tty.io.stdin.write('first\r');
+  await reading.promise;
+  try {
+    tty.io.stdin.write('\x04');
+    expect(tty.log.stderr).not.toContain('Session:');
+  } finally {
+    usage.resolve(serverFn(api.messages));
+  }
+  expect(await tty.exit).toBe(0);
+  expect(tty.log.stderr).toContain('Session: 1 message · $0.0021 · continue with: kai chat --select ' + threadId);
+});
+
+test('global abort exits 130 after at most two seconds of held accounting', async () => {
+  const api = await setup();
+  const reading = deferred<void>();
+  const usage = deferred<Response>();
+  api.options.hook = url => {
+    if (url.pathname !== '/_serverFn/' + fns.messages) return;
+    reading.resolve();
+    return usage.promise;
+  };
+  const tty = await api.open();
+  tty.io.stdin.write('first\r');
+  await reading.promise;
+  const waiting = deferred<void>();
+  const timer = deferred<void>();
+  vi.mocked(delay).mockImplementationOnce(ms => {
+    expect(ms).toBe(2000);
+    waiting.resolve();
+    return timer.promise;
+  });
+  try {
+    tty.controller.abort();
+    await waiting.promise;
+    expect(tty.io.stdin.setRawMode).toHaveBeenLastCalledWith(false);
+    timer.resolve();
+    expect(await tty.exit).toBe(130);
+    expect(tty.log.stderr).not.toContain('Session:');
+  } finally {
+    timer.resolve();
+    usage.resolve(serverFn(api.messages));
+  }
+  await expect.poll(() => readHistory(api.storage.history), { interval: 10 }).toHaveLength(1);
+});
+
+test('Ctrl-C cancels preflight by the next tick even when quota remains pending', async () => {
+  const api = await setup();
+  const tty = await api.open();
+  const reading = deferred<void>();
+  const quota = deferred<Response>();
+  api.options.hook = url => {
+    if (url.pathname !== '/_serverFn/' + fns.quota) return;
+    reading.resolve();
+    return quota.promise;
+  };
+  tty.io.stdin.write('cancel before send\r');
+  await reading.promise;
+  try {
+    const before = tty.log.all.length;
+    tty.io.stdin.write('\x03');
+    await new Promise<void>(done => setImmediate(done));
+    expect(tty.log.all.slice(before)).toContain('(cancelled; not sent)');
+    expect(tty.log.all.slice(before)).toContain('› ');
+    expect(api.chats).toEqual([]);
+    expect(await readHistory(api.storage.history)).toEqual([]);
+  } finally {
+    quota.resolve(serverFn(api.quota));
+  }
+  await tty.quit();
+});
+
+test('a cancelled chat POST holds the request lock until its 401 recovery finishes', async () => {
+  const api = await setup();
+  const keycloak = await fixture('keycloak-login-excerpt.html');
+  vi.stubEnv('KAI_USERNAME', 'synthetic-user');
+  vi.stubEnv('KAI_PASSWORD', 'synthetic-auth-password');
+  const signingIn = deferred<void>();
+  const recovery = deferred<Response>();
+  let passwordPosts = 0;
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat') return new Response(null, { status: 401 });
+    if (url.pathname === '/api/auth/sign-in/sso') return Response.json({ url: SSO + '/realms/kmitl/auth-fixture' });
+    if (url.pathname === '/realms/kmitl/auth-fixture') return new Response(keycloak);
+    if (url.pathname === '/realms/kmitl/login-actions/authenticate') {
+      expect(init.method).toBe('POST');
+      passwordPosts++;
+      signingIn.resolve();
+      return recovery.promise;
+    }
+    if (url.pathname === '/api/auth/sso/callback/kmitl') return new Response(null, {
+      headers: { 'set-cookie': 'session=synthetic-refreshed-session; Secure; Path=/' },
+    });
+    if (url.pathname === '/api/auth/get-session') return Response.json({ user: { id: 'synthetic-user' } });
+    if (url.pathname === '/api/auth/token') return Response.json({ token: token() });
+  };
+  const tty = await api.open();
+  const nextPrompt = tty.send('stop while recovering');
+  await signingIn.promise;
+  try {
+    const before = tty.log.all.length;
+    tty.io.stdin.write('\x03');
+    await new Promise<void>(done => setImmediate(done));
+    expect(await lockfile.check(api.storage.lock)).toBe(true);
+    expect(tty.log.all.slice(before)).not.toContain('› ');
+  } finally {
+    recovery.resolve(new Response(null, { status: 302, headers: { location: SITE + '/api/auth/sso/callback/kmitl' } }));
+  }
+  await nextPrompt;
+  expect(await lockfile.check(api.storage.lock)).toBe(false);
+  expect(tty.log.stderr).toContain('(stopped — the site may still finish and bill this answer)');
+  expect(api.chats).toHaveLength(1);
+  expect(passwordPosts).toBe(1);
+  await tty.quit();
+});
+
 test('Ctrl-C stops only the stream, saves metadata, polls live state before the next send and supports EOF', async () => {
   const api = await setup();
   const firstText = api.textEvents.slice(0, api.textEvents.indexOf('data: {"type":"text-end"'));
@@ -421,6 +649,50 @@ test('Ctrl-C stops only the stream, saves metadata, polls live state before the 
   expect(api.chats[1]?.id).toBe(threadId);
   await tty.quit('\x04');
   expect(tty.log.stderr).toContain(' · continue with: kai chat --select ' + threadId);
+});
+
+test('the live poll deadline covers endpoint discovery before the thread request', async () => {
+  const api = await setup();
+  const sending = deferred<void>();
+  api.options.hook = (url, init) => {
+    if (url.pathname !== '/api/chat') return;
+    const body = new ReadableStream({
+      start(controller) {
+        init.signal!.addEventListener('abort', () => controller.error(init.signal!.reason), { once: true });
+        sending.resolve();
+      },
+    });
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  };
+  const tty = await api.open({ select: threadId });
+  const firstPrompt = tty.send('stop');
+  await sending.promise;
+  tty.io.stdin.write('\x03');
+  await firstPrompt;
+
+  const discovering = deferred<void>();
+  const release = deferred<void>();
+  const original = Discovery.prototype.endpoints;
+  vi.spyOn(Discovery.prototype, 'endpoints').mockImplementationOnce(async function (this: Discovery, ...args) {
+    discovering.resolve();
+    await release.promise;
+    return original.apply(this, args);
+  });
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 60_000 ? deadline.signal : timeout(ms));
+  const nextPrompt = tty.send('wait');
+  await discovering.promise;
+  try {
+    deadline.abort(new DOMException('Timed out', 'TimeoutError'));
+    await new Promise<void>(done => setImmediate(done));
+    expect(tty.log.stderr).toContain('The site is still finishing the previous answer. Try again in a moment.');
+    expect(api.chats).toHaveLength(1);
+  } finally {
+    release.resolve();
+  }
+  await nextPrompt;
+  await tty.quit();
 });
 
 test('double Ctrl-C uses a two-second window and exits cleanly from an empty prompt', async () => {
@@ -532,6 +804,68 @@ test('redacts errors and stream fields, strips delta controls and handles tools,
   expect(tty.log.stdout).toContain('2 without exact cost');
   await tty.quit();
   expect(tty.log.stderr).toContain('Session: 2 messages · $0.0000 · 2 without exact cost');
+});
+
+test.each([false, true])('a failed stream prints a footer only when usage was found (%s)', async exact => {
+  const api = await setup();
+  api.options.silenceUsage = !exact;
+  api.options.events = api.textEvents.split('\n\n').slice(0, 2).join('\n\n') +
+    '\n\ndata: {"type":"error","errorText":"Synthetic stream failure."}\n\n';
+  const tty = await api.open();
+  await tty.send('first');
+  expect(tty.log.stderr).toContain('kai: Synthetic stream failure.');
+  if (exact) expect(tty.log.stderr).toMatch(/— .*\$0\.0021[^\n]*\n\nkai: Synthetic stream failure\./);
+  else expect(tty.log.stderr).toBe('kai: Synthetic stream failure.\n');
+  expect((await readHistory(api.storage.history))[0]).toMatchObject({
+    ok: false, errorCode: 'API_ERROR', threadId, usage: exact ? { usdMicros: 2134 } : null,
+  });
+  await tty.quit();
+});
+
+test('discovery retries an endpoint refresh after a rejected promise', async () => {
+  const api = await setup();
+  await writeFile(api.storage.endpoints, JSON.stringify({
+    bundle: 'index-fixture.js', discoveredAt: 0, checkedAt: 0, candidates: [], fns,
+  }));
+  let attempts = 0;
+  api.options.hook = url => {
+    if (url.pathname !== '/chat') return;
+    return ++attempts === 1 ? new Response(null, { status: 503 })
+      : new Response('<script type="module" src="/assets/index-fixture.js"></script>');
+  };
+  const http = new Http(new SessionStore(api.storage.session), new AbortController().signal);
+  const discovery = new Discovery(api.storage.endpoints, http);
+  await expect(discovery.endpoints()).rejects.toMatchObject({ code: 'SITE_CHANGED' });
+  await expect(discovery.endpoints()).resolves.toMatchObject({ bundle: 'index-fixture.js', fns });
+  expect(attempts).toBe(2);
+});
+
+test('an empty-account /list is reprobed after the first send so /history works', async () => {
+  const api = await setup();
+  await writeFile(api.storage.endpoints, JSON.stringify({
+    bundle: 'index-fixture.js', discoveredAt: Date.now(), checkedAt: Date.now(),
+    candidates: [fns.threadList, fns.threadSearch, fns.thread, fns.messages],
+    fns: { quota: fns.quota, estimates: fns.estimates, economy: fns.economy, settings: fns.settings },
+  }));
+  const empty = { page: [], isDone: true, continueCursor: '' };
+  api.options.hook = url => {
+    if (url.pathname === '/_serverFn/' + fns.threadList && !api.chats.length) return serverFn(empty);
+    if (url.pathname === '/_serverFn/' + fns.threadSearch) {
+      const payload = url.searchParams.get('payload');
+      const query = payload && (fromJSON(JSON.parse(payload)) as { data: { query?: string } }).data.query;
+      return query ? serverFn(empty) : new Response(null, { status: 400 });
+    }
+  };
+  const tty = await api.open();
+  await tty.send('/list');
+  expect(tty.log.stdout).toContain('No chats yet.');
+  await tty.send('first');
+  expect(tty.log.stderr).toContain('Chat: ' + api.thread.title + ' · ' + threadId);
+  expect(tty.log.stderr).toContain('$0.0021');
+  await tty.send('/history');
+  expect(tty.log.stdout).toContain(renderHistory(api.thread, api.messages, { limit: 10 }).join('\n'));
+  expect(tty.log.stderr).not.toContain('No chats yet; start one first.');
+  await tty.quit();
 });
 
 test('quiet hides warnings while preserving turn errors, tools and footers', async () => {

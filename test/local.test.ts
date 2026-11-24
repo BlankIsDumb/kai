@@ -5,7 +5,7 @@ import { getConfig, loadConfig, preferences, saveConfig, setConfig } from '../sr
 import { KaiError, type ErrorCode } from '../src/errors.js';
 import { paths, writeAtomic } from '../src/paths.js';
 import { inlineFiles, portablePath, pullPath } from '../src/util/files.js';
-import { estimateCost } from '../src/util/history.js';
+import { estimateCost, modelMultiplier } from '../src/util/history.js';
 import { assembleReview, diffPaths, runGit, verdict } from '../src/util/review.js';
 import { takeLock } from '../src/util/lock.js';
 
@@ -108,6 +108,15 @@ test('cheap swapped and failed runs cannot lower the next estimate', () => {
   const cheap = { ...successful, cost: { dailyPct: 0.1, combinedPct: 0.1 } };
   const history = [successful, { ...cheap, swapped: true }, { ...cheap, swapped: false, ok: false }];
   expect(estimateCost(400000, 2, history, 'm')).toEqual({ raw: 2, combinedPct: 10, dailyPct: 80 });
+});
+
+test('chat rows do not displace measured costs or contribute to calibration', () => {
+  const ask = { cmd: 'ask', model: 'm', ok: true, estimatedCombinedPctRaw: 1, cost: { combinedPct: 2, dailyPct: 14 } };
+  const chat = { ...ask, cmd: 'chat', cost: null };
+  const history = [ask, ...Array.from({ length: 10 }, () => chat)];
+  expect(modelMultiplier(history, 'm')).toBe(2);
+  expect(estimateCost(400000, 2, [...history, { ...chat, cost: { combinedPct: 8, dailyPct: 8 } }], 'm'))
+    .toEqual({ raw: 2, combinedPct: 4, dailyPct: 28 });
 });
 
 test.each([

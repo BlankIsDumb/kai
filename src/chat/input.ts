@@ -13,7 +13,9 @@ const pasteEnd = '\x1b[201~';
 const idleMs = 30;
 
 export class InputFilter extends Transform {
-  private readonly decoder = new StringDecoder('utf8');
+  // Node's StringDecoder exposes how many bytes its buffered character still needs.
+  private readonly decoder = new StringDecoder('utf8') as StringDecoder & { readonly lastNeed: number };
+  private pendingUtf8?: { busy: boolean; paste: boolean };
   private readonly pastes = new Map<string, string>();
   private pasteNumber = 0;
   private busy = false;
@@ -24,8 +26,9 @@ export class InputFilter extends Transform {
   private pasted: string[] = [];
   private burst: string[] | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private markerTimer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(private readonly onInterrupt: () => void = () => {}) {
+  constructor(private readonly onInterrupt: () => void = () => {}, private readonly onEof: () => void = () => {}) {
     super();
   }
 
@@ -35,6 +38,7 @@ export class InputFilter extends Transform {
       clearTimeout(this.timer);
       this.burst = undefined;
       this.pasted = [];
+      if (this.pendingMarker && !this.bracketed) this.pendingStartWasBusy = true;
       // An open bracketed paste stays framed until its end marker, even across a turn boundary.
       if (this.bracketed) this.discardPaste = true;
     }
@@ -50,7 +54,7 @@ export class InputFilter extends Transform {
 
   private forwardPaste(text: string) {
     const normalized = text.replace(/\r\n?/g, '\n').replace(/\n$/, '');
-    if (!normalized.includes('\n')) {
+    if (!/[\n\t]/.test(normalized)) {
       // A paste is text, so an embedded control key must not act on readline.
       this.push(normalized.replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
       return;
@@ -70,11 +74,16 @@ export class InputFilter extends Transform {
   private typed(text: string, fallback: boolean) {
     if (!text) return;
     if (this.busy) {
-      for (const key of text) if (key === '\x03') this.onInterrupt();
+      for (const key of text) {
+        if (key === '\x03') this.onInterrupt();
+        else if (key === '\x04') this.onEof();
+      }
       return;
     }
     const lineBreak = fallback && /\r\n?|\n/.exec(text);
-    if (fallback && (this.burst || (lineBreak && lineBreak.index + lineBreak[0].length < text.length))) {
+    // A tab followed by printable text can start a paste burst. A lone or trailing Tab can complete a command.
+    const pastedTab = fallback && /\t[^\x00-\x1f\x7f-\x9f]/.test(text);
+    if (fallback && (this.burst || pastedTab || (lineBreak && lineBreak.index + lineBreak[0].length < text.length))) {
       (this.burst ??= []).push(text);
       clearTimeout(this.timer);
       this.timer = setTimeout(() => this.finishBurst(), idleMs);
@@ -83,7 +92,25 @@ export class InputFilter extends Transform {
     this.push(text);
   }
 
+  private flushMarker() {
+    clearTimeout(this.markerTimer);
+    if (this.bracketed) return;
+    const marker = this.pendingStartWasBusy ? '' : this.pendingMarker;
+    this.pendingMarker = '';
+    this.pendingStartWasBusy = false;
+    this.typed(marker, false);
+  }
+
   private scan(text: string) {
+    if (!text) return;
+    clearTimeout(this.markerTimer);
+    this.scanMarkers(text);
+    if (this.pendingMarker && !this.bracketed && !this.destroyed) {
+      this.markerTimer = setTimeout(() => this.flushMarker(), idleMs);
+    }
+  }
+
+  private scanMarkers(text: string) {
     if (this.pendingStartWasBusy) {
       // Keep recognizing split paste markers across a mode switch, but never forward
       // an escape-sequence prefix typed while busy into the next prompt.
@@ -138,19 +165,41 @@ export class InputFilter extends Transform {
   }
 
   override _transform(chunk: Buffer, _encoding: BufferEncoding, done: TransformCallback) {
-    this.scan(this.decoder.write(chunk));
+    const busy = this.busy;
+    const pending = this.pendingUtf8;
+    let offset = 0;
+    if (pending && pending.busy !== busy) {
+      // Resolve the old character separately. A non-continuation byte starts fresh in the new mode.
+      let previous = '';
+      while (offset < chunk.length && this.decoder.lastNeed) {
+        if ((chunk[offset]! & 0xc0) !== 0x80) {
+          previous += this.decoder.end();
+          break;
+        }
+        previous += this.decoder.write(chunk.subarray(offset, offset + 1));
+        offset++;
+      }
+      if (previous && !pending.busy && !pending.paste) this.push(previous);
+      if (this.decoder.lastNeed) return done();
+    }
+    this.scan(this.decoder.write(offset ? chunk.subarray(offset) : chunk));
+    this.pendingUtf8 = this.decoder.lastNeed ? { busy, paste: this.bracketed || !!this.burst } : undefined;
     done();
   }
 
   override _flush(done: TransformCallback) {
-    this.scan(this.decoder.end());
-    if (!this.bracketed && !this.pendingStartWasBusy) this.typed(this.pendingMarker, false);
+    const pending = this.pendingUtf8;
+    const last = this.decoder.end();
+    if (!pending || pending.busy === this.busy) this.scan(last);
+    else if (!pending.busy && !pending.paste) this.push(last);
+    this.flushMarker();
     this.finishBurst();
     done();
   }
 
   override _destroy(error: Error | null, done: (error: Error | null) => void) {
     clearTimeout(this.timer);
+    clearTimeout(this.markerTimer);
     this.clearPastes();
     done(error);
   }
@@ -170,6 +219,7 @@ export class ChatInput {
   private readonly raw: boolean;
   private readonly continued: string[] = [];
   private interrupt?: () => void;
+  private canExitWhileBusy?: () => boolean;
   private asking = false;
   private closing = false;
   private restored = false;
@@ -177,7 +227,9 @@ export class ChatInput {
 
   constructor(private readonly io: ChatIO, private readonly options: InputOptions) {
     this.raw = io.stdin.isRaw === true;
-    this.filter = new InputFilter(() => this.interrupt?.());
+    this.filter = new InputFilter(() => this.interrupt?.(), () => {
+      if (this.canExitWhileBusy?.()) this.close();
+    });
     this.rl = createInterface({ input: this.filter, output: io.stdout, terminal: true,
       historySize: 200, completer: options.completer, prompt: options.prompt() });
     this.rl.on('SIGINT', () => this.interruptLine());
@@ -230,8 +282,9 @@ export class ChatInput {
     }
   };
 
-  setBusy(busy: boolean, interrupt?: () => void) {
+  setBusy(busy: boolean, interrupt?: () => void, canExitWhileBusy?: () => boolean) {
     this.interrupt = interrupt;
+    this.canExitWhileBusy = canExitWhileBusy;
     this.filter.setBusy(busy);
   }
 
@@ -270,7 +323,7 @@ export class ChatInput {
       this.prompt();
       return;
     }
-    const text = this.filter.expandPastes([...this.continued, line].join('\n')).trim();
+    const text = this.filter.expandPastes([...this.continued, line].join('\n').trim());
     this.continued.length = 0;
     this.filter.clearPastes();
     if (text) this.options.submit(text);

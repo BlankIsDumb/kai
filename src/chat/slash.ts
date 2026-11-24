@@ -37,13 +37,20 @@ export function parseSlash(line: string): SlashInput {
   return { kind: 'command', name: name.toLowerCase(), args };
 }
 
-export function slashCompleter(models: () => string[]): Completer {
+const safeModelId = (id: string, redact: (text: string) => string) =>
+  /^[A-Za-z0-9][A-Za-z0-9._\/:-]{0,127}$/.test(id) && redact(id) === id;
+
+export function chatEstimates(estimates: Estimates, redact: (text: string) => string): Estimates {
+  return Object.fromEntries(Object.entries(estimates).filter(([id]) => safeModelId(id, redact)));
+}
+
+export function slashCompleter(models: () => string[], redact = (text: string) => text): Completer {
   return line => {
     const query = /^\/model[ \t]+(\S*)$/i.exec(line);
     if (query) {
       const partial = query[1]!;
       const prefix = line.slice(0, line.length - partial.length);
-      return [models().filter(id => id.toLowerCase().startsWith(partial.toLowerCase())).sort()
+      return [models().filter(id => id.toLowerCase().startsWith(partial.toLowerCase()) && safeModelId(id, redact)).sort()
         .map(id => prefix + id), line];
     }
     return [line.startsWith('/') ? Object.keys(descriptions).map(name => '/' + name)
@@ -51,9 +58,9 @@ export function slashCompleter(models: () => string[]): Completer {
   };
 }
 
-export function matchModel(text: string, estimates: Estimates, starting = false) {
-  if (Object.hasOwn(estimates, text)) return text;
-  const ids = Object.keys(estimates).sort();
+export function matchModel(text: string, estimates: Estimates, redact: (text: string) => string, starting = false) {
+  if (Object.hasOwn(estimates, text) && safeModelId(text, redact)) return text;
+  const ids = Object.keys(estimates).filter(id => safeModelId(id, redact)).sort();
   const matches = ids.filter(id => id.toLowerCase().includes(text.toLowerCase()));
   if (matches.length === 1) return matches[0]!;
   if (matches.length) throw new KaiError('USAGE', '"' + text + '" matches several models: ' + matches.join(', ') + '.');
@@ -149,10 +156,11 @@ export async function dispatchSlash(
       if (args.length > 1) usage('/model [<id>]');
       if (arg === undefined) {
         say('Model: ' + state.model);
-        render.out(modelList(state.estimates, state.economy, state.model).split('\n').map(text => render.safeLine(text)).join('\n'));
+        const estimates = chatEstimates(state.estimates, render.redact);
+        render.out(modelList(estimates, state.economy, state.model).split('\n').map(text => render.safeLine(text)).join('\n'));
         return;
       }
-      const id = matchModel(arg, state.estimates);
+      const id = matchModel(arg, state.estimates, render.redact);
       const swap = economySwapMessage(state.economy, id);
       if (swap && !allowSwap) throw new KaiError('MODEL_SWAP', swap);
       state.model = id;

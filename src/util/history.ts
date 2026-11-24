@@ -17,12 +17,12 @@ export type HistoryRow = {
   usage: Usage | null; durationSec: number; finishReason: string | null; swapped: boolean; ok: boolean; errorCode?: ErrorCode;
 };
 
-export function exactUsage(messages: Message[], ids: (string | null)[], startedAt: number): Usage | null {
+export function exactUsage(messages: Message[], ids: (string | null)[], startedAt: number, { fallback = true } = {}): Usage | null {
   const assistants = messages.filter(message => message.role === 'assistant').reverse();
   // Prefer the server's start event, then the proposed ID. Timestamps are a fallback for
   // streams that do not provide either ID in saved history.
   const match = ids.filter(id => id !== null).map(id => assistants.find(message => message.messageId === id))
-    .find(message => message !== undefined) ?? assistants.find(message => message.createdAt >= startedAt);
+    .find(message => message !== undefined) ?? (fallback ? assistants.find(message => message.createdAt >= startedAt) : undefined);
   const meta = match?.metadata;
   if (!meta) return null;
   return {
@@ -70,7 +70,8 @@ function positive(value: unknown): value is number {
 type History = Awaited<ReturnType<typeof readHistory>>;
 
 export function modelMultiplier(history: History, model: string) {
-  return median(history.filter(row => row.ok === true && row.swapped !== true && row.model === model).slice(-10).flatMap(row => {
+  const recent = history.filter(row => row.cmd !== 'chat' && row.ok === true && row.swapped !== true && row.model === model).slice(-10);
+  return median(recent.flatMap(row => {
     const actual = readObject(row.cost)?.combinedPct;
     const raw = row.estimatedCombinedPctRaw;
     return positive(actual) && positive(raw) && positive(actual / raw) ? [actual / raw] : [];
@@ -82,7 +83,7 @@ export function estimateCost(chars: number, weeklyPer100k: number, history: Hist
   const combinedPct = raw * (modelMultiplier(history, model) ?? 5);
   const dailyPerCombined = median(history.flatMap(row => {
     const cost = readObject(row.cost);
-    return row.ok === true && row.swapped !== true && positive(cost?.dailyPct) && positive(cost.combinedPct) &&
+    return row.cmd !== 'chat' && row.ok === true && row.swapped !== true && positive(cost?.dailyPct) && positive(cost.combinedPct) &&
         positive(cost.dailyPct / cost.combinedPct) ? [cost.dailyPct / cost.combinedPct] : [];
   })) ?? 6;
   return { raw, combinedPct, dailyPct: combinedPct * dailyPerCombined };

@@ -169,6 +169,10 @@ export class Http {
     finally { signal.removeEventListener('abort', abort); }
   }
 
+  async whenIdle(): Promise<void> {
+    await this.recovery?.catch(() => {});
+  }
+
   async request(path: string, options: RequestOptions = {}): Promise<Response> {
     const { bearer, chat, recover, ...init } = options;
     const url = new URL(path, SITE);

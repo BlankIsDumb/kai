@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { Discovery } from '../api/discovery.js';
 import { SiteData } from '../api/data.js';
 import { Http } from '../api/http.js';
@@ -8,13 +9,14 @@ import { Auth } from '../auth/session.js';
 import { ChatInput, type ChatIO } from '../chat/input.js';
 import { ChatRenderer } from '../chat/render.js';
 import {
-  dispatchSlash, mapHistoryModel, matchModel, newestAssistant, parseSlash, sessionTotals,
+  chatEstimates, dispatchSlash, mapHistoryModel, matchModel, newestAssistant, parseSlash, sessionTotals,
   showHistory, slashCompleter, withoutCost,
 } from '../chat/slash.js';
 import { runTurn, type ChatServices, type ChatState } from '../chat/turn.js';
 import { loadConfig, preferences, validateEffort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import { paths } from '../paths.js';
+import { abortable } from '../util/abortable.js';
 import { ChatReferences, parseChatRef } from '../util/chatref.js';
 import type { AskOptions, SharedOptions } from './request.js';
 
@@ -40,28 +42,38 @@ function validate(options: ChatOptions, io: ChatIO) {
 
 async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptions, signal: AbortSignal) {
   const { render } = deps;
-  const closed = new AbortController();
-  const turnSignal = AbortSignal.any([signal, closed.signal]);
+  const failed = new AbortController();
+  const turnSignal = AbortSignal.any([signal, failed.signal]);
   let pending: Promise<void> | undefined;
+  let closing = false;
 
   const prompt = () => render.style.dim(render.safeLine(state.model) + ' · ' + state.effort +
     (state.web ? ' · web' : '') + (Number.isFinite(state.dailyRemaining) ? ' · ' + Math.round(state.dailyRemaining) + '%' : '') +
     ' ') + render.style.bold('› ');
+  const complete = async (error?: Error) => {
+    closing = true;
+    if (error) failed.abort(error);
+    render.stopSpinner();
+    const active = pending;
+    if (active) {
+      try {
+        await abortable(active, signal);
+      } catch (cause) {
+        if (!signal.aborted) throw cause;
+        // SIGINT has already cancelled the turn. Bound the remaining cleanup wait.
+        const timer = new AbortController();
+        try { await Promise.race([active, delay(2000, undefined, { signal: timer.signal })]); }
+        finally { timer.abort(); }
+      }
+    }
+    if (error) throw error;
+    if (signal.aborted) return;
+    render.diagnostic('Session: ' + sessionTotals(state) + withoutCost(state) +
+      (state.threadId ? ' · continue with: kai chat --select ' + state.threadId : ''));
+  };
   let finish!: (error?: Error) => void;
   const finished = new Promise<void>((resolve, reject) => {
-    finish = error => {
-      if (closed.signal.aborted) return;
-      closed.abort();
-      render.stopSpinner();
-      if (error) reject(error);
-      else {
-        if (!signal.aborted) {
-          render.diagnostic('Session: ' + sessionTotals(state) + withoutCost(state) +
-            (state.threadId ? ' · continue with: kai chat --select ' + state.threadId : ''));
-        }
-        resolve();
-      }
-    };
+    finish = error => { void complete(error).then(resolve, reject); };
   });
 
   const submit = async (line: string) => {
@@ -91,14 +103,13 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   };
 
   const input = new ChatInput(render.io, {
-    prompt, dim: render.style.dim, completer: slashCompleter(() => Object.keys(state.estimates)),
+    prompt, dim: render.style.dim, completer: slashCompleter(() => Object.keys(state.estimates), render.redact),
     close: finish,
     submit: line => {
-      // Exact-usage reads continue after busy mode ends. Keep the next turn behind that accounting.
-      if (pending || turnSignal.aborted) return;
+      if (closing || pending || turnSignal.aborted) return;
       pending = submit(line).then(() => {
         pending = undefined;
-        input.prompt();
+        if (!closing) input.prompt();
       }).catch(error => input.close(error instanceof Error ? error : new Error('Chat input failed.')));
     },
   });
@@ -112,7 +123,6 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
       }
     }
     await finished;
-    await pending;
     signal.throwIfAborted();
     return 0;
   } finally {
@@ -157,15 +167,16 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
       threadId = thread.id;
       last = newestAssistant(messages);
     }
-    const [quota, estimates, economy] = await allSettledOrThrow([data.quota(true), data.estimates(), data.economy()] as const);
+    const [quota, rawEstimates, economy] = await allSettledOrThrow([data.quota(true), data.estimates(), data.economy()] as const);
     signal.throwIfAborted();
+    const estimates = chatEstimates(rawEstimates, redact);
     let model = selected.model;
     if (last.model && options.model === undefined && options.profile === undefined) {
       const mapped = mapHistoryModel(last.model, estimates);
       if (mapped) model = mapped;
       else render.note("(this chat last used " + last.model + "; that model isn't available now, using " + model + ')');
     }
-    model = matchModel(model, estimates, true);
+    model = matchModel(model, estimates, redact, true);
 
     const dailyRemaining = quota.daily.remainingPercent;
     const state: ChatState = {
@@ -176,7 +187,7 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     render.out('kai chat · ' + render.safeLine(model) + ' · effort ' + selected.effort + ' · web ' +
       (selected.web ? 'on' : 'off') + ' · today ' + dailyRemaining.toFixed(1) + '% left' +
       '\n/help for commands · Enter sends · Ctrl-C stops an answer · Ctrl-D exits\n');
-    return await chatLoop(state, { auth, data, threads, refs, storage, render }, options, signal);
+    return await chatLoop(state, { auth, data, discovery, threads, refs, storage, render }, options, signal);
   } catch (cause) {
     const error = failure(cause, signal);
     render.diagnostic('kai: ' + error.message);

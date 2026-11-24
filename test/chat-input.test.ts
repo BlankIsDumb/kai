@@ -83,6 +83,49 @@ test('fallback joins bursts for 30 ms and forwards a later Enter', () => {
   filter.destroy();
 });
 
+test.each(['\x1b', '\x1b[2'])('flushes a partial paste marker %j after 30 ms', prefix => {
+  vi.useFakeTimers();
+  const { filter, chunks } = filterHarness();
+  filter.write(prefix);
+  vi.advanceTimersByTime(29);
+  expect(chunks).toEqual([]);
+  vi.advanceTimersByTime(1);
+  expect(chunks).toEqual([prefix]);
+  vi.advanceTimersByTime(520);
+  filter.write('b');
+  expect(chunks).toEqual([prefix, 'b']);
+  filter.destroy();
+});
+
+test('assigns split UTF-8 characters to the mode where their first byte arrived', () => {
+  const { filter, chunks } = filterHarness();
+  const glyph = Buffer.from('ก');
+  filter.setBusy(true);
+  filter.write(glyph.subarray(0, 1));
+  filter.setBusy(false);
+  filter.write(glyph.subarray(1, 2));
+  filter.write(Buffer.concat([glyph.subarray(2), Buffer.from('next')]));
+  expect(chunks.join('')).toBe('next');
+  filter.write(glyph.subarray(0, 1));
+  filter.setBusy(true);
+  filter.write(Buffer.concat([glyph.subarray(1), Buffer.from('ignored')]));
+  expect(chunks.join('')).toBe('nextก');
+  filter.destroy();
+});
+
+test('keeps pasted tabs behind a placeholder and passes through a typed Tab', () => {
+  vi.useFakeTimers();
+  const { filter, chunks } = filterHarness();
+  filter.write(start + '\tkey\tvalue\t' + end);
+  filter.write('\tvalue\t');
+  vi.advanceTimersByTime(30);
+  filter.write('\t');
+  expect(chunks).toEqual(['[Pasted text #1 +1 lines]', '[Pasted text #2 +1 lines]', '\t']);
+  expect(filter.expandPastes(chunks[0]!)).toBe('\tkey\tvalue\t');
+  expect(filter.expandPastes(chunks[1]!)).toBe('\tvalue\t');
+  filter.destroy();
+});
+
 test('busy mode discards input, incomplete pastes and fallback timers, and intercepts Ctrl-C', () => {
   vi.useFakeTimers();
   const { filter, chunks, interrupt } = filterHarness();

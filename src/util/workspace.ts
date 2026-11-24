@@ -142,13 +142,20 @@ export async function saveWorkspace(
       continue;
     }
     const bytes = await threads.downloadVersion(file.versionId, signal);
-    const ext = extname(path.path);
-    const stem = path.path.slice(0, path.path.length - ext.length);
+    const leaf = path.parts.at(-1)!;
+    const ext = extname(leaf);
+    const stem = leaf.slice(0, leaf.length - ext.length);
     for (let number = 1; ; number++) {
       signal?.throwIfAborted();
       await checkRoot();
-      const name = number === 1 ? path.path : stem + ' (' + number + ')' + ext;
-      const target = pullPath(root, name)!;
+      let target = path;
+      if (number > 1) {
+        const suffix = ' (' + number + ')' + ext;
+        if (suffix.length > 255) throw new KaiError('USAGE', 'The file extension is too long to rename ' + path.path + '.');
+        // The limit is per component. Drop a dangling high surrogate if the cut splits a character.
+        const shortened = stem.slice(0, 255 - suffix.length).replace(/[\uD800-\uDBFF]$/, '');
+        target = pullPath(root, [...path.parts.slice(0, -1), shortened + suffix].join('/'))!;
+      }
       if (!await checkPullPath(root, path, true)) {
         skip(file.path);
         break;

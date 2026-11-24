@@ -165,22 +165,27 @@ async function confirmSecret(path: string, signal: AbortSignal, redact: (text: s
 function reviewAttachments(
   review: Awaited<ReturnType<typeof assembleReview>>, cwd: string, warn: (message: string) => void,
 ) {
-  const required = (name: string, content: string, alternative: string) => {
-    const bytes = Buffer.from(content, 'utf8');
+  const required = (name: string, bytes: Buffer, chars: number) => {
     if (bytes.byteLength > maxUploadBytes) {
       throw new KaiError('USAGE', name + ' is ' + (bytes.byteLength / (1024 * 1024)).toFixed(1) +
-        " MB; the site's limit is 5 MB per file. Try " + alternative + '.');
+        " MB; the site's limit is 5 MB per file. Try --inline.");
     }
-    return prepareAttachment(name, bytes, cwd);
+    return prepareAttachment(name, bytes, cwd, chars);
   };
-  const files = [required('brief.md', review.brief, '--inline'), required('changes.diff.txt', review.diff, '--inline')];
-  for (const { label, content } of review.files) {
-    const bytes = Buffer.from(content, 'utf8');
+  const files = [
+    required('brief.md', review.brief, review.brief.byteLength),
+    required('changes.diff.txt', Buffer.from(review.diff, 'utf8'), review.diff.length),
+  ];
+  for (const { label, source, bytes } of review.files) {
     if (bytes.byteLength > maxUploadBytes) {
       warn('Skipped ' + label + ' (' + (bytes.byteLength / (1024 * 1024)).toFixed(1) + " MB); the site's limit is 5 MB per file.");
       continue;
     }
-    files.push(prepareAttachment(label, bytes, cwd));
+    // Use the byte count as a conservative input estimate without decoding a workspace file.
+    const file = prepareAttachment(label, bytes, cwd, bytes.byteLength);
+    if (file.name === 'brief.md' && source === review.briefSource) continue;
+    if (file.name === 'brief.md' || file.name === 'changes.diff.txt') file.name = 'files/' + file.name;
+    files.push(file);
   }
   return files;
 }
@@ -281,7 +286,8 @@ export async function runRequest(
         const file = await readAttachment(cwd, absolute, signal);
         if (!looksSecret(absolute) || await confirmSecret(basename(absolute), signal, redact)) attachments.push(file);
       }
-      if (attachments.length) prompt += '\nAttached files: ' + attachments.map(file => file.name).join(', ');
+      if (attachments.length) prompt += '\nAttached files (their contents are in this message): ' +
+        attachments.map(file => file.name).join(', ');
       inputGuard(prompt, shared.maxInput, false);
     }
     uniqueAttachments(attachments);

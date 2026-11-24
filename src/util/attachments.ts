@@ -8,7 +8,10 @@ import { binaryFile, portablePath, pullPath } from './files.js';
 import { gitRoot, runGit } from './review.js';
 
 export type Attachment = { path: string; name: string; bytes: Uint8Array; chars: number };
-export type LocalAttachment = { absolute: string; path: string; name: string; size: number; folder?: string; recovered?: true };
+export type LocalAttachment = {
+  absolute: string; path: string; name: string; size: number;
+  folder?: { absolute: string; source: string }; recovered?: true;
+};
 const secretName = /^\.env(\..*)?$|\.pem$|\.key$|^id_(rsa|ed25519|ecdsa|dsa)$|^credentials.*\.json$|\.p12$|\.pfx$|^\.npmrc$|^\.netrc$/i;
 export const looksSecret = (path: string) => secretName.test(basename(path));
 
@@ -32,14 +35,14 @@ function checkSize(path: string, size: number) {
   }
 }
 
-export function prepareAttachment(path: string, bytes: Uint8Array, base: string): Attachment {
+export function prepareAttachment(path: string, bytes: Uint8Array, base: string, textChars?: number): Attachment {
   checkSize(path, bytes.byteLength);
   const text = !binaryFile(path, bytes);
   if (!text && !allowsBinaryUpload(path)) throw new AttachmentRuleError(binaryUploadMessage(path), 'binary');
   const name = uploadName(path, text);
   if (pullPath(base, name)?.path !== name) throw new KaiError('USAGE', 'Unsafe attachment path: ' + name);
   const mime = mimeFor(name);
-  const chars = text ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8').length
+  const chars = text ? textChars ?? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8').length
     : mime.startsWith('image/') || mime === 'application/pdf' ? 4000 : 0;
   return { path, name, bytes, chars };
 }
@@ -52,14 +55,14 @@ export function uniqueAttachments(files: { name: string }[]) {
   }
 }
 
-export async function readAttachment(base: string, absolute: string, signal?: AbortSignal): Promise<Attachment> {
+export async function readAttachment(base: string, absolute: string, signal?: AbortSignal, source = absolute): Promise<Attachment> {
   const path = workspacePath(base, absolute);
   let bytes: Buffer;
   try {
     const stat = await lstat(absolute);
     if (!stat.isFile()) throw new Error();
     checkSize(path, stat.size);
-    bytes = await readFile(absolute, { signal });
+    bytes = await readFile(source, { signal });
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof AttachmentRuleError) throw error;
@@ -97,8 +100,8 @@ export async function expandAttachment(
     if (isMissing(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return;
     throw new KaiError('USAGE', 'Could not read attachment: ' + absolute);
   }
-  const read = async (path: string, folder?: string) => {
-    const file = await readAttachment(base, path, signal);
+  const read = async (path: string, folder?: LocalAttachment['folder'], source = path) => {
+    const file = await readAttachment(base, path, signal, source);
     return { local: { absolute: path, path: file.path, name: file.name, size: file.bytes.byteLength, folder }, file };
   };
   if (stat.isFile()) return [await read(absolute)];
@@ -123,11 +126,12 @@ export async function expandAttachment(
     if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) continue;
     const local = resolve(absolute, rel);
     try {
-      const physical = relative(canonical, await realpath(local));
+      const source = await realpath(local);
+      const physical = relative(canonical, source);
       if (isAbsolute(physical) || physical === '..' || physical.startsWith('..' + sep)) {
         throw new KaiError('USAGE', 'Unsafe tracked attachment path.');
       }
-      files.push(await read(local, absolute));
+      files.push(await read(local, { absolute, source: canonical }, source));
     }
     catch (error) {
       if (!isMissing(error) && (!(error instanceof KaiError) || error.code !== 'USAGE')) throw error;

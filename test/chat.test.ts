@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -19,6 +19,7 @@ import { renderHistory } from '../src/render/history.js';
 import { readListCache } from '../src/util/chatref.js';
 import { readHistory } from '../src/util/history.js';
 import { takeLock } from '../src/util/lock.js';
+import { runGit } from '../src/util/review.js';
 
 vi.mock('node:timers/promises', async original => {
   const timers = await original<typeof import('node:timers/promises')>();
@@ -1092,6 +1093,108 @@ test('asks about secret-like attachments and sends the accepted file only', asyn
   await tty.quit();
 });
 
+test('groups tracked secret files from a folder into a single confirmation', async () => {
+  const api = await setup();
+  const base = api.storage.data;
+  const folder = join(base, 'src');
+  await runGit(base, ['init', '-q']);
+  await mkdir(folder);
+  await writeFile(join(folder, '.env.local'), 'fixture env');
+  await writeFile(join(folder, '.npmrc'), 'fixture npm');
+  await writeFile(join(folder, 'keep.ts'), 'fixture source');
+  await runGit(base, ['add', '-f', '--', 'src']);
+  const uploads: string[] = [];
+  api.options.hook = async (url, init) => {
+    if (url.pathname !== '/api/files/upload') return;
+    uploads.push((await new Response(init.body).formData()).get('fileName') as string);
+    return Response.json({ key: 'fixture-upload' });
+  };
+  const tty = await api.open();
+  await tty.send('/attach src');
+  await tty.send('inspect the folder',
+    'src/.env.local, src/.npmrc look like they may contain secrets. Attach them anyway? [y/N] ');
+  await tty.send('n');
+  expect(tty.log.all.match(/may contain secrets/g)).toHaveLength(1);
+  expect(uploads).toEqual(['src/keep.ts']);
+  await tty.quit();
+});
+
+test('detaches a local path with different casing on a case-insensitive platform', async () => {
+  const api = await setup();
+  const folder = join(api.storage.data, 'src');
+  await mkdir(folder);
+  await writeFile(join(folder, 'a.ts'), 'fixture');
+  const tty = await api.open();
+  await tty.send('/attach src/a.ts');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'darwin' });
+  try {
+    await tty.send('/detach SRC/A.TS');
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+  expect(tty.log.stdout).toContain('Detached: src/a.ts');
+  await tty.send('inspect');
+  expect(api.chats[0]?.message.parts).toEqual([{ type: 'text', text: 'inspect' }]);
+  await tty.quit();
+});
+
+test('skips a staged folder entry when a parent is redirected outside the attached folder', async () => {
+  const api = await setup();
+  const base = api.storage.data;
+  const nested = join(base, 'src', 'nested');
+  const outside = join(base, 'outside');
+  await runGit(base, ['init', '-q']);
+  await mkdir(nested, { recursive: true });
+  await mkdir(outside);
+  await writeFile(join(nested, 'a.ts'), 'tracked');
+  await writeFile(join(outside, 'a.ts'), 'outside');
+  await writeFile(join(base, 'src', 'keep.ts'), 'kept');
+  await runGit(base, ['add', '--', 'src']);
+  const uploads: string[] = [];
+  api.options.hook = async (url, init) => {
+    if (url.pathname !== '/api/files/upload') return;
+    uploads.push((await new Response(init.body).formData()).get('fileName') as string);
+    return Response.json({ key: 'fixture-upload' });
+  };
+  const tty = await api.open();
+  await tty.send('/attach src');
+  expect(tty.log.stdout).toContain('Staged: 2 files');
+  await rename(nested, join(base, 'previous-nested'));
+  await symlink(outside, nested, process.platform === 'win32' ? 'junction' : 'dir');
+  await tty.send('inspect');
+  expect(uploads).toEqual(['src/keep.ts']);
+  expect(tty.log.stderr).toContain('· skipped src/nested/a.ts (it moved outside src)');
+  await tty.quit();
+});
+
+test.each([
+  ['/files', 'workspaceFiles'], ['/pull', 'messages'], ['/list', 'threadList'],
+  ['/select ' + threadId, 'thread'], ['/history', 'thread'], ['/quota', 'quota'], ['/cost', 'quota'],
+] as const)('Ctrl-C cancels %s and returns to the prompt', async (command, kind) => {
+  const api = await setup();
+  const tty = await api.open({ select: threadId });
+  const started = deferred<AbortSignal>();
+  const held = deferred<Response>();
+  api.options.hook = (url, init) => {
+    if (url.pathname !== '/_serverFn/' + fns[kind]) return;
+    started.resolve(init.signal!);
+    return held.promise;
+  };
+  const finished = tty.send(command);
+  const requestSignal = await started.promise;
+  tty.io.stdin.write('\x03');
+  await finished;
+  expect(tty.log.stderr).toContain('(cancelled)\n');
+  expect(requestSignal.aborted).toBe(true);
+  // A response that arrives after cancellation must not render or replace the prompt.
+  held.resolve(serverFn(kind === 'quota' ? api.quota : null));
+  await tty.send('/web on');
+  expect(tty.log.stdout).toContain('Web search: on');
+  expect(tty.log.stderr).not.toContain('kai:');
+  await tty.quit();
+});
+
 test('rejected or interrupted uploads retain staging and leave history untouched', async () => {
   const api = await setup();
   await writeFile(join(api.storage.data, 'retry.txt'), 'retry');
@@ -1156,8 +1259,10 @@ test('lists the last version per written path, caps the note at five, and pulls 
     return new Response(version);
   };
   const tty = await api.open();
+  const from = tty.log.all.length;
   await tty.send('write');
   expect(tty.log.stderr).toContain('· wrote report.md (2.2 KB), a.txt (2.2 KB), b.txt (2.2 KB), c.txt (2.2 KB), d.txt (2.2 KB) and 2 more — /pull to save');
+  expect(tty.log.all.slice(from).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')).toMatch(/— Gemini[^\n]+\n· wrote report\.md[^\n]+\n\n[^\n]*› $/);
   await tty.send('/pull');
   await tty.send('/pull');
   await tty.send('/pull');
@@ -1172,6 +1277,35 @@ test('lists the last version per written path, caps the note at five, and pulls 
   await tty.send('plain answer');
   await tty.send('/pull');
   expect(tty.log.stdout).toContain("The last answer didn't write any files. Use /files to see the workspace.");
+  await tty.quit();
+});
+
+test.each(['stopped', 'failed'] as const)('pull retains the previous write after a %s turn without output', async outcome => {
+  const api = await setup();
+  const tty = await api.open();
+  api.options.events = api.textEvents.replace('data: [DONE]', writesSse([['report.md', 'written']]) + 'data: [DONE]');
+  await tty.send('write');
+  const started = deferred<void>();
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/workspace/file') return new Response(url.searchParams.get('v'));
+    if (url.pathname !== '/api/chat') return;
+    if (outcome === 'failed') return new Response(null, { status: 500 });
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        init.signal!.addEventListener('abort', () => controller.error(init.signal!.reason), { once: true });
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    started.resolve();
+    return response;
+  };
+  const finished = tty.send('no answer');
+  if (outcome === 'stopped') {
+    await started.promise;
+    tty.io.stdin.write('\x03');
+  }
+  await finished;
+  await tty.send('/pull --to output');
+  expect(await readFile(join(api.storage.data, 'output', 'report.md'), 'utf8')).toBe('written');
   await tty.quit();
 });
 
@@ -1230,8 +1364,10 @@ test('saves autopull to fresh config, restores it for the next chat, and uses th
   const next = await api.open();
   await next.send('/autopull');
   expect(next.log.stdout).toContain('Autopull: on');
+  const from = next.log.all.length;
   await next.send('write');
   expect(next.log.stderr).toContain('· saved probe.txt (5 B)');
+  expect(next.log.all.slice(from).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')).toMatch(/— [^\n]+\n· saved probe\.txt \(5 B\)\n\n[^\n]*› $/);
   expect(next.log.stderr).not.toContain('— /pull to save');
   expect(await readFile(join(api.storage.data, 'kai-files', threadId, 'probe.txt'), 'utf8')).toBe('saved');
   await next.quit();

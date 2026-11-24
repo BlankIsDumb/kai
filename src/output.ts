@@ -49,8 +49,11 @@ export class Output {
   event(event: StreamEvent) {
     if (this.options.streamJson && !this.options.json) json(event, this.redact);
     if (this.human && event.type === 'text' && event.delta) {
-      process.stdout.write(this.redact(event.delta));
-      this.needsNewline = !event.delta.endsWith('\n');
+      const delta = this.redact(this.redact(event.delta).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ''));
+      if (delta) {
+        process.stdout.write(delta);
+        this.needsNewline = !delta.endsWith('\n');
+      }
     }
     if (this.options.quiet) return;
     // Keep status lines off the end of a streamed answer line (stdout and stderr share a terminal).

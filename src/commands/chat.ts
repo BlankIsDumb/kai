@@ -10,7 +10,7 @@ import { ChatInput, type ChatIO } from '../chat/input.js';
 import { stagedCount } from '../chat/attachments.js';
 import { ChatRenderer } from '../chat/render.js';
 import {
-  chatEstimates, dispatchSlash, mapHistoryModel, matchModel, newestAssistant, parseSlash, sessionTotals,
+  cancellableCommands, chatEstimates, dispatchSlash, mapHistoryModel, matchModel, newestAssistant, parseSlash, sessionTotals,
   showHistory, slashCompleter, withoutCost,
 } from '../chat/slash.js';
 import { resolvePendingUsage, runTurn, type ChatServices, type ChatState } from '../chat/turn.js';
@@ -81,11 +81,18 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   });
 
   const submit = async (line: string) => {
+    let command: AbortController | undefined;
     try {
       const parsed = parseSlash(line);
       if (parsed.kind === 'command') {
-        input.setBusy(true);
-        if ((await dispatchSlash(parsed, line, state, deps, !!options.allowSwap, turnSignal)) === 'exit') input.close();
+        let commandSignal = turnSignal;
+        if (cancellableCommands.has(parsed.name)) {
+          const controller = new AbortController();
+          command = controller;
+          commandSignal = AbortSignal.any([turnSignal, controller.signal]);
+          input.setBusy(true, () => controller.abort());
+        } else input.setBusy(true);
+        if ((await dispatchSlash(parsed, line, state, deps, !!options.allowSwap, commandSignal)) === 'exit') input.close();
       } else {
         await runTurn(state, parsed.text, {
           ...deps, input, signal: turnSignal, maxInput: 600_000, lockWait: options.lockWait ?? 600,
@@ -93,7 +100,8 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
         });
       }
     } catch (cause) {
-      if (!turnSignal.aborted) {
+      if (command?.signal.aborted && !turnSignal.aborted) render.note('(cancelled)');
+      else if (!turnSignal.aborted) {
         const error = failure(cause);
         render.diagnostic('kai: ' + error.message);
         if (error.code === 'AUTH_REQUIRED' || error.code === 'AUTH_BAD_CREDENTIALS') {

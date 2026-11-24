@@ -14,8 +14,8 @@ const userAgent = `kai-cli/${version} (node ${process.version}; ${process.platfo
 export class Http {
   private secrets = new Set<string>();
   private responseSignals = new WeakMap<Response, AbortSignal>();
-  recover?: (signal: AbortSignal, refreshToken: boolean) => Promise<void>;
-  private recovery?: Promise<void>;
+  recover?: (signal: AbortSignal, refreshToken: boolean, allowPassword: boolean) => Promise<void>;
+  private recovery?: { pending: Promise<void>; allowPassword: boolean };
   private generation = 0;
 
   constructor(
@@ -149,30 +149,39 @@ export class Http {
     }
   }
 
-  async recoverSession(signal = this.runSignal, refreshToken = true) {
+  async recoverSession(signal = this.runSignal, refreshToken = true, allowPassword = true): Promise<void> {
     const recover = this.recover;
     if (!recover) throw authRequired();
     if (signal.aborted || this.runSignal.aborted) throw this.network(signal);
     // The shortest request deadline only limits that caller's wait. Recovery belongs to the command.
     if (!this.recovery) {
       const recoverySignal = AbortSignal.any([this.runSignal, AbortSignal.timeout(60_000)]);
-      this.recovery = Promise.resolve().then(() => recover(recoverySignal, refreshToken)).then(() => {
+      const pending = Promise.resolve().then(() => recover(recoverySignal, refreshToken, allowPassword)).then(() => {
         this.generation++;
       }).finally(() => {
         this.recovery = undefined;
       });
+      this.recovery = { pending, allowPassword };
     }
+    const recovery = this.recovery;
     let abort!: () => void;
     const canceled = new Promise<never>((_resolve, reject) => {
       abort = () => reject(this.network(signal));
       signal.addEventListener('abort', abort, { once: true });
     });
-    try { await Promise.race([this.recovery, canceled]); }
+    try { await Promise.race([recovery.pending, canceled]); }
+    catch (error) {
+      // A normal request may still recover if a cookie-only probe couldn't sign in.
+      if (allowPassword && !recovery.allowPassword && !signal.aborted && !this.runSignal.aborted) {
+        return this.recoverSession(signal, refreshToken, allowPassword);
+      }
+      throw error;
+    }
     finally { signal.removeEventListener('abort', abort); }
   }
 
   async whenIdle(): Promise<void> {
-    await this.recovery?.catch(() => {});
+    await this.recovery?.pending.catch(() => {});
   }
 
   async request(path: string, options: RequestOptions = {}): Promise<Response> {

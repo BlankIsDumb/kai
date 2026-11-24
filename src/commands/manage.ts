@@ -6,7 +6,7 @@ import { Discovery, getCachedEndpoints } from '../api/discovery.js';
 import { availableBrowserChannels, clearBrowserCookies } from '../auth/login-browser.js';
 import { keychain, rejectedCredentials, rejectionTime } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
-import { defaults, getConfig, loadConfig, saveConfig, setConfig, updateConfig } from '../config.js';
+import { defaults, getConfig, loadConfig, setConfig, updateConfig } from '../config.js';
 import { allSettledOrThrow, KaiError } from '../errors.js';
 import { json, Output, type OutputOptions } from '../output.js';
 import { isMissing, paths } from '../paths.js';
@@ -81,8 +81,8 @@ export async function manageCommand(
         saved = true;
       } catch { warn('The OS keychain is unavailable. Credentials were not saved.'); }
       if (saved) {
-        config.auth.username = creds.username;
-        await saveConfig(storage.configFile, config);
+        const { username } = creds;
+        await updateConfig(storage.configFile, current => { current.auth.username = username; });
       }
     }
     if (options.json) json({ signedIn: true, ...session });
@@ -112,8 +112,9 @@ export async function manageCommand(
         } catch {
           throw new KaiError('AUTH_FAILED', 'The OS keychain is unavailable. The saved credential could not be removed.');
         }
-        config.auth.username = null;
-        await saveConfig(storage.configFile, config);
+        await updateConfig(storage.configFile, current => {
+          if (current.auth.username === config.auth.username) current.auth.username = null;
+        });
       }
       if (error) throw error;
     } finally {

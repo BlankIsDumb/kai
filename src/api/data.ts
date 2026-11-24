@@ -25,18 +25,18 @@ export class SiteData {
 
   constructor(private readonly discovery: Discovery) {}
 
-  private get(kind: Kind, fresh = false) {
+  private get(kind: Kind, fresh = false, signal?: AbortSignal) {
     const existing = this.cache.get(kind);
     if (!fresh && existing && existing.expires > Date.now()) return existing.value;
-    const value = this.discovery.call(kind);
+    const value = this.discovery.call(kind, undefined, signal);
     const entry = { expires: Date.now() + 60_000, value };
     this.cache.set(kind, entry);
     void value.catch(() => { if (this.cache.get(kind) === entry) this.cache.delete(kind); });
     return value;
   }
 
-  async quota(fresh = false): Promise<Quota> {
-    const result = readObject(await this.get('quota', fresh));
+  async quota(fresh = false, signal?: AbortSignal): Promise<Quota> {
+    const result = readObject(await this.get('quota', fresh, signal));
     return { daily: bucket(result?.daily), weekly: bucket(result?.weekly), combined: bucket(result?.combined) };
   }
 
@@ -53,8 +53,8 @@ export class SiteData {
     }));
   }
 
-  async economy(): Promise<Economy | undefined> {
-    const value = await this.get('economy');
+  async economy(signal?: AbortSignal): Promise<Economy | undefined> {
+    const value = await this.get('economy', false, signal);
     if (value === undefined) return;
     const data = readObject(value);
     if (typeof data?.enabled !== 'boolean' || !Array.isArray(data.allowedModelIds) ||
@@ -66,4 +66,3 @@ export class SiteData {
       ...(typeof data.title === 'string' ? { title: data.title } : {}) };
   }
 }
-

@@ -11,7 +11,7 @@ import { emptyResult, Output } from '../src/output.js';
 import { paths } from '../src/paths.js';
 import { inlineFiles, portablePath } from '../src/util/files.js';
 import { takeLock } from '../src/util/lock.js';
-import { assembleReview, inlineReview } from '../src/util/review.js';
+import { runGit } from '../src/util/review.js';
 
 vi.mock('node:timers/promises', async importOriginal => ({
   ...await importOriginal<typeof import('node:timers/promises')>(),
@@ -66,7 +66,7 @@ async function setup(events: string, economyEnabled = false, messagesStatus = 20
 
   const chats: unknown[] = [];
   const downloads: string[] = [];
-  const uploads: { name: string; filename: string; content: string; mimeType: string }[] = [];
+  const uploads: { name: string; filename: string; content: string; bytes: Buffer; mimeType: string }[] = [];
   let quotaCalls = 0;
   const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = new URL(String(input));
@@ -75,7 +75,8 @@ async function setup(events: string, economyEnabled = false, messagesStatus = 20
       const form = await new Response(init?.body).formData();
       const file = form.get('file') as File;
       const name = form.get('fileName') as string;
-      uploads.push({ name, filename: file.name, content: await file.text(), mimeType: file.type });
+      const bytes = Buffer.from(await file.arrayBuffer());
+      uploads.push({ name, filename: file.name, content: bytes.toString('utf8'), bytes, mimeType: file.type });
       return Response.json({ key: 'fixture-key-' + uploads.length });
     }
     if (url.pathname === '/api/chat') {
@@ -115,7 +116,7 @@ async function capture(fn: () => Promise<number>, machine = true) {
   try {
     const exit = await fn();
     const events = machine ? stdout.join('').trim().split('\n').map(line => JSON.parse(line)) : [];
-    return { exit, events, stderr };
+    return { exit, events, stderr, stdout: stdout.join('') };
   } finally {
     out.mockRestore();
     err.mockRestore();
@@ -125,6 +126,16 @@ async function capture(fn: () => Promise<number>, machine = true) {
 const signal = () => new AbortController().signal;
 const sse = (...events: unknown[]) => events.map(value =>
   'data: ' + (value === '[DONE]' ? value : JSON.stringify(value)) + '\n\n').join('');
+
+async function reviewRepo(home: string) {
+  const repo = join(home, 'repo');
+  await mkdir(repo);
+  await runGit(repo, ['init', '-q']);
+  await runGit(repo, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '--allow-empty', '-qm', 'base']);
+  vi.spyOn(process, 'cwd').mockReturnValue(repo);
+  return repo;
+}
 
 test('streams a truncated ask, pulls the last safe version and records only request metadata', async () => {
   const input = (toolCallId: string, name: string) =>
@@ -474,7 +485,7 @@ test('ask uploads --file attachments with the manifest line and returns NDJSON m
   expect(chats[0]).toMatchObject({ message: { parts: [
     { type: 'file', data: 'fixture-key-1', mimeType: 'text/plain', filename: label + '.txt' },
     { type: 'file', data: 'fixture-key-2', mimeType: 'image/png', filename: picture },
-    { type: 'text', text: 'review it\nAttached files: ' + label + '.txt, ' + picture },
+    { type: 'text', text: 'review it\nAttached files (their contents are in this message): ' + label + '.txt, ' + picture },
   ] } });
   expect(response.events.at(-1)).toMatchObject({ type: 'result', attachments: [
     { path: label, uploadedAs: label + '.txt', bytes: 16 }, { path: picture, uploadedAs: picture, bytes: 2 },
@@ -517,7 +528,7 @@ test.each([false, true])('review workspace prompt and uploads honor --diff-only 
     '- brief.md: the requirements (read it first)',
     '- changes.diff.txt: the patch under review',
     ...(diffOnly ? [] : ['- ' + label + ': full file']),
-    'Read the brief and the diff, then read whichever full files you need to check the changes. Do not edit any file.',
+    'These files are attached to this message, so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
   ].join('\n');
   expect(parts.at(-1)?.text).toContain('\n\n' + tail);
   expect(parts.at(-1)?.text).not.toContain('Requirement fixture');
@@ -527,21 +538,95 @@ test.each([false, true])('review workspace prompt and uploads honor --diff-only 
 test.each([false, true])('review --inline preserves the legacy prompt and respects --diff-only (%s)', async diffOnly => {
   const { storage, chats, uploads } = await setup(sse({ type: 'text-delta', id: 't', delta: 'VERDICT: PASS' },
     { type: 'finish', finishReason: 'stop' }, '[DONE]'));
-  const brief = join(storage.data, 'brief.md');
-  const diff = join(storage.data, 'patch.diff');
-  const source = join(storage.data, 'Foo.cs');
+  const repo = await reviewRepo(storage.data);
+  const brief = join(repo, 'brief.md');
+  const diff = join(repo, 'patch.diff');
+  const source = join(repo, 'Foo.cs');
   await writeFile(brief, 'requirement\r\n');
   await writeFile(diff, 'patch\r\n');
   await writeFile(source, 'context\r\n');
-  const label = portablePath(relative(process.cwd(), source));
   const options: ReviewOptions = { ...ask, brief, diff, base: 'HEAD', include: [source], inline: true, diffOnly, failOn: 'fail' };
   const result = await capture(() => runRequest(shared, options, [], signal(), options));
-  const prompt = inlineReview(await assembleReview(options));
-  expect(prompt).toContain('\n\n# BRIEF\nrequirement\r\n\n\n# DIFF\npatch\r\n\n\n# FULL FILES\n' +
-    (diffOnly ? '' : '<file path="' + label + '">\ncontext\r\n\n</file>'));
+  const prompt = [
+    'You are a strict code reviewer validating a change against its brief. You cannot run code. You are given',
+    'the BRIEF, the DIFF, and the FULL CURRENT CONTENT of the changed files (use the full files to check context',
+    'before claiming a bug: a symbol defined outside the diff hunk is not missing).',
+    '',
+    'Check, item by item, whether the change implements every requirement in the brief, and look for real bugs',
+    '(logic, timing/threading, null handling, missed cases, settings not wired up, resource leaks).',
+    '',
+    'Output format (Markdown):',
+    'VERDICT: PASS | PASS WITH ISSUES | FAIL',
+    '## REQUIREMENTS',
+    'one line per brief requirement: met / partial / missing, with file:line evidence',
+    '## BUGS',
+    'numbered; severity high/med/low; file:line; a concrete failure scenario',
+    '## NITS',
+    'short list',
+    'Be specific. Do not pad. If you are unsure whether something is a bug, say what to check instead of asserting.',
+    '',
+    '# BRIEF',
+    'requirement\r\n',
+    '',
+    '# DIFF',
+    'patch\r\n',
+    '',
+    '# FULL FILES',
+    diffOnly ? '' : '<file path="Foo.cs">\ncontext\r\n\n</file>',
+  ].join('\n');
   expect(chats[0]).toMatchObject({ message: { parts: [{ type: 'text', text: prompt }] } });
-  expect(result.events[0]).toMatchObject({ ok: true, files: diffOnly ? [] : [label] });
+  expect(result.events[0]).toMatchObject({ ok: true, files: diffOnly ? [] : ['Foo.cs'] });
   expect(uploads).toEqual([]);
+});
+
+test.each(['same source', 'different source'])('workspace review handles reserved attachment names (%s)', async scenario => {
+  const { storage, chats, uploads } = await setup(sse({ type: 'text-delta', id: 't', delta: 'VERDICT: PASS' }, '[DONE]'));
+  const repo = await reviewRepo(storage.data);
+  const brief = join(scenario === 'same source' ? repo : storage.data, 'brief.md');
+  await writeFile(brief, 'The requirements\n');
+  if (scenario === 'different source') await writeFile(join(repo, 'brief.md'), 'Unrelated full file\n');
+  await writeFile(join(repo, 'changes.diff'), 'The changed diff file\n');
+  const options: ReviewOptions = { ...ask, brief, base: 'HEAD', failOn: 'fail' };
+  const result = await capture(() => runRequest(shared, options, [], signal(), options));
+  expect(result.exit).toBe(0);
+  const names = ['brief.md', 'changes.diff.txt', ...(scenario === 'same source' ? [] : ['files/brief.md']),
+    'files/changes.diff.txt'];
+  expect(uploads.map(file => file.name)).toEqual(names);
+  expect(uploads[0]?.content).toBe('The requirements\n');
+  expect(uploads.at(-1)?.content).toBe('The changed diff file\n');
+  if (scenario === 'different source') expect(uploads[2]?.content).toBe('Unrelated full file\n');
+  const parts = (chats[0] as { message: { parts: { filename?: string; text?: string }[] } }).message.parts;
+  expect(parts.slice(0, -1).map(part => part.filename)).toEqual(names);
+  expect(parts.at(-1)?.text?.match(/^- .*: full file$/gm)).toEqual(names.slice(2).map(name => '- ' + name + ': full file'));
+  expect(result.events[0]).toMatchObject({ files: names });
+});
+
+test('workspace review uploads original non-UTF-8 bytes and checks their original length', async () => {
+  const { storage, uploads } = await setup(sse({ type: 'text-delta', id: 't', delta: 'VERDICT: PASS' }, '[DONE]'));
+  const brief = join(storage.data, 'brief.md');
+  const diff = join(storage.data, 'patch.diff');
+  const source = join(storage.data, 'latin1.txt');
+  const bytes = Buffer.alloc(2 * 1024 * 1024, 0xe9);
+  await writeFile(brief, 'requirement');
+  await writeFile(diff, 'patch');
+  await writeFile(source, bytes);
+  const options: ReviewOptions = { ...ask, brief, diff, base: 'HEAD', include: [source], failOn: 'fail' };
+  const result = await capture(() => runRequest({ ...shared, force: true }, options, [], signal(), options));
+  expect(result.exit).toBe(0);
+  expect(uploads).toHaveLength(3);
+  expect(uploads[2]?.bytes.equals(bytes)).toBe(true);
+});
+
+test('only human streamed answers strip terminal controls', async () => {
+  const delta = 'answer\x00\x08\tA\r\x0b\x1b[B\x1f\x7f\x9b\nlast';
+  await setup(sse({ type: 'text-delta', id: 't', delta }, { type: 'text-delta', id: 't', delta: '\x1b' }, '[DONE]'));
+  const run = (options: SharedOptions) => runRequest(options, ask, ['question'], signal());
+  const human = await capture(() => run({ ...shared, json: false, lock: false }), false);
+  expect(human.stdout).toBe('answer\tA[B\nlast\n');
+  const json = await capture(() => run({ ...shared, lock: false }));
+  expect(json.events[0]).toMatchObject({ text: delta + '\x1b' });
+  const ndjson = await capture(() => run({ ...shared, json: false, streamJson: true, lock: false }));
+  expect(ndjson.events.filter(event => event.type === 'text').map(event => event.delta)).toEqual([delta, '\x1b']);
 });
 
 test('workspace reviews skip oversize changed files and reject an oversize mandatory file before upload', async () => {

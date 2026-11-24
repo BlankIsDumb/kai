@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { authRequired, KaiError, readObject } from '../errors.js';
 import { isMissing, writeAtomic } from '../paths.js';
 import { SITE } from '../auth/cookies.js';
+import { abortable } from '../util/abortable.js';
 import { Http } from './http.js';
 import { decodeServerFn, encodePayload } from './seroval.js';
 
@@ -281,17 +282,21 @@ export class Discovery {
     return repair;
   }
 
-  private async argumentProbe(id: string, args: unknown, failed: () => void, signal?: AbortSignal) {
+  private async argumentProbe(id: string, args: unknown, failed: (error: KaiError) => void, signal?: AbortSignal) {
     signal?.throwIfAborted();
     try {
       const timeout = AbortSignal.timeout(10_000);
       const response = await this.serverFn(id, args, signal ? AbortSignal.any([signal, timeout]) : timeout, false);
-      if (response.status === 401 || response.status === 403) failed();
+      if (response.status === 401 || response.status === 403) {
+        failed(response.status === 401 ? authRequired() : new KaiError('API_ERROR', 'Server function failed (HTTP 403).'));
+        await response.body?.cancel();
+        return;
+      }
       return await this.readResult(response);
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof KaiError && error.code === 'INTERRUPTED') throw error;
-      if (error instanceof KaiError && error.code === 'NETWORK') failed();
+      if (error instanceof KaiError && error.code === 'NETWORK') failed(error);
       // A wrong argument, missing permission or failed probe cannot identify this candidate.
       return undefined;
     }
@@ -408,27 +413,76 @@ export class Discovery {
     throw new KaiError('SITE_CHANGED', 'Server function not found: ' + kind + '.');
   }
 
-  async findWorkspaceFn(hintThreadIds: string[], signal?: AbortSignal): Promise<string | null> {
-    const options = { recover: false };
-    let cache = await this.endpoints(false, options);
-    if (!cache.candidates) cache = await this.repair(cache, options);
-    // If general thread discovery is in flight, let its cache write settle first.
-    await this.threadProbes.get(cache);
-    if (cache.fns.workspaceFiles) return cache.fns.workspaceFiles;
-    const known = new Set(Object.values(cache.fns));
-    const ids = (cache.candidates ?? []).filter(id => !known.has(id));
-    for (const threadId of new Set(hintThreadIds)) {
-      for (const id of ids) {
-        const result = await this.argumentProbe(id, { threadId }, () => {}, signal);
-        if (!probeWorkspace(result)) continue;
-        const updated = { ...cache, fns: { ...cache.fns, workspaceFiles: id } };
-        if (await this.cache === cache) await writeAtomic(this.path, JSON.stringify(updated));
-        cache.fns = updated.fns;
-        return id;
+  async findWorkspaceFn(
+    hintThreadIds: string[], signal?: AbortSignal, moreHints?: (signal: AbortSignal) => Promise<string[]>,
+  ): Promise<string | null> {
+    const deadline = AbortSignal.timeout(20_000);
+    const probeSignal = this.http.signal(signal ? AbortSignal.any([signal, deadline]) : deadline);
+    const find = async () => {
+      const options = { recover: false };
+      const getCache = async () => {
+        probeSignal.throwIfAborted();
+        let cache = await this.endpoints(false, options);
+        if (!cache.candidates) {
+          probeSignal.throwIfAborted();
+          cache = await this.repair(cache, options);
+        }
+        // If general thread discovery is in flight, let its cache write settle first.
+        await this.threadProbes.get(cache);
+        probeSignal.throwIfAborted();
+        return cache;
+      };
+      let cache = await getCache();
+      if (cache.fns.workspaceFiles) return cache.fns.workspaceFiles;
+      const failed: { id: string; threadId: string; error: KaiError }[] = [];
+      const probe = async (id: string, threadId: string) => {
+        const result = await this.argumentProbe(id, { threadId }, error => failed.push({ id, threadId, error }), probeSignal);
+        return probeWorkspace(result) ? id : undefined;
+      };
+      const tried = new Set<string>();
+      const probeHints = async (hints: string[]) => {
+        const known = new Set(Object.values(cache.fns));
+        const ids = (cache.candidates ?? []).filter(id => !known.has(id));
+        for (const threadId of hints) {
+          if (tried.has(threadId)) continue;
+          tried.add(threadId);
+          for (const id of ids) if (await probe(id, threadId)) return id;
+        }
+      };
+      let recovered = false;
+      const retryFailures = async () => {
+        if (recovered || !failed.some(({ error }) => error.code === 'AUTH_REQUIRED')) return;
+        recovered = true;
+        await this.http.recoverSession(probeSignal, false, false);
+        // Only repeat calls whose result wasn't usable. A successful empty probe needs no retry.
+        for (const { id, threadId } of failed.splice(0)) if (await probe(id, threadId)) return id;
+      };
+      let id = await probeHints(hintThreadIds) ?? await retryFailures();
+      if (!id && moreHints) {
+        probeSignal.throwIfAborted();
+        const hints = await moreHints(probeSignal);
+        cache = await getCache();
+        if (cache.fns.workspaceFiles) return cache.fns.workspaceFiles;
+        id = await probeHints(hints) ?? await retryFailures();
       }
+      if (!id) {
+        if (failed.length) throw failed.at(-1)!.error;
+        // A successful empty result cannot identify this function.
+        return null;
+      }
+      const current = await this.cache;
+      probeSignal.throwIfAborted();
+      const updated = { ...cache, fns: { ...cache.fns, workspaceFiles: id } };
+      if (current === cache) await writeAtomic(this.path, JSON.stringify(updated));
+      cache.fns = updated.fns;
+      return id;
+    };
+    try {
+      return await abortable(find(), probeSignal);
+    } catch (error) {
+      if (deadline.aborted && !signal?.aborted) throw this.http.network(probeSignal);
+      throw error;
     }
-    // An empty result cannot identify this function. Try again when another chat may have files.
-    return null;
   }
 
   async callThread<T>(
@@ -436,11 +490,13 @@ export class Discovery {
     workspaceHint?: () => Promise<string | null>,
   ): Promise<T> {
     const options = { recover: false };
-    let initial = await this.endpoints(false, options);
-    if (!initial.candidates) initial = await this.repair(initial, options);
-    const endpoint = (cache: Cache) => workspaceHint
+    const wait = <U>(promise: Promise<U>) => signal ? abortable(promise, signal) : promise;
+    signal?.throwIfAborted();
+    let initial = await wait(this.endpoints(false, options));
+    if (!initial.candidates) initial = await wait(this.repair(initial, options));
+    const endpoint = async (cache: Cache) => workspaceHint
       ? cache.fns.workspaceFiles ?? workspaceHint() : this.threadEndpoint(cache, kind);
-    const id = await endpoint(initial);
+    const id = await wait(endpoint(initial));
     const call = async (id: string | null) => {
       signal?.throwIfAborted();
       const value = id === null ? (kind === 'workspaceFiles' ? [] : { page: [], isDone: true, continueCursor: '' })
@@ -453,24 +509,31 @@ export class Discovery {
     } catch (error) {
       signal?.throwIfAborted();
       if (!(error instanceof KaiError) || error.code !== 'SITE_CHANGED') throw error;
-      return call(await endpoint(await this.repair(initial, options)));
+      const repaired = await wait(this.repair(initial, options));
+      return call(await wait(endpoint(repaired)));
     }
   }
 
-  async call(kind: Kind, args?: unknown): Promise<unknown> {
-    const initial = await this.endpoints();
+  async call(kind: Kind, args?: unknown, signal?: AbortSignal): Promise<unknown> {
+    const wait = <T>(promise: Promise<T>) => signal ? abortable(promise, signal) : promise;
+    signal?.throwIfAborted();
+    const initial = await wait(this.endpoints());
     const call = async (cache: Cache) => {
       const id = cache.fns[kind];
       if (!id) return undefined;
-      const result = await this.readResult(await this.serverFn(id, args));
+      signal?.throwIfAborted();
+      const response = await this.serverFn(id, args, signal ? this.http.shortSignal(signal) : undefined);
+      const result = await this.readResult(response);
       if (classify(result) !== kind) throw new KaiError('SITE_CHANGED', 'Unexpected result for ' + kind + '.');
       return result;
     };
     try {
-      return await call(initial);
+      return await wait(call(initial));
     } catch (error) {
+      signal?.throwIfAborted();
       if (!(error instanceof KaiError) || error.code !== 'SITE_CHANGED') throw error;
-      return call(await this.repair(initial));
+      const repaired = await wait(this.repair(initial));
+      return wait(call(repaired));
     }
   }
 }

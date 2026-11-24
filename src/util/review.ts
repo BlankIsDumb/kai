@@ -43,7 +43,7 @@ export async function gitRoot(cwd: string, signal?: AbortSignal, git = runGit) {
 async function readInput(path: string, label: string) {
   try {
     if (!(await lstat(path)).isFile()) throw new Error();
-    return await readFile(path, 'utf8');
+    return await readFile(path);
   } catch {
     throw new KaiError('USAGE', 'Could not read the ' + label + ' file.');
   }
@@ -155,7 +155,9 @@ function outside(root: string, path: string) {
 }
 
 export async function assembleReview(options: ReviewInput & { inline?: boolean }, cwd = process.cwd(), signal?: AbortSignal) {
-  const brief = await readInput(resolve(cwd, options.brief), 'brief');
+  const briefPath = resolve(cwd, options.brief);
+  const brief = await readInput(briefPath, 'brief');
+  const briefSource = options.inline ? briefPath : await realpath(briefPath);
   const root = await gitRoot(cwd, signal);
   if (!root && !options.diff) throw new KaiError('USAGE', 'Run review inside a Git work tree or use --diff.');
   const fileRoot = await realpath(root ?? cwd);
@@ -163,7 +165,7 @@ export async function assembleReview(options: ReviewInput & { inline?: boolean }
   let changed: string[] = [];
 
   if (options.diff) {
-    diff = await readInput(resolve(cwd, options.diff), 'diff');
+    diff = (await readInput(resolve(cwd, options.diff), 'diff')).toString('utf8');
     if (!options.diffOnly) changed = diffPaths(diff);
   } else {
     if (!options.base.trim() || options.base.startsWith('-')) throw new KaiError('USAGE', 'Invalid Git base.');
@@ -184,7 +186,7 @@ export async function assembleReview(options: ReviewInput & { inline?: boolean }
     }
   }
 
-  const files: { label: string; content: string }[] = [];
+  const files: { label: string; source: string; bytes: Buffer }[] = [];
   if (!options.diffOnly) {
     const explicit = new Set((options.include ?? []).map(path => resolve(cwd, path)));
     const paths = new Set([...changed.map(path => resolve(fileRoot, path)), ...explicit]);
@@ -196,33 +198,34 @@ export async function assembleReview(options: ReviewInput & { inline?: boolean }
       const label = portablePath(options.inline && included
         ? (outside(cwd, path) ? path : relative(cwd, path))
         : (outside(fileRoot, path) ? basename(path) : relative(fileRoot, path)));
-      let content: Buffer;
+      let bytes: Buffer;
+      let source: string;
       try {
-        if (included) {
-          if (!(await stat(path)).isFile()) continue;
-        } else if (!(await lstat(path)).isFile() || outside(fileRoot, await realpath(path))) continue;
-        content = await readFile(path);
+        if (!(await (included ? stat(path) : lstat(path))).isFile()) continue;
+        source = await realpath(path);
+        if (!included && outside(fileRoot, source)) continue;
+        bytes = await readFile(source);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !included) continue;
         throw new KaiError('USAGE', 'Could not read review file: ' + label);
       }
-      if (binaryFile(path, content)) continue;
-      files.push({ label, content: content.toString('utf8') });
+      if (binaryFile(path, bytes)) continue;
+      files.push({ label, source, bytes });
     }
   }
 
-  return { brief, diff, files };
+  return { brief, briefSource, diff, files };
 }
 
 export function inlineReview({ brief, diff, files }: Awaited<ReturnType<typeof assembleReview>>) {
-  const full = files.map(({ label, content }) => fileBlock(label, content));
-  return instructions + '\n\n# BRIEF\n' + brief + '\n\n# DIFF\n' + diff + '\n\n# FULL FILES\n' + full.join('\n\n');
+  const full = files.map(({ label, bytes }) => fileBlock(label, bytes.toString('utf8')));
+  return instructions + '\n\n# BRIEF\n' + brief.toString('utf8') + '\n\n# DIFF\n' + diff + '\n\n# FULL FILES\n' + full.join('\n\n');
 }
 
 export function workspaceReview(paths: string[]) {
   return [instructions, '', 'The review material is in your workspace:',
     '- brief.md: the requirements (read it first)', '- changes.diff.txt: the patch under review',
     ...paths.map(path => '- ' + path + ': full file'),
-    'Read the brief and the diff, then read whichever full files you need to check the changes. Do not edit any file.',
+    'These files are attached to this message, so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
   ].join('\n');
 }

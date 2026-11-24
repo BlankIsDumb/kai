@@ -25,8 +25,8 @@ export class Auth {
   ) {
     this.store = new SessionStore(paths.session, warn, paths.lock);
     this.http = new Http(this.store, signal, fetcher);
-    this.http.recover = async (requestSignal, refreshToken) => {
-      await this.relogin(requestSignal);
+    this.http.recover = async (requestSignal, refreshToken, allowPassword) => {
+      await this.relogin(requestSignal, this.allowPassword && allowPassword);
       if (refreshToken && this.allowPassword) await this.refreshToken(requestSignal, false);
     };
   }
@@ -96,7 +96,7 @@ export class Auth {
     return getSession(this.http, this.signal, true);
   }
 
-  private async relogin(signal: AbortSignal) {
+  private async relogin(signal: AbortSignal, allowPassword = this.allowPassword) {
     try {
       let session: SiteSession | null = null;
       let cookieError: KaiError | undefined;
@@ -110,7 +110,7 @@ export class Auth {
       }
       let used = false;
       if (!session) {
-        if (!this.allowPassword) throw cookieError ?? authRequired();
+        if (!allowPassword) throw cookieError ?? authRequired();
         await this.checkRejectedCredentials();
         if (this.submittedPassword) throw authRequired();
         const credentials = await this.credentials();

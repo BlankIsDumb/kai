@@ -66,7 +66,7 @@ export class ChatReferences {
     private readonly redact: (text: string) => string = text => text,
   ) {}
 
-  private async saveList(state: ListState, expected?: ListSnapshot) {
+  private async saveList(state: ListState, expected?: ListSnapshot, signal?: AbortSignal) {
     const directory = dirname(this.path);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const release = await lockfile.lock(this.path, {
@@ -80,6 +80,7 @@ export class ChatReferences {
         if (current.generation !== expected.generation || current.contents !== expected.contents) return false;
       }
       const generation = (expected?.cache && expected.generation) ?? randomUUID();
+      signal?.throwIfAborted();
       await writeAtomic(this.path, JSON.stringify({ ...state, savedAt: new Date().toISOString(), generation }));
       return true;
     } finally {
@@ -87,7 +88,8 @@ export class ChatReferences {
     }
   }
 
-  async pageList(state: ListState, count: number, expected?: ListSnapshot, resolution = false) {
+  async pageList(state: ListState, count: number, expected?: ListSnapshot, resolution = false, ...abort: [signal?: AbortSignal]) {
+    const [signal] = abort;
     if (state.query !== null && this.redact(state.query) !== state.query) {
       throw new KaiError('USAGE', 'The chat search contains a secret.');
     }
@@ -100,9 +102,10 @@ export class ChatReferences {
     // Number resolution always fetches full 20-row pages so the resulting cache works like kai list.
     const maxPages = resolution ? 10 : Infinity;
     for (let pages = 0; !isDone && rows.length < count && pages < maxPages; pages++) {
+      signal?.throwIfAborted();
       const numItems = resolution ? 20 : Math.min(count - rows.length, 50);
-      const page = state.mode === 'search' ? await this.threads.searchThreads(state.query, numItems, cursor ?? undefined)
-        : await this.threads.listThreads({ numItems, ...(cursor === null ? {} : { cursor }) });
+      const page = state.mode === 'search' ? await this.threads.searchThreads(state.query, numItems, cursor ?? undefined, ...abort)
+        : await this.threads.listThreads({ numItems, ...(cursor === null ? {} : { cursor }) }, ...abort);
       const previousLength = rows.length;
       if (page.page.length > numItems) throw new KaiError('SITE_CHANGED', 'The chat page exceeded the requested size.');
       for (const thread of page.page) {
@@ -122,11 +125,12 @@ export class ChatReferences {
       }
       seenCursors.add(cursor);
     }
-    const cacheUpdated = await this.saveList({ ...state, cursor, isDone, items }, expected);
+    signal?.throwIfAborted();
+    const cacheUpdated = await this.saveList({ ...state, cursor, isDone, items }, expected, signal);
     return { rows, more: !isDone, cacheUpdated };
   }
 
-  async resolveChat(ref: string): Promise<Thread> {
+  async resolveChat(ref: string, ...abort: [signal?: AbortSignal]): Promise<Thread> {
     const value = parseChatRef(ref, this.redact);
     let id: string;
     if (typeof value === 'string') id = value;
@@ -137,7 +141,7 @@ export class ChatReferences {
       if (cached) id = cached.id;
       else {
         const { rows, cacheUpdated } = state.isDone ? { rows: [], cacheUpdated: true }
-          : await this.pageList(state, value - state.items.length, snapshot, true);
+          : await this.pageList(state, value - state.items.length, snapshot, true, ...abort);
         if (!cacheUpdated) {
           throw new KaiError('USAGE', 'The chat list changed while resolving #' + value + '. Run kai list again.');
         }
@@ -147,12 +151,12 @@ export class ChatReferences {
         id = match.thread.id;
       }
     }
-    return this.verifyThread(id);
+    return this.verifyThread(id, ...abort);
   }
 
-  async verifyThread(id: string): Promise<Thread> {
+  async verifyThread(id: string, ...abort: [signal?: AbortSignal]): Promise<Thread> {
     const safe = this.redact(id);
-    const thread = safe === id ? await this.threads.getThread(id) : null;
+    const thread = safe === id ? await this.threads.getThread(id, ...abort) : null;
     if (!thread) throw new KaiError('USAGE', "No such chat (or it isn't yours): " + safe);
     return thread;
   }

@@ -1,7 +1,9 @@
 import { readdirSync } from 'node:fs';
-import { basename, resolve, sep } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { KaiError } from '../errors.js';
-import { expandAttachment, looksSecret, readAttachment, uniqueAttachments, type Attachment,
+import { isMissing } from '../paths.js';
+import { expandAttachment, looksSecret, readAttachment, uniqueAttachments, workspacePath, type Attachment,
   type LocalAttachment } from '../util/attachments.js';
 import { formatSize } from '../util/workspace.js';
 import type { ChatInput } from './input.js';
@@ -45,12 +47,26 @@ export async function stagePaths(
   render.out('Staged: ' + stagedCount(staged.length));
 }
 
-export function detachPaths(base: string, paths: string[], staged: LocalAttachment[], render: ChatRenderer) {
+async function realPathIfPresent(path: string) {
+  try { return await realpath(path); } catch (error) {
+    if (!isMissing(error) && (error as NodeJS.ErrnoException).code !== 'ENOTDIR') throw error;
+  }
+}
+
+export async function detachPaths(base: string, paths: string[], staged: LocalAttachment[], render: ChatRenderer) {
   if (paths.includes('--all') && paths.length !== 1) throw new KaiError('USAGE', 'Usage: /detach <path> | --all');
-  const absolute = new Set(paths.map(path => resolve(base, path)));
   const names = new Set(paths);
-  const removed = staged.filter(file => names.has('--all') || names.has(file.name) || absolute.has(file.absolute) ||
-    (file.folder !== undefined && absolute.has(file.folder)));
+  const insensitive = process.platform === 'win32' || process.platform === 'darwin';
+  const localKey = async (path: string) => {
+    const canonical = await realPathIfPresent(path) ?? path;
+    return insensitive ? canonical.toLowerCase() : canonical;
+  };
+  const absolute = new Set(names.has('--all') ? [] : await Promise.all(paths.map(path => localKey(resolve(base, path)))));
+  const removed: LocalAttachment[] = [];
+  for (const file of staged) {
+    if (names.has('--all') || names.has(file.name) || absolute.has(await localKey(file.absolute)) ||
+        (file.folder && absolute.has(await localKey(file.folder.absolute)))) removed.push(file);
+  }
   const remove = new Set(removed);
   const remaining = staged.filter(file => !remove.has(file));
   staged.splice(0, staged.length, ...remaining);
@@ -64,7 +80,21 @@ export async function resolveMessageAttachments(
   base: string, text: string, staged: LocalAttachment[], input: ChatInput, render: ChatRenderer, signal: AbortSignal,
 ) {
   const files: Resolved[] = [];
-  for (const local of staged) files.push({ local, file: await readAttachment(base, local.absolute, signal) });
+  for (const local of staged) {
+    signal.throwIfAborted();
+    let source = local.absolute;
+    if (local.folder) {
+      const current = await realPathIfPresent(local.absolute);
+      const rel = current && relative(local.folder.source, current);
+      if (!current || !rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
+        render.note('· skipped ' + local.path + ' (it moved outside ' + workspacePath(base, local.folder.absolute) + ')');
+        continue;
+      }
+      // Read through the checked path so the original parent cannot redirect the read.
+      source = current;
+    }
+    files.push({ local, file: await readAttachment(base, local.absolute, signal, source) });
+  }
 
   const recovered = new Set(staged.filter(file => file.recovered).map(file => file.absolute));
   const mentions: Mention[] = [];
@@ -81,7 +111,7 @@ export async function resolveMessageAttachments(
   const groups = new Map<string, LocalAttachment[]>();
   for (const { local } of files) {
     if (!looksSecret(local.path)) continue;
-    const group = local.folder ?? local.absolute;
+    const group = local.folder?.absolute ?? local.absolute;
     const names = groups.get(group) ?? [];
     names.push(local);
     groups.set(group, names);

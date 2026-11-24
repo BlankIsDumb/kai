@@ -6,6 +6,7 @@ import { chromium, type BrowserContext, type Response as BrowserResponse } from 
 import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
 import { keychain, markCredentialsRejected } from '../src/auth/creds.js';
 import { manageCommand } from '../src/commands/manage.js';
+import { loadConfig, updateConfig } from '../src/config.js';
 import { paths } from '../src/paths.js';
 import { takeLock } from '../src/util/lock.js';
 
@@ -127,6 +128,44 @@ test('login --save needs a TTY even when env credentials exist', async () => {
   } finally { restore(); }
   expect(input).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
+});
+
+test('login --save preserves an autopull update made while SSO is in progress', async () => {
+  const storage = paths();
+  const form = await readFile('docs/fixtures/keycloak-login-excerpt.html', 'utf8');
+  await writeFile(storage.configFile, '{"chat":{"autopull":false}}');
+  vi.mocked(input).mockResolvedValue('fixture-user');
+  vi.mocked(password).mockResolvedValue('fixture-password');
+  vi.mocked(fetch).mockImplementation(async input => {
+    const { pathname } = new URL(String(input));
+    if (pathname === '/api/auth/sign-in/sso') {
+      await updateConfig(storage.configFile, config => { config.chat.autopull = true; });
+      return Response.json({ url: SSO + '/login' });
+    }
+    if (pathname === '/login') return new Response(form);
+    if (pathname.startsWith('/realms/kmitl/login-actions/')) {
+      return new Response(null, { status: 302, headers: { location: SITE + '/chat' } });
+    }
+    if (pathname === '/chat') return new Response(null, { headers: { 'set-cookie': 'session=new; Secure; Path=/' } });
+    if (pathname === '/api/auth/get-session') return Response.json({ user: { name: 'Fixture' } });
+    throw new Error('Unexpected request during fixture login');
+  });
+  const restore = mockTerminal(true);
+  try {
+    expect((await capture(() => manageCommand('login', { save: true, json: true }, signal))).exit).toBe(0);
+  } finally { restore(); }
+  expect(await loadConfig(storage.configFile)).toMatchObject({ auth: { username: 'fixture-user' }, chat: { autopull: true } });
+});
+
+test('logout --forget preserves an autopull update made while removing the saved credential', async () => {
+  const storage = paths();
+  await writeFile(storage.configFile, '{"auth":{"username":"fixture-user"},"chat":{"autopull":false}}');
+  vi.mocked(keychain.forget).mockImplementation(async () => {
+    await updateConfig(storage.configFile, config => { config.chat.autopull = true; });
+  });
+  expect((await capture(() => manageCommand('logout', { forget: true, json: true }, signal))).exit).toBe(0);
+  expect(keychain.forget).toHaveBeenCalledExactlyOnceWith('fixture-user');
+  expect(await loadConfig(storage.configFile)).toMatchObject({ auth: { username: null }, chat: { autopull: true } });
 });
 
 test('a browser form rejection records the marker and clears pre-existing browser SSO cookies on explicit login', async () => {

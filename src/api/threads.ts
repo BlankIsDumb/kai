@@ -84,14 +84,14 @@ export class Threads {
 
   constructor(private readonly discovery: Discovery) {}
 
-  async listThreads(opts: { numItems: number; cursor?: string }): Promise<ThreadPage> {
-    return normalizePage(await this.discovery.callThread('threadList', opts, isServerPage));
+  async listThreads(opts: { numItems: number; cursor?: string }, signal?: AbortSignal): Promise<ThreadPage> {
+    return normalizePage(await this.discovery.callThread('threadList', opts, isServerPage, signal));
   }
 
-  async searchThreads(query: string, numItems: number, cursor?: string): Promise<ThreadPage> {
+  async searchThreads(query: string, numItems: number, cursor?: string, signal?: AbortSignal): Promise<ThreadPage> {
     return normalizePage(await this.discovery.callThread('threadSearch', {
       query, numItems, ...(cursor === undefined ? {} : { cursor }),
-    }, isServerPage));
+    }, isServerPage, signal));
   }
 
   getThread(threadId: string, signal?: AbortSignal): Promise<Thread | null> {
@@ -99,10 +99,10 @@ export class Threads {
       (value): value is Thread | null => value === null || (isThread(value) && value.id === threadId), signal);
   }
 
-  getMessages(threadId: string): Promise<Message[]> {
+  getMessages(threadId: string, signal?: AbortSignal): Promise<Message[]> {
     return this.discovery.callThread('messages', { threadId }, (value): value is Message[] =>
       Array.isArray(value) && value.every(message => isMessage(message) &&
-        (message.threadId === undefined || message.threadId === threadId)));
+        (message.threadId === undefined || message.threadId === threadId)), signal);
   }
 
   hintWorkspace(threadId: string) {
@@ -112,12 +112,10 @@ export class Threads {
   listWorkspace(threadId: string, signal?: AbortSignal): Promise<WorkspaceFile[]> {
     const find = async () => {
       const hints = this.uploadedThread ? [this.uploadedThread, threadId] : [threadId];
-      const id = await this.discovery.findWorkspaceFn(hints, signal);
-      if (id) return id;
-      signal?.throwIfAborted();
-      const recent = await this.listThreads({ numItems: 10 });
-      return this.discovery.findWorkspaceFn(recent.page.slice(0, 10).map(thread => thread.id)
-        .filter(id => !hints.includes(id)), signal);
+      return this.discovery.findWorkspaceFn(hints, signal, async probeSignal => {
+        const recent = await this.listThreads({ numItems: 10 }, probeSignal);
+        return recent.page.slice(0, 10).map(thread => thread.id);
+      });
     };
     return this.discovery.callThread('workspaceFiles', { threadId }, (value): value is WorkspaceFile[] =>
       Array.isArray(value) && value.every(isWorkspaceFile), signal, find);

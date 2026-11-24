@@ -1,14 +1,24 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { fromJSON, toJSON } from 'seroval';
 import { afterEach, expect, test, vi } from 'vitest';
 import { chatBody } from '../src/api/chat.js';
-import { maxUploadBytes, mimeFor, uploadExtensions, uploadFile, uploadName } from '../src/api/files.js';
+import { Discovery, getCachedEndpoints } from '../src/api/discovery.js';
+import { maxUploadBytes, mimeFor, uploadFile, uploadName } from '../src/api/files.js';
 import { Http } from '../src/api/http.js';
-import { SessionStore, SITE } from '../src/auth/cookies.js';
+import { SessionStore, SITE, SSO } from '../src/auth/cookies.js';
+import { Auth } from '../src/auth/session.js';
 import { completeAttachment } from '../src/chat/attachments.js';
-import { loadConfig, setConfig, updateConfig } from '../src/config.js';
+import { defaults, loadConfig, setConfig, updateConfig } from '../src/config.js';
+import { paths } from '../src/paths.js';
 import { expandAttachment, prepareAttachment, uniqueAttachments, workspacePath } from '../src/util/attachments.js';
+import { pullPath } from '../src/util/files.js';
 import { saveWorkspace } from '../src/util/workspace.js';
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, link: vi.fn(fs.link) };
+});
 
 const scratch: string[] = [];
 const signal = new AbortController().signal;
@@ -21,11 +31,15 @@ async function tmp() {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await Promise.all(scratch.splice(0).map(dir => rm(dir, { force: true, recursive: true })));
 });
 
 test('names allowed files by their last extension, adds .txt to other text, and maps MIME types', () => {
-  for (const ext of uploadExtensions) expect(uploadName('src/file.' + ext.toUpperCase(), true)).toBe('src/file.' + ext.toUpperCase());
+  const allowed = ('md mdx txt csv tsv log tex js jsx ts tsx py java c cpp go rs php rb swift kt dart sql sh toml ini vue svelte css ' +
+    'scss html xml json yaml yml docx xlsx pdf png jpg jpeg gif webp').split(' ');
+  for (const ext of allowed) expect(uploadName('src/file.' + ext.toUpperCase(), true)).toBe('src/file.' + ext.toUpperCase());
   expect(uploadName('Makefile', true)).toBe('Makefile.txt');
   expect(uploadName('src/Foo.txt.cs', true)).toBe('src/Foo.txt.cs.txt');
   expect(uploadName('scan.PDF', false)).toBe('scan.PDF');
@@ -192,4 +206,124 @@ test('concurrent workspace pulls publish complete separate files and rename arou
   expect(results.flatMap(result => result.saved.map(file => file.savedAs)).sort()).toEqual(['report (2).md', 'report (3).md']);
   expect((await Promise.all(['report (2).md', 'report (3).md'].map(name => readFile(join(base, 'output', name), 'utf8'))))
     .sort()).toEqual(['first', 'second']);
+});
+
+test('workspace pull falls back to an exclusive copy when hard links are denied', async () => {
+  const base = await tmp();
+  const target = join(base, 'report.md');
+  const denied = Object.assign(new Error('Hard links unavailable'), { code: 'EPERM' });
+  vi.mocked(link).mockImplementationOnce(async (_temp, path) => {
+    // Another writer claims the leaf after the existence check but before the fallback.
+    await writeFile(path, 'raced', { flag: 'wx' });
+    throw denied;
+  }).mockRejectedValueOnce(denied);
+  const result = await saveWorkspace(
+    { downloadVersion: async () => Buffer.from('new') }, [{ path: 'report.md', versionId: 'v' }],
+    { base, id: 'fixture', title: '', to: '.' }, vi.fn(), vi.fn(),
+  );
+  expect(result.saved.map(file => file.savedAs)).toEqual(['report (2).md']);
+  expect(await readFile(target, 'utf8')).toBe('raced');
+  expect(await readFile(join(base, 'report (2).md'), 'utf8')).toBe('new');
+});
+
+test.each([
+  ['a'.repeat(250) + '.txt', 'a'.repeat(247) + ' (2).txt'],
+  ['a'.repeat(247) + '😀x.md', 'a'.repeat(247) + ' (2).md'],
+])('workspace pull shortens a long conflicting basename without splitting UTF-16 pairs (%#)', async (name, renamed) => {
+  const base = await tmp();
+  const folder = join(base, 'sub');
+  await mkdir(folder);
+  await writeFile(join(folder, name), 'kept');
+  const result = await saveWorkspace(
+    { downloadVersion: async () => Buffer.from('new') }, [{ path: 'sub/' + name, versionId: 'v' }],
+    { base, id: 'fixture', title: '', to: '.' }, vi.fn(), vi.fn(),
+  );
+  expect(result.saved.map(file => file.savedAs)).toEqual(['sub/' + renamed]);
+  expect(await readFile(join(folder, name), 'utf8')).toBe('kept');
+  expect(await readFile(join(folder, renamed), 'utf8')).toBe('new');
+});
+
+test.each(['CONIN$', 'conin$.log', 'CONOUT$', 'sub/conOut$.Md'])('rejects reserved pull paths (%s)', path => {
+  expect(pullPath(resolve('.tmp-test'), path)).toBeUndefined();
+});
+
+const workspaceId = '1'.repeat(64);
+async function workspaceDiscovery(fetcher: typeof fetch) {
+  const dir = await tmp();
+  vi.stubEnv('KAI_HOME', dir);
+  vi.stubEnv('KAI_USERNAME', '');
+  vi.stubEnv('KAI_PASSWORD', '');
+  const storage = paths();
+  await writeFile(storage.endpoints, JSON.stringify({
+    bundle: 'index-fixture.js', checkedAt: Date.now(), discoveredAt: Date.now(),
+    fns: { quota: '2'.repeat(64), estimates: '3'.repeat(64) }, candidates: [workspaceId],
+  }));
+  const keychain = { get: vi.fn(async () => 'fixture-password'), save: vi.fn(), forget: vi.fn() };
+  const config = defaults();
+  config.auth.username = 'fixture-user';
+  const auth = new Auth(storage, config, keychain, signal, vi.fn(), fetcher);
+  await auth.load();
+  return { discovery: new Discovery(storage.endpoints, auth.http), keychain, storage };
+}
+
+test.each([true, false])('a workspace hint 401 uses only cookie recovery (SSO succeeds: %s)', async ssoSucceeds => {
+  const attempts: string[] = [];
+  let recovered = false;
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/_serverFn/' + workspaceId) {
+      const { data } = fromJSON(JSON.parse(url.searchParams.get('payload')!)) as { data: { threadId: string } };
+      attempts.push(data.threadId);
+      if (data.threadId === 'older-chat' && !recovered) return new Response(null, { status: 401 });
+      return Response.json(toJSON({ result: data.threadId === 'older-chat'
+        ? [{ path: 'report.md', versionId: 'v1', kind: 'text' }] : [] }).t);
+    }
+    if (url.pathname === '/api/auth/sign-in/sso') {
+      return Response.json({ url: SSO + '/fixture-login' });
+    }
+    if (url.pathname === '/fixture-login' && init?.method !== 'POST') {
+      return ssoSucceeds ? new Response(null, { status: 302, headers: { location: SITE + '/chat' } }) : new Response();
+    }
+    if (url.pathname === '/chat') return new Response(null, { headers: { 'set-cookie': 'session=new; Secure; Path=/' } });
+    if (url.pathname === '/api/auth/get-session') {
+      recovered = true;
+      return Response.json({ user: { name: 'Fixture' } });
+    }
+    throw new Error('Unexpected request during workspace discovery');
+  });
+  const { discovery, storage, keychain } = await workspaceDiscovery(fetcher);
+  const result = discovery.findWorkspaceFn(['older-chat', 'empty-chat'], signal);
+  if (ssoSucceeds) {
+    await expect(result).resolves.toBe(workspaceId);
+    expect((await getCachedEndpoints(storage.endpoints))?.fns.workspaceFiles).toBe(workspaceId);
+  } else await expect(result).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+  expect(attempts).toEqual(['older-chat', 'empty-chat', ...(ssoSucceeds ? ['older-chat'] : [])]);
+  expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/api/auth/sign-in/sso'))).toHaveLength(1);
+  expect(keychain.get).not.toHaveBeenCalled();
+});
+
+test.each([403, 'network'])('reports a failed workspace probe instead of returning empty (%s)', async problem => {
+  const { discovery } = await workspaceDiscovery(async () => {
+    if (problem === 'network') throw new Error('Fixture connection failure');
+    return new Response(null, { status: problem });
+  });
+  await expect(discovery.findWorkspaceFn(['hint'], signal)).rejects.toMatchObject({
+    code: problem === 'network' ? 'NETWORK' : 'API_ERROR',
+  });
+});
+
+test('workspace discovery shares one 20-second deadline with its fallback hints', async () => {
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout;
+  const timeouts = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 20_000 ? deadline.signal : timeout(ms));
+  const { discovery } = await workspaceDiscovery(async () => Response.json(toJSON({ result: [] }).t));
+  const moreHints = vi.fn(async () => {
+    deadline.abort();
+    return new Promise<string[]>(() => {});
+  });
+  await expect(discovery.findWorkspaceFn(['hint'], signal, moreHints)).rejects.toMatchObject({
+    code: 'NETWORK', message: 'The request timed out.',
+  });
+  expect(moreHints).toHaveBeenCalledOnce();
+  expect(timeouts.mock.calls.filter(([ms]) => ms === 20_000)).toHaveLength(1);
 });

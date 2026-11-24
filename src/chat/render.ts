@@ -89,11 +89,9 @@ export class ChatRenderer {
     const cost = usd == null ? 'cost unknown' : formatUsd(usd) + ' (≈' + (usd * 100).toFixed(2) + '% of today)';
     const tokens = usage?.totalTokens == null ? '' : ' · ' + usage.totalTokens + ' tok';
     this.note('— ' + model + ' · ' + cost + tokens + ' · ' + durationSec.toFixed(1) + 's');
-    this.io.stderr.write('\n');
   }
 
   stopped() {
     this.note('(stopped — the site may still finish and bill this answer)');
-    this.io.stderr.write('\n');
   }
 }

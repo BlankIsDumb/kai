@@ -7,6 +7,7 @@ import { efforts, updateConfig, type Effort } from '../config.js';
 import { allSettledOrThrow, KaiError } from '../errors.js';
 import { renderHistory } from '../render/history.js';
 import { quotaLines } from '../render/quota.js';
+import { abortable } from '../util/abortable.js';
 import { newChatList, parseChatRef, readListSnapshot } from '../util/chatref.js';
 import { formatUsd } from '../util/history.js';
 import { emptyAnswer, lastWrittenFiles, namedVersions, savedLine, saveWorkspace, titleForPull, workspaceLines } from '../util/workspace.js';
@@ -55,6 +56,8 @@ const details: Record<keyof typeof descriptions, [string, string]> = {
 
 type SlashCommand = { kind: 'command'; name: string; args: string[] };
 type SlashInput = SlashCommand | { kind: 'message'; text: string };
+
+export const cancellableCommands = new Set(['files', 'pull', 'list', 'select', 'history', 'quota', 'cost']);
 
 export function parseSlash(line: string): SlashInput {
   const start = line.trimStart();
@@ -150,20 +153,20 @@ function modelList(estimates: Estimates, economy: Economy | undefined, model: st
     (economySwapMessage(economy, id) ? ' (economy blocked)' : ''))].join('\n');
 }
 
-async function listChats(args: string[], line: string, deps: ChatServices) {
+async function listChats(args: string[], line: string, deps: ChatServices, signal: AbortSignal) {
   const { auth, refs, storage, render } = deps;
   const more = args.length === 1 && args[0] === '--more';
   const search = args[0] === '--search' ? /^\s*\/list\s+--search\s+([\s\S]+)$/i.exec(line)?.[1]?.trim() : undefined;
   if (args.length && !more && !search) usage('/list [--more | --search <text>]');
-  const previous = more ? await readListSnapshot(storage.listCache) : undefined;
+  const previous = more ? await abortable(readListSnapshot(storage.listCache), signal) : undefined;
   if (more && !previous?.cache) throw new KaiError('USAGE', 'Run kai list first.');
   const state = previous?.cache ?? newChatList(search);
   if (state.isDone) {
     render.out('No more chats.');
     return;
   }
-  await auth.ensure();
-  const page = await refs.pageList(state, 10, previous);
+  await abortable(auth.ensure(signal), signal);
+  const page = await abortable(refs.pageList(state, 10, previous, false, signal), signal);
   if (page.rows.length) printRows(page.rows, text => render.safeLine(text), text => render.io.stdout.write(text),
     render.io.stdout.columns ?? 100);
   else render.out(more ? 'No more chats.' : search
@@ -180,6 +183,7 @@ export async function dispatchSlash(
   const arg = args[0];
   const noArgs = () => { if (args.length) usage('/' + name); };
   const say = (text: string) => render.out(render.safeLine(text));
+  const wait = <T>(promise: Promise<T>) => abortable(promise, signal);
   switch (name) {
     case 'help': {
       if (args.length > 1) usage('/help [command]');
@@ -203,7 +207,7 @@ export async function dispatchSlash(
       return;
     case 'detach':
       if (!args.length) usage('/detach <path> | --all');
-      detachPaths(state.base, args, state.staged, render);
+      await detachPaths(state.base, args, state.staged, render);
       return;
     case 'autopull': {
       if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/autopull [on|off]');
@@ -221,8 +225,8 @@ export async function dispatchSlash(
       noArgs();
       if (!state.threadId) say('No chat yet; nothing in the workspace.');
       else {
-        await auth.ensure();
-        render.out(workspaceLines(await threads.listWorkspace(state.threadId, signal), text => render.safeLine(text)).join('\n'));
+        await wait(auth.ensure(signal));
+        render.out(workspaceLines(await wait(threads.listWorkspace(state.threadId, signal)), text => render.safeLine(text)).join('\n'));
       }
       return;
     case 'pull': {
@@ -235,16 +239,17 @@ export async function dispatchSlash(
         say(emptyAnswer);
         return;
       }
-      await auth.ensure();
-      const files = paths.length ? namedVersions(await threads.listWorkspace(id, signal), paths)
-        : state.lastWritten ?? lastWrittenFiles(await threads.getMessages(id));
+      await wait(auth.ensure(signal));
+      const files = paths.length ? namedVersions(await wait(threads.listWorkspace(id, signal)), paths)
+        : state.lastWritten ?? lastWrittenFiles(await wait(threads.getMessages(id, signal)));
       if (!files.length) {
         say(emptyAnswer);
         return;
       }
-      if (to === undefined && !state.title) state.title = await titleForPull(threads, id, signal);
-      await saveWorkspace(threads, files, { base: state.base, id, title: state.title, to }, render.warn,
-        file => render.note(savedLine(file)), signal);
+      if (to === undefined && !state.title) state.title = await wait(titleForPull(threads, id, signal));
+      await wait(saveWorkspace(threads, files, { base: state.base, id, title: state.title, to },
+        message => { if (!signal.aborted) render.warn(message); },
+        file => { if (!signal.aborted) render.note(savedLine(file)); }, signal));
       return;
     }
     case 'model': {
@@ -274,8 +279,8 @@ export async function dispatchSlash(
       return;
     case 'quota': {
       noArgs();
-      await auth.ensure();
-      const [quota, economy] = await allSettledOrThrow([data.quota(true), data.economy()] as const);
+      await wait(auth.ensure(signal));
+      const [quota, economy] = await wait(allSettledOrThrow([data.quota(true, signal), data.economy(signal)] as const));
       state.economy = economy;
       state.dailyRemaining = quota.daily.remainingPercent;
       for (const row of quotaLines(quota, economy)) say(row);
@@ -283,9 +288,9 @@ export async function dispatchSlash(
     }
     case 'cost': {
       noArgs();
-      await resolvePendingUsage(state, threads, signal);
-      await auth.ensure();
-      state.dailyRemaining = (await data.quota(true)).daily.remainingPercent;
+      await wait(resolvePendingUsage(state, threads, signal));
+      await wait(auth.ensure(signal));
+      state.dailyRemaining = (await wait(data.quota(true, signal))).daily.remainingPercent;
       say('This session: ' + sessionTotals(state) + ' (≈' + (state.usdMicros / 10_000).toFixed(2) +
         '% of today) · today ' + state.dailyRemaining.toFixed(1) + '% left (was ' + state.dailyAtStart.toFixed(1) +
         '%)' + withoutCost(state));
@@ -298,20 +303,20 @@ export async function dispatchSlash(
         say('Nothing to show yet; this chat has no messages.');
         return;
       }
-      await auth.ensure();
-      const thread = await refs.verifyThread(state.threadId);
-      showHistory(thread, await threads.getMessages(thread.id), render, limit);
+      await wait(auth.ensure(signal));
+      const thread = await wait(refs.verifyThread(state.threadId, signal));
+      showHistory(thread, await wait(threads.getMessages(thread.id, signal)), render, limit);
       return;
     }
     case 'list':
-      await listChats(args, line, deps);
+      await listChats(args, line, deps, signal);
       return;
     case 'select': {
       if (args.length !== 1) usage('/select <chat>');
       parseChatRef(arg!, render.redact);
-      await auth.ensure();
-      const thread = await refs.resolveChat(arg!);
-      const messages = await threads.getMessages(thread.id);
+      await wait(auth.ensure(signal));
+      const thread = await wait(refs.resolveChat(arg!, signal));
+      const messages = await wait(threads.getMessages(thread.id, signal));
       showHistory(thread, messages, render, 10);
       const last = newestAssistant(messages);
       state.threadId = thread.id;

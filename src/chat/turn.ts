@@ -61,7 +61,7 @@ export async function resolvePendingUsage(state: ChatState, threads: Threads, si
   const threadIds = new Set(state.pendingUsage.map(entry => entry.threadId));
   await Promise.all([...threadIds].map(async threadId => {
     try {
-      const messages = await abortable(threads.getMessages(threadId), lookupSignal);
+      const messages = await abortable(threads.getMessages(threadId, lookupSignal), lookupSignal);
       if (!lookupSignal.aborted) applyPendingUsage(state, threadId, messages);
     } catch { /* Keep the entries for another lookup. */ }
   }));
@@ -267,6 +267,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
         }
       } else render.note(writtenLine(writes));
     }
+    render.io.stderr.write('\n');
   }
 
   const safe = (value: string | null) => value === null ? null : render.redact(value);
@@ -284,7 +285,9 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   }
 
   state.threadId = threadId;
-  if (!failed || writes.length) state.lastWritten = writes;
+  if (stream.text || stream.toolOutputs.some(({ name }) => name === 'write_file' || name === 'edit_file')) {
+    state.lastWritten = writes;
+  }
   if (stopped && threadId) state.previousStopped.add(threadId);
   state.contextTokens = usage?.promptTokens != null && usage.completionTokens != null
     ? usage.promptTokens + usage.completionTokens

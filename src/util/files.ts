@@ -1,4 +1,5 @@
-import { link, mkdir, lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { copyFile, link, mkdir, lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, extname, relative, resolve, sep, posix, win32 } from 'node:path';
 import { KaiError } from '../errors.js';
@@ -53,7 +54,7 @@ export function pullPath(root: string, path: string) {
   const parts = normalized.split('/');
   // Reject Windows aliases, ADS and device names consistently on both target platforms.
   if (parts.some(part => /[<>:"|?*\x00-\x1f]|[ .]$/.test(part) ||
-      /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) return;
+      /^(?:con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) return;
   return { path: normalized, target: resolve(root, ...parts), parts };
 }
 
@@ -83,7 +84,16 @@ export async function writePulledFile(target: string, content: Uint8Array, overw
     await writeFile(temporary, content, { flag: 'wx' });
     // A hard link publishes the completed file atomically and fails if another writer got there first.
     if (overwrite) await rename(temporary, target);
-    else await link(temporary, target);
+    else {
+      try {
+        await link(temporary, target);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!code || !['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS'].includes(code)) throw error;
+        // Some volumes cannot create hard links. The exclusive copy still refuses an existing leaf.
+        await copyFile(temporary, target, constants.COPYFILE_EXCL);
+      }
+    }
   } finally {
     await rm(temporary, { force: true });
   }

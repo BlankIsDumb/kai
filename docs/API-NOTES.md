@@ -131,6 +131,21 @@ This works for a new thread and for later messages in an existing thread (verifi
   the PDF and the image without a tool call.
 
 **Other facts:**
+- **The model gets attached text files' contents in the message itself (verified 2026-11-24).**
+  - With `util.ts` and `Foo.cs.txt` attached, `gpt-6-luna` answered from their contents with **no tool call**
+    (2579 input tokens).
+  - The workspace copy is extra, for later `read_file` / `edit_file`.
+  - **Telling the model to `read_file` attached files is wasteful.** A review that did so cost $0.0202 (14.7k
+    input) against $0.0094 (3.2k) for the inline prompt, with the same verdict.
+- **Attachments stay in the history, and caching makes them cheap after the first turn:**
+
+  | Turn | Content | Input tokens | Cost |
+  |---|---|---|---|
+  | 1 | a 46 KB file attached | 15,336 | $0.0015 |
+  | 2 | "ok2" | 15,420 | $0.0002 |
+  | 3 | a question about the file's last line | 15,517 | $0.0002 |
+
+  The model answered turn 3 correctly from the cached content.
 - **Server checks (verified with kai uploads):**
   - The server checks the **last** extension of `fileName`, case-insensitively.
     - Rejected: `Foo.cs`, `review.diff`, `a.patch`, `Makefile`, `.gitignore`, `x.txt.cs`, a `.bin`.

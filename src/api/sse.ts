@@ -15,6 +15,7 @@ export class ChatStream {
   streamId: string | null = null;
   modelUsed: string | null = null;
   finishReason: string | null = null;
+  accepted = false;
   private readonly texts = new Map<string, string>();
   private readonly tools = new Map<string, ToolCall>();
   private readonly emitted = new Set<string>();
@@ -47,6 +48,7 @@ export class ChatStream {
     if (!e) return false;
     switch (e.type) {
       case 'start':
+        this.accepted = true;
         if (typeof e.messageId === 'string') this.messageId = e.messageId;
         break;
       case 'data-threadid':
@@ -65,10 +67,14 @@ export class ChatStream {
         }
         break;
       case 'text-start':
-        if (typeof e.id === 'string' && !this.texts.has(e.id)) this.texts.set(e.id, '');
+        if (typeof e.id === 'string') {
+          this.accepted = true;
+          if (!this.texts.has(e.id)) this.texts.set(e.id, '');
+        }
         break;
       case 'text-delta':
         if (typeof e.id === 'string' && typeof e.delta === 'string') {
+          this.accepted = true;
           this.texts.set(e.id, (this.texts.get(e.id) ?? '') + e.delta);
           this.emit({ type: 'text', delta: e.delta });
         }

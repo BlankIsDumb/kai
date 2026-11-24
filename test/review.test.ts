@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
-import { assembleReview, parseReview, runGit } from '../src/util/review.js';
+import { assembleReview, inlineReview, parseReview, renderReview, runGit, workspaceReview } from '../src/util/review.js';
 
 const scratch: string[] = [];
 const commit = (repo: string, message: string) => runGit(repo, [
@@ -100,29 +100,40 @@ const finding = { severity: 'high', kind: 'BUG', file: 'a.ts', line: 7, summary:
   scenario: 'With an empty list, the calculation returns 1.', fix: null };
 const jsonFence = (value: unknown) => [marker + 'json', JSON.stringify(value), marker].join('\n');
 
-test('parses all structured lists, ignores extra fields and defaults missing arrays', () => {
+test('renders structured JSON as Markdown, ignoring extra fields and defaulting missing arrays', () => {
   const requirements = [{ id: 'a', status: 'met', where: 'a.ts:4', note: 'matched' }];
   const previous = [{ ref: '1', status: 'fixed', note: 'verified' }];
-  const result = parseReview('VERDICT: PASS\r\n\r\n' + jsonFence({
+  const result = parseReview(jsonFence({
     verdict: 'PASS', requirements: [{ ...requirements[0], extra: 'ignored' }], findings: [{ ...finding, extra: 42 }],
     previous, unrequested: ['new flag'], needFiles: ['a.ts'], nits: ['wording'], extra: 42,
-  }).replaceAll('\n', '\r\n'));
-  expect(result).toEqual({
-    verdict: 'PASS', warnings: [], needFiles: ['a.ts'], markdown: 'VERDICT: PASS',
-    review: { json: 'ok', round: 1, requirements, findings: [finding], previous, unrequested: ['new flag'],
+  }).replaceAll('\n', '\r\n'), 10, 2);
+  expect(result).toMatchObject({
+    verdict: 'PASS', warnings: [], needFiles: ['a.ts'],
+    review: { json: 'ok', round: 2, requirements, findings: [finding], previous, unrequested: ['new flag'],
       nits: ['wording'], requestedFiles: [] },
   });
+  expect(result.review.findings).toEqual([finding]);
+  expect(result.review.requirements).toEqual(requirements);
+  expect(renderReview(result)).toBe([
+    'VERDICT: PASS',
+    '## REQUIREMENTS\n- a: met — a.ts:4 — matched',
+    '## UNREQUESTED CHANGES\n- new flag',
+    '## FINDINGS\n1. [high] [BUG] a.ts:7 — Wrong result\n   Scenario: With an empty list, the calculation returns 1.\n   Fix: null',
+    '## PREVIOUS ROUND\n- 1: fixed — verified',
+    '## NITS\n- wording',
+  ].join('\n\n'));
   expect(parseReview(jsonFence({ verdict: 'FAIL' })).review).toMatchObject({
     json: 'ok', requirements: [], unrequested: [], findings: [], previous: [], nits: [],
   });
+  expect(renderReview(parseReview(jsonFence({ verdict: 'FAIL' })))).not.toContain('## PREVIOUS ROUND');
 });
 
 test.each([
   ['missing', marker + 'ts\nconst result = 1;\n' + marker],
   ['invalid', marker + 'json\n{ invalid }\n' + marker],
-  ['invalid', jsonFence({ verdict: 'UNKNOWN' })],
-  ['invalid', jsonFence({ verdict: 'PASS', requirements: [{ id: 'a', status: 'almost' }] })],
-  ['invalid', jsonFence({ verdict: 'PASS', needFiles: [false] })],
+  ['invalid', jsonFence(null)],
+  ['invalid', jsonFence([])],
+  ['invalid', jsonFence('')],
 ])('falls back to Markdown when structured JSON is %s (%s)', (json, tail) => {
   const parsed = parseReview('VERDICT: FAIL\n\n' + tail);
   expect(parsed).toMatchObject({
@@ -132,7 +143,7 @@ test.each([
   });
 });
 
-test('uses the last JSON-like fence, warns on mismatches and limits valid findings', () => {
+test('uses the last JSON-like fence, takes its verdict and limits valid findings', () => {
   const malformed = [
     { ...finding, summary: ' ' }, { ...finding, severity: 'critical' },
     { ...finding, kind: 'STYLE' }, { ...finding, line: 0 }, { ...finding, scenario: null }, { ...finding, fix: 1 },
@@ -144,9 +155,66 @@ test('uses the last JSON-like fence, warns on mismatches and limits valid findin
   expect(parsed.verdict).toBe('PASS WITH ISSUES');
   expect(parsed.review.findings).toEqual([finding]);
   expect(parsed.warnings).toEqual([
-    "The review's Markdown and JSON verdicts differ (FAIL vs PASS WITH ISSUES); using PASS WITH ISSUES.",
     'The reviewer returned 2 findings; kept the first 1.',
-    'Dropped 6 malformed findings.',
+    'Dropped 6 malformed entries.',
   ]);
-  expect(parsed.markdown).toContain(jsonFence({ verdict: 'FAIL' }));
 });
+
+test('drops malformed entries across all review lists and counts a malformed list once', () => {
+  const requirement = { id: 'a', status: 'met', where: null, note: 'checked' };
+  const parsed = parseReview(jsonFence({
+    verdict: 'PASS', requirements: [null, requirement], findings: [finding, false], unrequested: ['change', 2],
+    previous: null, needFiles: ['a.ts', false], nits: 'note',
+  }), 10, 2);
+  expect(parsed).toMatchObject({
+    verdict: 'PASS', warnings: ['Dropped 6 malformed entries.'], needFiles: ['a.ts'],
+    review: { json: 'ok', requirements: [requirement], findings: [finding], unrequested: ['change'], previous: [], nits: [] },
+  });
+});
+
+test.each([undefined, 'UNKNOWN'])('uses the raw Markdown verdict if the object has no valid verdict (%s)', value => {
+  const parsed = parseReview('VERDICT: FAIL\n\n' + jsonFence({ verdict: value, nits: ['wording'] }));
+  expect(parsed).toMatchObject({
+    verdict: 'FAIL', warnings: ['The review JSON had no valid verdict.'], review: { json: 'ok', nits: ['wording'] },
+  });
+});
+
+test('normalises previous findings in follow-ups and ignores the entire list in round one', () => {
+  const statuses = ['fixed', 'resolved', 'partial', 'partially fixed', 'not fixed', 'open', 'still open', 'retained', 'withdrawn'];
+  const input = jsonFence({ verdict: 'PASS', previous: statuses.map((status, i) => ({
+    status, note: 'checked', ...(i % 2 ? { summary: String(i) } : { ref: String(i), summary: 'unused' }),
+  })) });
+  expect(parseReview(input)).toMatchObject({ warnings: [], review: { previous: [] } });
+  const parsed = parseReview(input, 10, 2);
+  expect(parsed.warnings).toEqual(['Dropped 1 malformed entries.']);
+  expect(parsed.review.previous).toEqual([
+    'fixed', 'fixed', 'partial', 'partial', 'not fixed', 'not fixed', 'not fixed', 'not fixed',
+  ].map((status, i) => ({ ref: String(i), status, note: 'checked' })));
+});
+
+test('extracts valid file requests without parsing findings or treating the answer as a review', () => {
+  const parsed = parseReview('VERDICT: FAIL\n\n' + jsonFence({ needFiles: [false, 'a.ts'], findings: [null] }));
+  expect(parsed).toMatchObject({ requestOnly: true, verdict: 'UNKNOWN', needFiles: ['a.ts'],
+    warnings: ['Dropped 1 malformed entries.'], review: { json: 'ok', findings: null } });
+});
+
+test('includes the selected scope before file lists in workspace and inline prompts', async () => {
+  const { cwd, b } = await scopeFixture();
+  await writeFile(join(cwd, 'patch.diff'), 'supplied change');
+  const options = { brief: 'brief.md', base: 'HEAD', repo: 'repo' };
+  for (const [selection, description] of [
+    [{}, 'the working tree against HEAD'],
+    [{ commit: b }, 'commit ' + b],
+    [{ range: 'HEAD^..HEAD' }, 'commits HEAD^..HEAD'],
+    [{ staged: true }, 'the staged change'],
+    [{ diff: 'patch.diff' }, 'a supplied patch'],
+  ] as const) {
+    for (const path of ('diff' in selection ? [undefined] : [undefined, ['src/', 'other.txt']])) {
+      const review = await assembleReview({ ...options, ...selection, path, diffOnly: true }, cwd);
+      const scope = 'Scope: ' + description + (path ? ', limited to src/, other.txt' : '') +
+        '. Files outside this scope are not part of the change.';
+      expect(inlineReview(review)).toContain('\n' + scope + '\n\n# FULL FILES\n');
+      expect(workspaceReview(['example.txt'], review.scopeLine, 10, 1, false)).toContain('\n' + scope + '\n- example.txt: full file');
+    }
+  }
+}, 15_000);

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { allowsBinaryUpload } from '../api/files.js';
 import { KaiError, readObject } from '../errors.js';
 import { binaryFile, fileBlock, portablePath, readStdin } from './files.js';
 
@@ -8,7 +9,7 @@ export function runGit(cwd: string, args: string[], signal?: AbortSignal, extraE
   return gitBytes(cwd, args, signal, extraExit).then(bytes => bytes.toString('utf8'));
 }
 
-function gitBytes(cwd: string, args: string[], signal?: AbortSignal, extraExit?: number, root = cwd) {
+export function gitBytes(cwd: string, args: string[], signal?: AbortSignal, extraExit?: number, root = cwd) {
   return new Promise<Buffer>((accept, reject) => {
     const process = spawn('git', ['--no-optional-locks', '-C', cwd, '-c', 'safe.directory=' + portablePath(root), ...args], {
       shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], signal,
@@ -138,14 +139,18 @@ const reviewVerdicts = ['PASS', 'PASS WITH ISSUES', 'FAIL'] as const;
 const requirementStatuses = ['met', 'partial', 'missing'] as const;
 const severities = ['high', 'med', 'low'] as const;
 const kinds = ['BUG', 'CHECK', 'BRIEF'] as const;
-const previousStatuses = ['fixed', 'not fixed', 'partial'] as const;
+const previousStatuses = new Map<string, 'fixed' | 'not fixed' | 'partial'>([
+  ['fixed', 'fixed'], ['resolved', 'fixed'],
+  ['partial', 'partial'], ['partially fixed', 'partial'],
+  ['not fixed', 'not fixed'], ['open', 'not fixed'], ['still open', 'not fixed'], ['retained', 'not fixed'],
+]);
 
 type Requirement = { id: string; status: typeof requirementStatuses[number]; where: string | null; note: string };
 type Finding = {
   severity: typeof severities[number]; kind: typeof kinds[number]; file: string | null; line: number | null;
   summary: string; scenario: string; fix: string | null;
 };
-type PreviousFinding = { ref: string; status: typeof previousStatuses[number]; note: string };
+type PreviousFinding = { ref: string; status: 'fixed' | 'not fixed' | 'partial'; note: string };
 export type RequestedFile = { path: string; sent: boolean; reason: string | null };
 export type ReviewDetails = {
   json: 'ok' | 'missing' | 'invalid'; round: number;
@@ -160,20 +165,18 @@ export function emptyReview(round = 1): ReviewDetails {
 
 function lastJsonFence(text: string) {
   const fence = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/gm;
-  let open: { marker: string; info: string; start: number; body: number } | undefined;
-  let last: { start: number; end: number; json: string } | undefined;
+  let open: { marker: string; info: string; body: number } | undefined;
+  let last: string | undefined;
   for (const match of text.matchAll(fence)) {
-    const line = match[0];
     const marker = match[1]!;
-    const start = match.index;
     const info = match[2]!.trim();
     if (open) {
       if (marker[0] !== open.marker[0] || marker.length < open.marker.length || info) continue;
-      const json = text.slice(open.body, start).trim();
-      if (open.info === 'json' || json.startsWith('{')) last = { start: open.start, end: start + line.length, json };
+      const json = text.slice(open.body, match.index).trim();
+      if (open.info === 'json' || json.startsWith('{')) last = json;
       open = undefined;
     } else if (marker[0] !== '`' || !info.includes('`')) {
-      open = { marker, info, start, body: start + line.length };
+      open = { marker, info, body: match.index + match[0].length };
     }
   }
   return last;
@@ -183,70 +186,103 @@ const isString = (value: unknown): value is string => typeof value === 'string';
 const nullableString = (value: unknown): value is string | null => value === null || isString(value);
 const oneOf = <T>(choices: readonly T[], value: unknown): value is T => choices.includes(value as T);
 
-function list<T>(value: unknown, valid: (item: unknown) => item is T): T[] | undefined {
-  if (value === undefined) return [];
-  if (Array.isArray(value) && value.every(valid)) return value;
+function requirement(value: unknown): Requirement | undefined {
+  const item = readObject(value);
+  if (!item) return;
+  const { id, status, where, note } = item;
+  if (isString(id) && oneOf(requirementStatuses, status) && nullableString(where) && isString(note)) {
+    return { id, status, where, note };
+  }
 }
 
-export function parseReview(text: string, maxFindings = 10) {
+function finding(value: unknown): Finding | undefined {
+  const item = readObject(value);
+  if (!item) return;
+  const { severity, kind, file, line, summary, scenario, fix } = item;
+  if (oneOf(severities, severity) && oneOf(kinds, kind) && nullableString(file) && nullableString(fix) &&
+      (line === null || typeof line === 'number' && Number.isInteger(line) && line > 0) &&
+      isString(summary) && summary.trim() && isString(scenario) && scenario.trim()) {
+    return { severity, kind, file, line, summary, scenario, fix };
+  }
+}
+
+function previousFinding(value: unknown): PreviousFinding | undefined {
+  const item = readObject(value);
+  if (!item) return;
+  const ref = item.ref === undefined ? item.summary : item.ref;
+  const status = isString(item.status) ? previousStatuses.get(item.status) : undefined;
+  if (isString(ref) && status && isString(item.note)) return { ref, status, note: item.note };
+}
+
+export function parseReview(text: string, maxFindings = 10, round = 1) {
   const fence = lastJsonFence(text);
-  const markdown = fence ? (text.slice(0, fence.start) + text.slice(fence.end).replace(/^\r?\n/, '')).trimEnd() : text;
-  const mdVerdict = verdict(markdown);
-  const review = emptyReview();
+  const review = emptyReview(round);
   const warnings: string[] = [];
   const rejected = () => {
-    review.json = fence ? 'invalid' : 'missing';
+    review.json = fence === undefined ? 'missing' : 'invalid';
     warnings.push("The review's JSON block was missing or invalid; structured findings are unavailable.");
-    return { verdict: mdVerdict, review, warnings, needFiles: [] as string[], markdown };
+    return { verdict: verdict(text), jsonVerdict: undefined, review, warnings, needFiles: [] as string[], requestOnly: false };
   };
-  if (!fence) return rejected();
+  if (fence === undefined) return rejected();
 
   let data: Record<string, unknown> | undefined;
-  try { data = readObject(JSON.parse(fence.json)); } catch { return rejected(); }
-  if (!data || !oneOf(reviewVerdicts, data.verdict)) return rejected();
-  const { verdict: jsonVerdict, findings: rawFindings = [] } = data;
-  const requirements = list(data.requirements, (value): value is Requirement => {
-    const item = readObject(value);
-    return !!item && isString(item.id) && oneOf(requirementStatuses, item.status) &&
-      nullableString(item.where) && isString(item.note);
-  });
-  const previous = list(data.previous, (value): value is PreviousFinding => {
-    const item = readObject(value);
-    return !!item && isString(item.ref) && oneOf(previousStatuses, item.status) && isString(item.note);
-  });
-  const unrequested = list(data.unrequested, isString);
-  const needFiles = list(data.needFiles, isString);
-  const nits = list(data.nits, isString);
-  if (!requirements || !previous || !unrequested || !needFiles || !nits || !Array.isArray(rawFindings)) return rejected();
+  try { data = readObject(JSON.parse(fence)); } catch { return rejected(); }
+  if (!data) return rejected();
+  review.json = 'ok';
 
-  const findings: Finding[] = [];
-  for (const value of rawFindings) {
-    const item = readObject(value);
-    if (!item) continue;
-    const { severity, kind, file, line, summary, scenario, fix } = item;
-    if (oneOf(severities, severity) && oneOf(kinds, kind) && nullableString(file) && nullableString(fix) &&
-        (line === null || typeof line === 'number' && Number.isInteger(line) && line > 0) &&
-        isString(summary) && summary.trim() && isString(scenario) && scenario.trim()) {
-      findings.push({ severity, kind, file, line, summary, scenario, fix });
+  let dropped = 0;
+  const list = <T>(value: unknown, parse: (item: unknown) => T | undefined): T[] => {
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) {
+      dropped++;
+      return [];
+    }
+    const entries: T[] = [];
+    for (const item of value) {
+      const entry = parse(item);
+      if (entry === undefined) dropped++;
+      else entries.push(entry);
+    }
+    return entries;
+  };
+  const string = (value: unknown) => isString(value) ? value : undefined;
+  const needFiles = list(data.needFiles, string);
+  const requestOnly = needFiles.length > 0 && data.verdict === undefined;
+  const jsonVerdict = oneOf(reviewVerdicts, data.verdict) ? data.verdict : undefined;
+  if (!requestOnly) {
+    review.requirements = list(data.requirements, requirement);
+    review.unrequested = list(data.unrequested, string);
+    review.previous = round === 1 ? [] : list(data.previous, previousFinding);
+    review.nits = list(data.nits, string);
+    const findings = list(data.findings, finding);
+    review.findings = findings.slice(0, maxFindings);
+
+    if (!jsonVerdict) warnings.push('The review JSON had no valid verdict.');
+    if (findings.length > maxFindings) {
+      warnings.push('The reviewer returned ' + findings.length + ' findings; kept the first ' + maxFindings + '.');
     }
   }
+  if (dropped) warnings.push('Dropped ' + dropped + ' malformed entries.');
+  return { verdict: requestOnly ? 'UNKNOWN' as const : jsonVerdict ?? verdict(text),
+    jsonVerdict, review, warnings, needFiles, requestOnly };
+}
 
-  if (mdVerdict !== 'UNKNOWN' && mdVerdict !== jsonVerdict) {
-    warnings.push("The review's Markdown and JSON verdicts differ (" + mdVerdict + ' vs ' + jsonVerdict +
-      '); using ' + jsonVerdict + '.');
-  }
-  if (findings.length > maxFindings) {
-    warnings.push('The reviewer returned ' + findings.length + ' findings; kept the first ' + maxFindings + '.');
-  }
-  if (rawFindings.length > findings.length) {
-    warnings.push('Dropped ' + (rawFindings.length - findings.length) + ' malformed findings.');
-  }
-  Object.assign(review, {
-    json: 'ok', requirements: requirements.map(({ id, status, where, note }) => ({ id, status, where, note })),
-    unrequested, findings: findings.slice(0, maxFindings), previous: previous.map(({ ref, status, note }) => ({ ref, status, note })),
-    nits,
-  });
-  return { verdict: jsonVerdict, review, warnings, needFiles, markdown };
+export function renderReview({ verdict, review }: Pick<ReturnType<typeof parseReview>, 'verdict' | 'review'>) {
+  const section = (title: string, entries: string[]) => ['## ' + title, ...entries].join('\n');
+  const oneLine = (text: string | null) => (text ?? 'null').replace(/[\r\n\u2028\u2029]+/g, ' ');
+  const bullets = (entries: string[] | null) => (entries ?? []).map(entry => '- ' + oneLine(entry));
+  return [
+    'VERDICT: ' + verdict,
+    section('REQUIREMENTS', (review.requirements ?? []).map(({ id, status, where, note }) =>
+      '- ' + oneLine(id) + ': ' + status + ' — ' + oneLine(where) + ' — ' + oneLine(note))),
+    section('UNREQUESTED CHANGES', bullets(review.unrequested)),
+    section('FINDINGS', (review.findings ?? []).map(({ severity, kind, file, line, summary, scenario, fix }, i) =>
+      (i + 1) + '. [' + severity + '] [' + kind + '] ' + oneLine(file) + ':' + (line ?? 'null') + ' — ' + oneLine(summary) +
+      '\n   Scenario: ' + oneLine(scenario) + '\n   Fix: ' + oneLine(fix))),
+    ...(review.previous?.length ? [section('PREVIOUS ROUND', review.previous.map(({ ref, status, note }) =>
+      '- ' + oneLine(ref) + ': ' + status + ' — ' + oneLine(note)))] : []),
+    section('NITS', bullets(review.nits)),
+  ].join('\n\n');
 }
 
 function instructions(maxFindings: number) {
@@ -271,25 +307,16 @@ Rules for findings:
 - If you need a file that is not attached to judge something, list its repository path in needFiles instead of
   guessing.
 
-Output: first a Markdown report:
-VERDICT: PASS | PASS WITH ISSUES | FAIL
-## REQUIREMENTS
-one line per brief requirement: met / partial / missing, with file:line evidence
-## UNREQUESTED CHANGES
-none, or a list
-## FINDINGS
-numbered; [severity] [kind] file:line, then the scenario and a suggested fix
-## NITS
-short list
-
-Then end your answer with exactly one fenced json block, and nothing after it:
+Output: reply with exactly one fenced json block and nothing else:
 {"verdict": "PASS" | "PASS WITH ISSUES" | "FAIL",
  "requirements": [{"id": "<brief item id or short name>", "status": "met" | "partial" | "missing", "where": "<file:line or null>", "note": "<short>"}],
  "unrequested": ["<short description>"],
  "findings": [{"severity": "high" | "med" | "low", "kind": "BUG" | "CHECK" | "BRIEF", "file": "<path or null>", "line": <number or null>, "summary": "<one sentence>", "scenario": "<failure scenario>", "fix": "<suggested fix or null>"}],
  "previous": [],
  "needFiles": [],
- "nits": ["<short>"]}`;
+ "nits": ["<short>"]}
+Leave "previous" empty unless this is a follow-up round that asks you to fill it.
+If you need files that are not attached, do not write the review yet: reply with only {"needFiles": ["<repository path>", ...]} in the json block, and you will receive them.`;
 }
 
 export function followUpReview(round: number, hasPrevious: boolean) {
@@ -365,6 +392,7 @@ async function resolveGitRef(root: string, ref: string, type: 'tree' | 'commit',
 async function gitScope(options: ReviewInput, root: string, pathBase: string, signal?: AbortSignal) {
   let target: string | undefined;
   let scope: string;
+  let description: string;
   let revisions: string[];
   if (options.commit !== undefined) {
     target = await resolveGitRef(root, options.commit, 'commit', 'Invalid Git commit.', signal);
@@ -374,19 +402,23 @@ async function gitScope(options: ReviewInput, root: string, pathBase: string, si
       (await runGit(root, ['hash-object', '-t', 'tree', '--stdin'], signal)).trim();
     revisions = [parent, target];
     scope = '--commit ' + options.commit;
+    description = 'commit ' + options.commit;
   } else if (options.range !== undefined) {
     const [from, to] = options.range.split('..');
     const base = await resolveGitRef(root, from!, 'commit', invalidRange, signal);
     target = await resolveGitRef(root, to!, 'commit', invalidRange, signal);
     revisions = [base, target];
     scope = '--range ' + options.range;
+    description = 'commits ' + options.range;
   } else if (options.staged) {
     revisions = ['--cached']; // Git uses HEAD, or the empty tree in an unborn repository.
     target = '';
     scope = '--staged';
+    description = 'the staged change';
   } else {
     revisions = [await resolveGitRef(root, options.base, 'tree', 'Invalid Git base.', signal)];
     scope = '--base ' + options.base;
+    description = 'the working tree against ' + options.base;
   }
   const pathspecs = options.path ?? [];
   // Git applies relative pathspecs from the chosen folder but returns root-relative names.
@@ -407,7 +439,8 @@ async function gitScope(options: ReviewInput, root: string, pathBase: string, si
       diff += (diff && !diff.endsWith('\n') ? '\n' : '') + patch;
     }
   }
-  return { diff, changed, target, scope };
+  if (pathspecs.length) description += ', limited to ' + pathspecs.join(', ');
+  return { diff, changed, target, scope, description };
 }
 
 export async function assembleReview(
@@ -428,7 +461,7 @@ export async function assembleReview(
     name: /\.json$/i.test(options.previous) ? 'previous-review.json' : 'previous-review.md',
   };
   const supplied = options.diff === undefined ? undefined : await reviewInput(cwd, options.diff, 'diff', signal);
-  const { diff, changed, target, scope } = supplied
+  const { diff, changed, target, scope, description } = supplied
     ? suppliedPatch(supplied, options.diff!, !!options.diffOnly)
     : await gitScope(options, fileRoot, await realpath(pathBase), signal);
 
@@ -440,7 +473,8 @@ export async function assembleReview(
       const included = explicit.has(path);
       // A patch can name local files or symlinks outside the review tree. Never inline those.
       const repoPath = outside(fileRoot, path) ? undefined : portablePath(relative(fileRoot, path));
-      if ((!included && repoPath === undefined) || binaryFile(path)) continue;
+      const allowBinary = included && !options.inline && allowsBinaryUpload(path);
+      if ((!included && repoPath === undefined) || (!allowBinary && binaryFile(path))) continue;
       const label = portablePath(options.inline && included
         ? (outside(pathBase, path) ? path : relative(pathBase, path))
         : (repoPath ?? basename(path)));
@@ -471,17 +505,19 @@ export async function assembleReview(
           throw new KaiError('USAGE', 'Could not read review file: ' + label);
         }
       }
-      if (binaryFile(path, bytes)) continue;
+      if (!allowBinary && binaryFile(path, bytes)) continue;
       files.push({ label, source, repoPath, bytes });
     }
   }
 
-  return { brief, guide, diff, diffSource: supplied?.source, previous, files, root, fileRoot, scope };
+  const scopeLine = 'Scope: ' + description + '. Files outside this scope are not part of the change.';
+  return { brief, guide, diff, diffSource: supplied?.source, previous, files, root, fileRoot, target, scope, scopeLine };
 }
 
 function suppliedPatch(material: Material, path: string, diffOnly: boolean) {
   const diff = material.bytes.toString('utf8');
-  return { diff, changed: diffOnly ? [] : diffPaths(diff), target: undefined, scope: '--diff ' + path };
+  return { diff, changed: diffOnly ? [] : diffPaths(diff), target: undefined, scope: '--diff ' + path,
+    description: 'a supplied patch' };
 }
 
 type ReviewMaterial = Awaited<ReturnType<typeof assembleReview>>;
@@ -505,17 +541,21 @@ function reviewInstructions(maxFindings: number, round: number, hasPrevious: boo
   return instructions(maxFindings) + (round === 1 ? '' : '\n\n' + followUpReview(round, hasPrevious));
 }
 
-export function inlineReview({ brief, guide, diff, previous, files }: ReviewMaterial, maxFindings = 10, round = 1) {
+export function inlineReview({ brief, guide, diff, previous, files, scopeLine }: ReviewMaterial, maxFindings = 10, round = 1) {
   const full = files.map(({ label, bytes }) => fileBlock(label, bytes.toString('utf8')));
   return reviewInstructions(maxFindings, round, !!previous) + '\n\n# BRIEF\n' + brief.bytes.toString('utf8') +
     (guide ? '\n\n# REVIEW GUIDE\n' + guide.bytes.toString('utf8') : '') + '\n\n# DIFF\n' + diff +
-    (previous ? '\n\n# PREVIOUS REVIEW\n' + previous.bytes.toString('utf8') : '') + '\n\n# FULL FILES\n' + full.join('\n\n');
+    (previous ? '\n\n# PREVIOUS REVIEW\n' + previous.bytes.toString('utf8') : '') +
+    '\n\n' + scopeLine + '\n\n# FULL FILES\n' + full.join('\n\n');
 }
 
-export function workspaceReview(paths: string[], maxFindings: number, round: number, guide: boolean, previous?: string) {
+export function workspaceReview(
+  paths: string[], scopeLine: string, maxFindings: number, round: number, guide: boolean, previous?: string,
+) {
   return [reviewInstructions(maxFindings, round, !!previous), '', 'The review material is in your workspace:',
     '- brief.md: the requirements (read it first)', ...(guide ? ['- review-guide.md: the reviewer guide'] : []),
     '- changes.diff.txt: the patch under review', ...(previous ? ['- ' + previous + ': the previous review'] : []),
+    scopeLine,
     ...paths.map(path => '- ' + path + ': full file'),
     'These files are attached to this message, so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
   ].join('\n');

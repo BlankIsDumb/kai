@@ -7,7 +7,7 @@ import { maxUploadBytes } from '../api/files.js';
 import { Discovery } from '../api/discovery.js';
 import { SiteData, type Economy, type Estimates, type Quota } from '../api/data.js';
 import { ChatStream } from '../api/sse.js';
-import { Threads } from '../api/threads.js';
+import { Threads, type Message } from '../api/threads.js';
 import { pullFiles } from '../api/workspace.js';
 import { keychain } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
@@ -22,8 +22,8 @@ import { ChatReferences, parseChatRef } from '../util/chatref.js';
 import { fileBlock, inlineFiles, inputGuard, portablePath, readStdin } from '../util/files.js';
 import { appendHistory, estimateCost, exactUsage, readHistory, round, totalUsage, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
-import { readReviewEntry, reviewKey, reviewSidecar, saveReviewEntry } from '../util/review-state.js';
-import { assembleReview, guardReviewSize, inlineReview, outside, parseReview, reviewChars, workspaceReview,
+import { readReviewEntry, readReviewThreadTokens, reviewKey, reviewSidecar, saveReviewEntry } from '../util/review-state.js';
+import { assembleReview, guardReviewSize, inlineReview, outside, parseReview, renderReview, reviewChars, workspaceReview,
   type RequestedFile, type ReviewInput } from '../util/review.js';
 
 export type SharedOptions = OutputOptions & {
@@ -217,9 +217,19 @@ async function saveReview(
   };
   const header = Object.entries(fields).map(([name, value]) =>
     '- ' + name + ': ' + redact(String(value ?? 'n/a')).replace(/[\r\n]/g, ' ')).join('\n');
-  await writeAtomic(path, '# kai review\n\n' + header + '\n\n' + markdown.trimEnd() + '\n');
+  await writeAtomic(path, '# kai review\n\n' + header + '\n\n' + markdown + (markdown.endsWith('\n') ? '' : '\n'));
   await writeAtomic(path.slice(0, path.length - extension.length) + '.json', reviewSidecar(result, redact));
   result.out = options.out;
+}
+
+function latestAssistantContext(messages: Message[]) {
+  let latest: Message | undefined;
+  for (const message of messages) {
+    if (message.role === 'assistant' && (!latest || message.createdAt >= latest.createdAt)) latest = message;
+  }
+  const { promptTokens, completionTokens } = latest?.metadata ?? {};
+  const tokens = (value: number | null | undefined) => value != null && value >= 0 && Number.isSafeInteger(value) ? value : 0;
+  return tokens(promptTokens) + tokens(completionTokens);
 }
 
 export async function runRequest(
@@ -244,30 +254,45 @@ export async function runRequest(
   let raw: number | null = null;
   let stateKey: string | undefined;
   let lastPromptTokens: number | null = null;
-  let parsed: ReturnType<typeof parseReview> | undefined;
+  let assembled: Awaited<ReturnType<typeof assembleReview>> | undefined;
+  type ReviewAnswer = { stream: ChatStream; parsed: ReturnType<typeof parseReview> };
+  let answer: ReviewAnswer | undefined;
+  let lastValidAnswer: ReviewAnswer | undefined;
+  let firstTurnCompleted = false;
+  let report = '';
   let settleReviewQuota: (() => Promise<void>) | undefined;
   const requestedFiles: RequestedFile[] = [];
   let requestError: KaiError | undefined;
-  const warn = (message: string) => {
+  const reviewProgress = review && !shared.quiet && !shared.json && !shared.streamJson
+    ? new ChatRenderer(process, redact) : undefined;
+  const warn = (message: string, prefix = true) => {
     message = redact(message);
     result.warnings.push(message);
-    output.event({ type: 'warning', message });
+    reviewProgress?.stopSpinner();
+    if (prefix) output.event({ type: 'warning', message });
+    else output.note(message);
   };
-  const newStream = () => new ChatStream(event => output.event(event), redact);
+  const newStream = () => new ChatStream(event => {
+    if (review && event.type === 'text') return;
+    if (event.type === 'tool') reviewProgress?.stopSpinner();
+    output.event(event);
+  }, redact);
   let stream = newStream();
-  const copyStream = () => {
-    result.text = redact(stream.text);
-    result.threadId = stream.threadId === null ? result.threadId : redact(stream.threadId);
-    result.modelUsed = stream.modelUsed === null ? null : redact(stream.modelUsed);
+  const copyStream = (from = stream) => {
+    result.text = redact(from.text);
+    result.threadId = from.threadId === null ? result.threadId : redact(from.threadId);
+    result.modelUsed = from.modelUsed === null ? null : redact(from.modelUsed);
     swapped ||= !!result.model && !!result.modelUsed && appearsSwapped(result.model, result.modelUsed);
-    result.finishReason = stream.finishReason === null ? null : redact(stream.finishReason);
-    result.toolCalls = stream.toolCalls;
-    result.truncated = stream.finishReason === 'length';
+    result.finishReason = from.finishReason === null ? null : redact(from.finishReason);
+    result.toolCalls = from.toolCalls;
+    result.truncated = from.finishReason === 'length';
   };
-  const parseAnswer = () => {
-    parsed = parseReview(stream.text, review?.maxFindings);
-    result.review = { ...parsed.review, round: result.review!.round, requestedFiles };
-    result.verdict = parsed.verdict;
+  const recordAnswer = () => {
+    const parsed = parseReview(stream.text, review?.maxFindings, result.review!.round);
+    if (!parsed.requestOnly) {
+      answer = { stream, parsed };
+      if (parsed.jsonVerdict) lastValidAnswer = answer;
+    }
     for (const message of parsed.warnings) warn(message);
     return parsed;
   };
@@ -290,7 +315,6 @@ export async function runRequest(
 
     let prompt = '';
     let attachments: Attachment[] = [];
-    let assembled: Awaited<ReturnType<typeof assembleReview>> | undefined;
     let materialChars = 0;
     let fullNames: string[] = [];
     const attached = new Set<string>();
@@ -373,9 +397,13 @@ export async function runRequest(
       result.review!.round = roundNumber;
       lastPromptTokens = sameThread ? entry.promptTokens : null;
       contextTokens = lastPromptTokens ?? 0;
+      if (thread !== undefined && result.threadId !== null) {
+        lastPromptTokens = await readReviewThreadTokens(storage.data, result.threadId);
+        contextTokens = lastPromptTokens ?? latestAssistantContext(await threads.getMessages(result.threadId, signal));
+      }
       const maxFindings = review.maxFindings ?? 10;
       prompt = review.inline ? inlineReview(assembled, maxFindings, roundNumber) :
-        workspaceReview(fullNames, maxFindings, roundNumber, !!assembled.guide, assembled.previous?.name);
+        workspaceReview(fullNames, assembled.scopeLine, maxFindings, roundNumber, !!assembled.guide, assembled.previous?.name);
       initialEstimate = guardReviewSize(materialChars, review.maxTokens ?? 150_000, contextTokens);
       inputGuard(prompt, shared.maxInput, true);
       if (autoContinued) warn('review round ' + roundNumber + ', continuing chat ' + result.threadId +
@@ -431,10 +459,16 @@ export async function runRequest(
       }
       const startedAt = Date.now();
       stream = newStream();
-      const proposedId = await sendChat(http, stream, {
-        model: selected.model, effort: selected.effort, prompt: text,
-        thread: result.threadId ?? undefined, web: !review && selected.web, files, signal,
-      }, options.timeout);
+      reviewProgress?.startSpinner('reviewing', true);
+      let proposedId: string;
+      try {
+        proposedId = await sendChat(http, stream, {
+          model: selected.model, effort: selected.effort, prompt: text, requireAccepted: !!review,
+          thread: result.threadId ?? undefined, web: !review && selected.web, files, signal,
+        }, options.timeout);
+      } finally {
+        reviewProgress?.stopSpinner();
+      }
       copyStream();
       if (result.truncated) warn('The response was truncated (finish reason: length).');
       if (result.modelUsed && appearsSwapped(selected.model, result.modelUsed)) {
@@ -473,6 +507,7 @@ export async function runRequest(
     if (result.threadId !== null && verifiedEpoch !== auth.store.loadedEpoch) await refs.verifyThread(result.threadId);
     const quota = beforeUpload && !shared.lock ? beforeUpload : await check(costChars, !!files);
     const first = await send(prompt, files);
+    firstTurnCompleted = true;
     const settleQuota = async () => {
       try {
         await measure(data, quota, result, signal);
@@ -500,105 +535,131 @@ export async function runRequest(
     if (review && assembled) {
       lastPromptTokens = result.usage?.promptTokens ?? lastPromptTokens;
       let priorEstimate = result.usage?.promptTokens ?? initialEstimate;
-      let { needFiles } = parseAnswer();
+      let reply = recordAnswer();
+      const { root, fileRoot, target } = assembled;
+      const maxRequestedBytes = 160 * 1024;
       let sentFiles = 0;
-      for (let extra = 1; extra <= 2 && needFiles.length && !review.noAutoFiles && result.threadId; extra++) {
+      let sentBytes = 0;
+      const addRequest = (path: string, reason: string) => {
+        const request: RequestedFile = { path: redact(path), sent: false, reason };
+        requestedFiles.push(request);
+        return request;
+      };
+      const sendExtra = async (
+        batch: { file: Attachment; request: RequestedFile }[], skipped: RequestedFile[], extra?: number,
+      ) => {
+        const displayPath = (path: string) => path.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+        const names = batch.map(({ file }) => displayPath(redact(review.inline ? file.path : file.name)));
+        let followUp = 'Here are the files you asked for: ' + (names.join(', ') || 'none') + '.' +
+          (skipped.length ? ' Not sent: ' + skipped.map(({ path, reason }) => displayPath(path) + ' (' + reason + ')').join(', ') : '');
+        if (review.inline && batch.length) {
+          for (const { file } of batch) followUp += '\n\n' + fileBlock(file.path, Buffer.from(file.bytes).toString('utf8'));
+          followUp += '\n\n';
+        } else followUp += ' ';
+        followUp += 'Now give the complete review as the json block.';
+        if (extra === undefined || extra === 2) followUp += ' Do not request more files.';
+        const batchChars = batch.reduce((total, { file }) => total + file.chars, 0);
+        const estimated = guardReviewSize(batchChars, review.maxTokens ?? 150_000, priorEstimate);
+        const originalQuota = result.quota.before;
+        const epoch = http.session.loadedEpoch;
+        try {
+          await check(priorEstimate * 4 + (review.inline ? 0 : batchChars) + followUp.length, true);
+        } finally {
+          // Recheck the current budget before each message, but measure against the first baseline.
+          result.quota.before = originalQuota;
+        }
+        if (extra !== undefined) {
+          const count = batch.length + skipped.length;
+          warn('the reviewer asked for ' + count + (count === 1 ? ' file; sending ' : ' files; sending ') +
+            batch.length + ' (extra round ' + extra + ' of 2)');
+        }
+        let turn: Awaited<ReturnType<typeof send>>;
+        try {
+          const files = !review.inline && batch.length ? await upload(batch.map(({ file }) => file)) : undefined;
+          if (epoch !== http.session.loadedEpoch) {
+            throw new KaiError('AUTH_REQUIRED', 'The sign-in changed during the review. Run the request again.');
+          }
+          turn = await send(followUp, files);
+        } catch (error) {
+          for (const { request } of batch) request.reason = 'send failed';
+          answer = lastValidAnswer;
+          throw error;
+        }
+        // Posting the uploads alone does not establish that the thread received them.
+        for (const { request } of batch) {
+          request.sent = true;
+          request.reason = null;
+        }
+        result.files!.push(...names);
+        // An extra answer may not be in history yet. A timestamp fallback could count the preceding answer twice.
+        const extraUsage = await readUsage(turn, false);
+        usages.push(extraUsage);
+        result.usage = totalUsage(usages);
+        lastPromptTokens = extraUsage?.promptTokens ?? lastPromptTokens;
+        priorEstimate = extraUsage?.promptTokens ?? estimated;
+        return recordAnswer();
+      };
+
+      for (let extra = 1; extra <= 2 && reply.needFiles.length && !review.noAutoFiles && result.threadId; extra++) {
         const batch: { file: Attachment; request: RequestedFile }[] = [];
         const skipped: RequestedFile[] = [];
-        for (const path of needFiles) {
+        let batchBytes = 0;
+        for (const path of reply.needFiles) {
           signal.throwIfAborted();
-          const request: RequestedFile = { path: redact(path), sent: false, reason: 'not sent' };
-          requestedFiles.push(request);
+          const request = addRequest(path, 'not sent');
           const choice = redact(path) !== path ? { reason: 'looks like a secret' }
             : sentFiles + batch.length >= 20 ? { reason: 'file limit reached' }
-            : assembled.root ? await reviewRequestedAttachment(assembled.fileRoot, path, attached, !!review.inline, signal)
-              : { reason: 'not tracked' };
+            : root ? await reviewRequestedAttachment(fileRoot, target, path, attached, signal) : { reason: 'not tracked' };
           if ('file' in choice) {
             const { file } = choice;
+            if (sentBytes + batchBytes + file.bytes.byteLength > maxRequestedBytes) {
+              request.reason = 'run limit reached; add it with --include';
+              skipped.push(request);
+              continue;
+            }
             if (!review.inline) {
               // A workspace name can collide after .txt suffixing or with reserved review material.
               while (workspaceNames.has(file.name)) file.name = 'files/' + file.name;
               workspaceNames.add(file.name);
             }
             batch.push({ file, request });
+            batchBytes += file.bytes.byteLength;
             attached.add(file.path);
           } else {
             request.reason = choice.reason;
             skipped.push(request);
           }
         }
-        const displayPath = (path: string) => path.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
-        const names = batch.map(({ file }) => displayPath(redact(review.inline ? file.path : file.name)));
-        let followUp = 'Here are the files you asked for: ' + (names.join(', ') || 'none') + '.' +
-          (skipped.length ? ' Not sent: ' + skipped.map(({ path, reason }) => displayPath(path) + ' (' + reason + ')').join(', ') : '') +
-          ' Now give the complete review again in the full output format, ending with the json block.';
-        const batchChars = batch.reduce((total, { file }) => total + file.chars, 0);
-        const estimated = guardReviewSize(batchChars, review.maxTokens ?? 150_000, priorEstimate);
-        const originalQuota = result.quota.before;
-        const epoch = auth.store.loadedEpoch;
-        try {
-          await check(priorEstimate * 4 + batchChars + followUp.length, true);
-        } finally {
-          // Recheck the current budget before each message, but measure against the first baseline.
-          result.quota.before = originalQuota;
-        }
-        output.endText();
-        warn('the reviewer asked for ' + needFiles.length + ' files; sending ' + batch.length +
-          ' (extra round ' + extra + ' of 2)');
-        let extraFiles;
-        if (review.inline) {
-          for (const { file } of batch) followUp += '\n\n' + fileBlock(file.path, Buffer.from(file.bytes).toString('utf8'));
-        } else if (batch.length) {
-          extraFiles = await upload(batch.map(({ file }) => file));
-        }
-        if (epoch !== auth.store.loadedEpoch) {
-          throw new KaiError('AUTH_REQUIRED', 'The sign-in changed during the review. Run the request again.');
-        }
-        signal.throwIfAborted();
-        for (const { request } of batch) {
-          request.sent = true;
-          request.reason = null;
-        }
+        reply = await sendExtra(batch, skipped, extra);
         sentFiles += batch.length;
-        result.files!.push(...names);
-        // An extra answer may not be in history yet. A timestamp fallback could count the preceding answer twice.
-        const extraUsage = await readUsage(await send(followUp, extraFiles), false);
-        usages.push(extraUsage);
-        result.usage = totalUsage(usages);
-        lastPromptTokens = extraUsage?.promptTokens ?? lastPromptTokens;
-        priorEstimate = extraUsage?.promptTokens ?? estimated;
-        ({ needFiles } = parseAnswer());
+        sentBytes += batchBytes;
       }
-      if (needFiles.length) {
+      if (reply.needFiles.length) {
         const reason = review.noAutoFiles ? 'automatic file requests disabled' :
           result.threadId ? 'extra round limit reached' : 'no review thread';
-        for (const path of needFiles) requestedFiles.push({ path: redact(path), sent: false, reason });
+        const skipped = reply.needFiles.map(path => addRequest(path, reason));
         if (!review.noAutoFiles && result.threadId) {
-          warn('The reviewer still wanted: ' + needFiles.map(redact).join(', ') + '. Add them with --include.');
+          warn('The reviewer still wanted: ' + skipped.map(({ path }) => path).join(', ') + '. Add them with --include.', false);
+        }
+        if (reply.requestOnly && result.threadId) {
+          // The file rounds are over. Ask once for the report with the material already in the thread.
+          reply = await sendExtra([], skipped);
+          for (const path of reply.needFiles) addRequest(path, reason);
         }
       }
     }
     settleReviewQuota = undefined;
     await settleQuota();
-    if (review && assembled && parsed) {
-      if (result.verdict === 'UNKNOWN') warn('The review did not contain a parseable verdict.');
-      try {
-        await saveReview(review, result, chars, assembled.scope, redact(parsed.markdown), redact);
-      } catch {
-        requestError = new KaiError('USAGE', 'Could not write the review output file.');
-        if (result.truncated) warn(requestError.message);
-      }
-      if (!requestError && review.failOn !== 'never' &&
-          (result.verdict === 'FAIL' || (review.failOn === 'issues' && result.verdict === 'PASS WITH ISSUES'))) {
-        requestError = new KaiError('REVIEW_FAIL', 'Review verdict: ' + result.verdict + '.');
-      }
-    }
-
     if (result.truncated) requestError = new KaiError('TRUNCATED', 'The response was truncated.');
   } catch (error) {
-    if (!parsed) {
-      copyStream();
-      if (review && sent) parseAnswer();
+    if (!review) copyStream();
+    if (review && !firstTurnCompleted && stream.accepted) {
+      // A stream can disconnect after delivering a complete fenced review.
+      const parsed = parseReview(stream.text, review.maxFindings, result.review!.round);
+      if (parsed.jsonVerdict) {
+        answer = lastValidAnswer = { stream, parsed };
+        for (const message of parsed.warnings) warn(message);
+      }
     }
     if (error instanceof PreflightBudgetError) {
       const { dailyPct, combinedPct } = error.estimated;
@@ -610,12 +671,40 @@ export async function runRequest(
     if (runSignal.aborted) requestError = failure(undefined, runSignal);
     result.durationSec = duration();
     try {
-      if (sent && result.model && result.effort) {
-        if (stateKey && result.threadId && result.review) {
+      if (review && assembled) {
+        result.review!.requestedFiles = requestedFiles;
+        if (answer) {
+          const { parsed } = answer;
+          copyStream(answer.stream);
+          result.review = { ...parsed.review, requestedFiles };
+          result.verdict = parsed.verdict;
+          report = parsed.review.json === 'ok' ? redact(renderReview(parsed)) : result.text;
+          if (result.verdict === 'UNKNOWN') warn('The review did not contain a parseable verdict.');
           try {
+            await saveReview(review, result, chars, assembled.scope, report, redact);
+          } catch {
+            const error = new KaiError('USAGE', 'Could not write the review output file.');
+            if (requestError) warn(error.message);
+            else requestError = error;
+          }
+          if (!requestError && review.failOn !== 'never' &&
+              (result.verdict === 'FAIL' || (review.failOn === 'issues' && result.verdict === 'PASS WITH ISSUES'))) {
+            requestError = new KaiError('REVIEW_FAIL', 'Review verdict: ' + result.verdict + '.');
+          }
+        } else {
+          result.text = '';
+          result.toolCalls = [];
+          if (!requestError && stream.accepted) warn('The review did not contain a parseable verdict.');
+        }
+      }
+      if (sent && result.model && result.effort) {
+        if (stateKey && result.threadId && lastValidAnswer) {
+          try {
+            const { parsed } = lastValidAnswer;
+            const saved = { ...result, verdict: parsed.verdict, review: { ...parsed.review, requestedFiles } };
             await saveReviewEntry(storage.data, stateKey, {
-              threadId: result.threadId, round: result.review.round, model: redact(result.model), promptTokens: lastPromptTokens,
-            }, reviewSidecar(result, redact));
+              threadId: result.threadId, round: parsed.review.round, model: redact(result.model), promptTokens: lastPromptTokens,
+            }, reviewSidecar(saved, redact));
           } catch {
             warn('Could not save the review session.');
           }
@@ -641,6 +730,7 @@ export async function runRequest(
   result.error = requestError
     ? { code: requestError.code, message: auth?.http.redact(requestError.message) ?? requestError.message }
     : null;
+  if (report && !shared.json && !shared.streamJson) output.event({ type: 'text', delta: report });
   output.finish(result);
   return requestError?.exitCode ?? 0;
 }

@@ -5,7 +5,7 @@ import type { Http } from '../api/http.js';
 import { KaiError } from '../errors.js';
 import { isMissing } from '../paths.js';
 import { binaryFile, checkPullPath, portablePath, pullPath } from './files.js';
-import { gitRoot, outside, runGit } from './review.js';
+import { gitBytes, gitRoot, outside, runGit } from './review.js';
 
 export type Attachment = { path: string; name: string; bytes: Uint8Array; chars: number };
 export type LocalAttachment = {
@@ -72,31 +72,57 @@ export async function readAttachment(base: string, absolute: string, signal?: Ab
 }
 
 export async function reviewRequestedAttachment(
-  root: string, requested: string, attached: ReadonlySet<string>, inline: boolean, signal: AbortSignal,
+  root: string, target: string | undefined, requested: string, attached: ReadonlySet<string>, signal: AbortSignal,
 ): Promise<{ file: Attachment } | { reason: string }> {
-  const path = pullPath(root, requested);
+  // A trailing slash can identify a folder, but must never turn into a request for a file.
+  const folderHint = /[\\/]$/.test(requested);
+  const path = pullPath(root, requested.replace(/[\\/]+$/, ''));
   if (!path || path.path.split('/').some(part => part.toLowerCase() === '.git')) return { reason: 'outside the repo' };
   if (looksSecret(path.path)) return { reason: 'looks like a secret' };
   if (attached.has(path.path)) return { reason: 'already attached' };
+  const folder = { reason: 'a folder; ask for files' };
+  const binary = { reason: 'binary; add it with --include' };
+  const tooLarge = (size: number) => ({
+    reason: 'too large for an automatic request (' + Math.ceil(size / 1024) + ' KB); add it with --include',
+  });
+  const maxBytes = 64 * 1024;
+  let local;
+  if (target === undefined) {
+    local = await lstat(path.target).catch(() => undefined);
+    if (local?.isDirectory() && await checkPullPath(root, path, true).catch(() => false)) return folder;
+  }
   try {
-    // Treat reviewer-supplied paths literally, including pathspec metacharacters.
-    const tracked = await runGit(root, ['--literal-pathspecs', 'ls-files', '-z', '--error-unmatch', '--', path.path], signal);
-    if (!tracked.split('\0').includes(path.path)) return { reason: 'not tracked' };
+    // Match literal paths in the selected snapshot. Descendant matches identify a directory.
+    const command = target ? ['ls-tree', '-r', '--name-only', '-z', target] : ['ls-files', '-z'];
+    const tracked = (await runGit(root, ['--literal-pathspecs', ...command, '--', path.path], signal)).split('\0');
+    if (tracked.some(entry => entry.startsWith(path.path + '/'))) return folder;
+    if (!tracked.includes(path.path) || folderHint) return { reason: 'not tracked' };
   } catch {
     signal.throwIfAborted();
     return { reason: 'not tracked' };
   }
   try {
-    const source = await realpath(path.target);
-    if (outside(root, source)) return { reason: 'outside the repo' };
-    if (looksSecret(source)) return { reason: 'looks like a secret' };
-    if (!(await checkPullPath(root, path))) return { reason: 'not found' };
-    const file = await readAttachment(root, path.target, signal, source);
-    if (inline && binaryFile(path.path, file.bytes)) return { reason: 'binary' };
-    return { file };
+    if (binaryFile(path.path)) return binary;
+    let bytes: Buffer;
+    if (target !== undefined) {
+      const blob = target + ':' + path.path;
+      const size = Number((await runGit(root, ['cat-file', '-s', blob], signal)).trim());
+      if (size > maxBytes) return tooLarge(size);
+      bytes = await gitBytes(root, ['show', blob], signal);
+    } else {
+      const source = await realpath(path.target);
+      if (outside(root, source)) return { reason: 'outside the repo' };
+      if (looksSecret(source)) return { reason: 'looks like a secret' };
+      if (!local?.isFile() || !(await checkPullPath(root, path))) return { reason: 'not found' };
+      if (local.size > maxBytes) return tooLarge(local.size);
+      bytes = await readFile(source, { signal });
+    }
+    // Recheck the bytes in case the working file or index changed between the size check and the read.
+    if (bytes.byteLength > maxBytes) return tooLarge(bytes.byteLength);
+    if (binaryFile(path.path, bytes)) return binary;
+    return { file: prepareAttachment(path.path, bytes, root) };
   } catch (error) {
     signal.throwIfAborted();
-    if (error instanceof AttachmentRuleError) return { reason: error.reason === 'binary' ? 'binary' : 'too large' };
     return { reason: 'not found' };
   }
 }

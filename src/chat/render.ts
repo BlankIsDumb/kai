@@ -23,16 +23,16 @@ export class ChatRenderer {
     return this.redact(noControls(this.redact(text)));
   }
 
-  startSpinner(status?: string) {
+  startSpinner(status?: string, elapsed = false) {
     this.stopSpinner();
-    if (!this.stderrStyle.isColorSupported) return;
+    if (elapsed ? this.io.stderr.isTTY !== true : !this.stderrStyle.isColorSupported) return;
     const start = Date.now();
-    const label = status === undefined ? undefined : this.safeLine(status);
+    const label = status === undefined ? 'thinking' : this.safeLine(status);
     let frame = 0;
     const draw = () => {
       const seconds = Math.floor((Date.now() - start) / 1000);
-      this.io.stderr.write('\r' + frames[frame++ % frames.length] + ' ' +
-        (label ?? 'thinking ' + seconds + 's'));
+      this.io.stderr.write('\r' + frames[frame++ % frames.length] + ' ' + label +
+        (elapsed || status === undefined ? ' ' + seconds + 's' : ''));
     };
     draw();
     this.spinner = setInterval(draw, 100);

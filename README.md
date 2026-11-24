@@ -122,8 +122,10 @@ Workspace reviews upload `brief.md`, optional `review-guide.md`, `changes.diff.t
 review and the selected full files. `--inline` puts the same material into the message. `--diff-only` omits
 full files from the initial message. `--max-findings <n>` caps findings at 1–50, default 10.
 `--max-tokens <n>` sets the estimated context limit at 1,000–2,000,000, default 150,000.
-`--no-auto-files` disables automatic file requests. Normally Kai can send up to 20 additional tracked files
-over two extra messages in the same chat.
+`--no-auto-files` disables automatic file fulfillment. Kai can send up to 20 additional tracked text files
+over two extra file rounds in the same chat, with limits of 64 KB per file and 160 KB total. Automatic
+requests use the selected commit or index for `--commit`, `--range` and `--staged`. Use `--include` to
+add larger files or supported binary attachments explicitly in workspace mode.
 
 Run the same repo and brief again to continue the review within 14 days.
 
@@ -140,11 +142,13 @@ kai review --brief docs/spec.md --staged --previous first-review.json
 `--thread <chat>` selects an existing chat by id or last-list number. A stdin brief needs `--thread` to
 continue a review. `--previous <file>` accepts Markdown or JSON and starts round 2 in a new chat by default.
 
-`--json` adds a `review` object with `json` (`ok`, `missing` or `invalid`), `round`, `requirements`,
+The reviewer replies with a JSON block. Kai renders it as Markdown for the terminal and `--out review.md`.
+If the block is missing or invalid, Kai shows the raw reply instead. `--json` keeps the raw reply in
+`text` and adds a `review` object with `json` (`ok`, `missing` or `invalid`), `round`, `requirements`,
 `unrequested`, `findings`, `previous`, `nits` and `requestedFiles` (path, sent and reason for each request).
-Structured lists are null if parsing fails. `--out review.md` saves Markdown without the final JSON block
-and writes `review.json` next to it with those fields plus `verdict`, `model`, `threadId` and `usage`.
-`--out review.json` writes that JSON file alone.
+Kai drops malformed list entries. Structured lists are null if the block is missing or invalid.
+`--out review.md` also writes `review.json` next to it with the review fields plus `verdict`, `model`,
+`threadId` and `usage`. `--out review.json` writes that JSON file alone.
 
 ## Exit codes
 

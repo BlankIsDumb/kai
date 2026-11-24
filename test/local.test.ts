@@ -164,7 +164,8 @@ test('uses an explicit patch verbatim outside Git and includes its changed text 
   const result = await assembleReview({ brief: 'brief', base: 'HEAD', diff: 'patch' }, dir);
   expect(diffPaths(patch)).toEqual(['a.txt']);
   expect(result.files.map(file => file.label)).toEqual(['a.txt']);
-  expect(inlineReview(result)).toContain('# DIFF\n' + patch + '\n\n# FULL FILES');
+  expect(inlineReview(result)).toContain('# DIFF\n' + patch +
+    '\n\nScope: a supplied patch. Files outside this scope are not part of the change.\n\n# FULL FILES');
 });
 
 test('includes mode-only patch context and accepts an explicit include outside the review tree', async () => {

@@ -9,7 +9,7 @@ import type { Message, Thread } from '../src/api/threads.js';
 import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
 import { budgetGuard, runRequest, setTerminalCheck, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
 import { emptyResult, Output } from '../src/output.js';
-import { paths } from '../src/paths.js';
+import * as localPaths from '../src/paths.js';
 import { inlineFiles, portablePath } from '../src/util/files.js';
 import { takeLock } from '../src/util/lock.js';
 import { runGit } from '../src/util/review.js';
@@ -20,6 +20,7 @@ vi.mock('node:timers/promises', async importOriginal => ({
 }));
 
 const fixture = (name: string) => readFile(join('docs', 'fixtures', name), 'utf8');
+const { paths } = localPaths;
 const scratch: string[] = [];
 const shared: SharedOptions = { maxInput: 600_000, lockWait: 0, lock: true, json: true, quiet: true };
 const ask = { timeout: 30 };
@@ -34,7 +35,7 @@ afterEach(async () => {
   await Promise.all(scratch.splice(0).map(path => rm(path, { force: true, recursive: true })));
 });
 
-async function setup(events: string | string[], economyEnabled = false, messagesStatus = 200) {
+async function setup(events: string | (string | Response)[], economyEnabled = false, messagesStatus = 200) {
   await mkdir('.tmp-test', { recursive: true });
   const dir = await mkdtemp(resolve('.tmp-test', 'request-'));
   scratch.push(dir);
@@ -86,6 +87,7 @@ async function setup(events: string | string[], economyEnabled = false, messages
       chats.push(JSON.parse(String(init?.body)));
       const turn = typeof events === 'string' ? events : events[chats.length - 1];
       if (turn === undefined) throw new Error('An unexpected review message was sent.');
+      if (turn instanceof Response) return turn;
       return new Response(turn, { headers: { 'content-type': 'text/event-stream' } });
     }
     if (url.pathname === '/api/workspace/file') {
@@ -125,6 +127,18 @@ async function capture(fn: () => Promise<number>, machine = true) {
   } finally {
     out.mockRestore();
     err.mockRestore();
+  }
+}
+
+async function withStderrTty<T>(isTTY: boolean, run: () => Promise<T>) {
+  const stderr = process.stderr;
+  const descriptor = Object.getOwnPropertyDescriptor(stderr, 'isTTY');
+  Object.defineProperty(stderr, 'isTTY', { configurable: true, value: isTTY });
+  try {
+    return await run();
+  } finally {
+    if (descriptor) Object.defineProperty(stderr, 'isTTY', descriptor);
+    else Reflect.deleteProperty(stderr, 'isTTY');
   }
 }
 
@@ -532,6 +546,7 @@ test.each([false, true])('review workspace prompt and uploads honor --diff-only 
     'The review material is in your workspace:',
     '- brief.md: the requirements (read it first)',
     '- changes.diff.txt: the patch under review',
+    'Scope: a supplied patch. Files outside this scope are not part of the change.',
     ...(diffOnly ? [] : ['- ' + label + ': full file']),
     'These files are attached to this message, so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
   ].join('\n');
@@ -574,18 +589,7 @@ test.each([false, true])('review --inline sends the structured instructions and 
     "- If you need a file that is not attached to judge something, list its repository path in needFiles instead of",
     "  guessing.",
     "",
-    "Output: first a Markdown report:",
-    "VERDICT: PASS | PASS WITH ISSUES | FAIL",
-    "## REQUIREMENTS",
-    "one line per brief requirement: met / partial / missing, with file:line evidence",
-    "## UNREQUESTED CHANGES",
-    "none, or a list",
-    "## FINDINGS",
-    "numbered; [severity] [kind] file:line, then the scenario and a suggested fix",
-    "## NITS",
-    "short list",
-    "",
-    "Then end your answer with exactly one fenced json block, and nothing after it:",
+    "Output: reply with exactly one fenced json block and nothing else:",
     "{\"verdict\": \"PASS\" | \"PASS WITH ISSUES\" | \"FAIL\",",
     " \"requirements\": [{\"id\": \"<brief item id or short name>\", \"status\": \"met\" | \"partial\" | \"missing\", \"where\": \"<file:line or null>\", \"note\": \"<short>\"}],",
     " \"unrequested\": [\"<short description>\"],",
@@ -593,12 +597,16 @@ test.each([false, true])('review --inline sends the structured instructions and 
     " \"previous\": [],",
     " \"needFiles\": [],",
     " \"nits\": [\"<short>\"]}",
+    'Leave "previous" empty unless this is a follow-up round that asks you to fill it.',
+    'If you need files that are not attached, do not write the review yet: reply with only {"needFiles": ["<repository path>", ...]} in the json block, and you will receive them.',
     '',
     '# BRIEF',
     'requirement\r\n',
     '',
     '# DIFF',
     'patch\r\n',
+    '',
+    'Scope: a supplied patch. Files outside this scope are not part of the change.',
     '',
     '# FULL FILES',
     diffOnly ? '' : '<file path="Foo.cs">\ncontext\r\n\n</file>',
@@ -678,14 +686,16 @@ test('workspace reviews skip oversize changed files and reject an oversize manda
   expect(uploads).toHaveLength(2);
 });
 
-const reviewReport = (structured: Record<string, unknown> = {}, markdown = 'VERDICT: PASS\n\n## REQUIREMENTS\nMet.') =>
-  markdown + '\n\n```json\n' + JSON.stringify({ verdict: 'PASS', ...structured }) + '\n```';
+const jsonBlock = (value: Record<string, unknown>) => '```json\n' + JSON.stringify(value) + '\n```';
+const reviewReport = (structured: Record<string, unknown> = {}) => jsonBlock({ verdict: 'PASS', ...structured });
 
-const reviewAnswer = (structured: Record<string, unknown> = {}, options: { markdown?: string; id?: string; thread?: string } = {}) =>
+const reviewAnswer = (structured: Record<string, unknown> = {}, options: { raw?: string; id?: string; thread?: string } = {}) =>
   sse({ type: 'start', messageId: options.id ?? fixtureMessage }, { type: 'data-threadid', data: options.thread ?? fixtureThread },
-    { type: 'text-delta', id: 'text', delta: reviewReport(structured, options.markdown) }, { type: 'finish', finishReason: 'stop' }, '[DONE]');
+    { type: 'text-delta', id: 'text', delta: options.raw ?? reviewReport(structured) }, { type: 'finish', finishReason: 'stop' }, '[DONE]');
 
-async function reviewFixture(events: string[], extra: Partial<ReviewOptions> = {}) {
+const requestAnswer = (needFiles: string[]) => reviewAnswer({}, { raw: jsonBlock({ needFiles }) });
+
+async function reviewFixture(events: (string | Response)[], extra: Partial<ReviewOptions> = {}) {
   const api = await setup(events);
   const repo = await reviewRepo(api.storage.data);
   await writeFile(join(repo, 'brief.md'), 'Fixture requirements');
@@ -757,14 +767,15 @@ test.each(['brief', 'guide'] as const)('rejects empty and TTY stdin for the %s b
   }
 });
 
-test('saves Markdown without the final JSON block and writes only JSON when asked', async () => {
-  const { repo, run } = await reviewFixture([reviewAnswer(), reviewAnswer()]);
+test('saves rendered Markdown with a sidecar and writes only JSON when asked', async () => {
+  const requirements = [{ id: 'a', status: 'met', where: 'a.ts:4', note: 'Met.' }];
+  const { repo, run } = await reviewFixture([reviewAnswer({ requirements }), reviewAnswer({ requirements })]);
   await writeFile(join(repo, 'guide.md'), 'Guide');
   const result = await run({ out: 'reports/report.md', guide: 'guide.md' });
   expect(result.exit).toBe(0);
   const saved = await readFile(join(repo, 'reports/report.md'), 'utf8');
   expect(saved).toContain('- Round: 1\n- Guide: guide.md\n- Scope: --diff change.patch\n- Requested files: none');
-  expect(saved).toContain('## REQUIREMENTS\nMet.');
+  expect(saved).toContain('## REQUIREMENTS\n- a: met — a.ts:4 — Met.');
   expect(saved).not.toContain('```');
   const body = result.events[0];
   const expected = { ...body.review, verdict: body.verdict, threadId: body.threadId, model: body.model, usage: body.usage };
@@ -780,6 +791,9 @@ test('continues the cached review, publishes its round and exact prompt usage, a
     reviewAnswer(), reviewAnswer(), reviewAnswer({}, { thread: 'different_review_thread' }),
   ]);
   expect((await run()).events[0].review.round).toBe(1);
+  const [key, firstEntry] = Object.entries(JSON.parse(await readFile(entries, 'utf8')))[0] as
+    [string, { resultFile: string }];
+  expect(firstEntry.resultFile).toBe(join(storage.data, 'reviews', key + '.r1.json'));
   await writeFile(join(repo, 'change.patch'), 'Recomputed patch');
   const two = await run();
   expect(two.exit).toBe(0);
@@ -788,11 +802,11 @@ test('continues the cached review, publishes its round and exact prompt usage, a
   expect(chats[1]).toMatchObject({ id: fixtureThread });
   expect(prompt(1)).toContain('This is round 2 of the same review. Since the previous round, the author changed the code to address the\nfindings.');
   expect(uploads.at(-1)?.content).toBe('Recomputed patch');
-  const [key] = Object.keys(JSON.parse(await readFile(entries, 'utf8')));
-  const entry = JSON.parse(await readFile(entries, 'utf8'))[key!];
+  const entry = JSON.parse(await readFile(entries, 'utf8'))[key];
   expect(entry).toMatchObject({ threadId: fixtureThread, round: 2, model: 'gpt-6-1-sol', promptTokens: 7995,
-    resultFile: join(storage.data, 'reviews', key + '.json') });
+    resultFile: join(storage.data, 'reviews', key + '.r2.json') });
   expect(JSON.parse(await readFile(entry.resultFile, 'utf8'))).toMatchObject({ round: 2, json: 'ok', threadId: fixtureThread });
+  await expect(stat(firstEntry.resultFile)).rejects.toMatchObject({ code: 'ENOENT' });
   expect((await run({ fresh: true })).events[0].review.round).toBe(1);
   expect(chats[2]).not.toHaveProperty('id');
   expect(checks).toEqual([fixtureThread]);
@@ -835,7 +849,8 @@ test('resolves an explicit thread by list number and attaches previous reviews w
   expect(chats[2]).not.toHaveProperty('id');
   expect(uploads.at(-1)?.name).toBe('previous-review.md');
   expect((await run({ previous: 'prior.md', inline: true })).events[0].review.round).toBe(2);
-  expect(prompt(3)).toContain('# DIFF\nFixture patch\n\n# PREVIOUS REVIEW\nPrevious findings\n\n# FULL FILES\n');
+  expect(prompt(3)).toContain('# DIFF\nFixture patch\n\n# PREVIOUS REVIEW\nPrevious findings\n\n' +
+    'Scope: a supplied patch. Files outside this scope are not part of the change.\n\n# FULL FILES\n');
 });
 
 async function trackReviewFiles(repo: string, files: Record<string, string | Uint8Array>) {
@@ -848,7 +863,7 @@ test('sends only safe new tracked requests and sums usage from the two assistant
   const last = 'review_assistant_2';
   const { run, repo, chats, uploads, prompt, fetcher, entries } = await reviewFixture([
     reviewAnswer({ verdict: 'FAIL', needFiles: ['tracked.cs', 'untracked.txt', '.env', '../x', 'already.txt'] },
-      { markdown: 'VERDICT: FAIL', id: first }),
+      { id: first }),
     reviewAnswer({ nits: ['Final note'] }, { id: last }),
   ]);
   await trackReviewFiles(repo, { 'tracked.cs': 'class Fixture {}', '.env': 'synthetic fixture', 'already.txt': 'Already sent' });
@@ -871,7 +886,7 @@ test('sends only safe new tracked requests and sums usage from the two assistant
   expect(uploads.map(file => file.name)).toEqual(['brief.md', 'changes.diff.txt', 'already.txt', 'tracked.cs.txt']);
   expect(prompt(1)).toBe('Here are the files you asked for: tracked.cs.txt. Not sent: untracked.txt (not tracked), ' +
     '.env (looks like a secret), ../x (outside the repo), already.txt (already attached)' +
-    ' Now give the complete review again in the full output format, ending with the json block.');
+    ' Now give the complete review as the json block.');
   expect(result.stderr).toContain('kai: the reviewer asked for 5 files; sending 1 (extra round 1 of 2)\n');
   expect(result.events[0]).toMatchObject({
     text: reviewReport({ nits: ['Final note'] }), verdict: 'PASS',
@@ -903,12 +918,13 @@ test('caps file fulfilment at 20 files and two extra messages and records remain
   expect(chats).toHaveLength(3);
   expect(uploads.slice(2).map(file => file.name)).toEqual(requested.slice(0, 20));
   expect(prompt(2)).toContain('Here are the files you asked for: none. Not sent: context-21.txt (file limit reached)');
+  expect(prompt(2)).toMatch(/Now give the complete review as the json block\. Do not request more files\.$/);
   expect(result.events[0].review.requestedFiles.slice(20)).toEqual([
     { path: 'context-20.txt', sent: false, reason: 'file limit reached' },
     { path: 'context-21.txt', sent: false, reason: 'file limit reached' },
     { path: 'final.txt', sent: false, reason: 'extra round limit reached' },
   ]);
-  expect(result.stderr).toContain('kai: The reviewer still wanted: final.txt. Add them with --include.\n');
+  expect(result.stderr).toContain('The reviewer still wanted: final.txt. Add them with --include.\n');
 });
 
 test('records disabled file requests without another message or upload', async () => {
@@ -923,14 +939,17 @@ test('records disabled file requests without another message or upload', async (
   expect(uploads).toHaveLength(2);
 });
 
-test('streams both review answers in human mode and inlines requested files when asked', async () => {
+test('prints only the rendered report in human mode and inlines requested files when asked', async () => {
   const { repo, run, chats, uploads, prompt } = await reviewFixture([
-    reviewAnswer({ needFiles: ['tracked.txt'] }), reviewAnswer({ nits: ['Final'] }),
+    requestAnswer(['tracked.txt']), reviewAnswer({ nits: ['Final'] }),
   ]);
   await trackReviewFiles(repo, { 'tracked.txt': 'Requested context' });
-  const result = await run({ inline: true }, { json: false, quiet: true });
+  vi.stubEnv('NO_COLOR', '1');
+  const result = await withStderrTty(true, () => run({ inline: true }, { json: false }));
   expect(result.exit).toBe(0);
-  expect(result.stdout).toBe(reviewReport({ needFiles: ['tracked.txt'] }) + '\n' + reviewReport({ nits: ['Final'] }) + '\n');
+  expect(result.stdout).toBe('VERDICT: PASS\n\n## REQUIREMENTS\n\n## UNREQUESTED CHANGES\n\n## FINDINGS\n\n## NITS\n- Final\n');
+  expect(result.stderr).toContain('\r⠋ reviewing 0s');
+  expect(result.stderr).toContain('kai: the reviewer asked for 1 file; sending 1 (extra round 1 of 2)\n');
   expect(chats[1]).toMatchObject({ id: fixtureThread });
   expect(prompt(1)).toContain('\n\n<file path="tracked.txt">\nRequested context\n</file>');
   expect(uploads).toEqual([]);
@@ -988,22 +1007,27 @@ test('rechecks the quota before an extra message and retains the initial review 
   expect(chats).toHaveLength(1);
 });
 
-test('skips oversized, unsupported binary and missing tracked requests', async () => {
+test('skips oversized, binary, folder and missing tracked requests', async () => {
   const { repo, run, uploads, prompt } = await reviewFixture([
-    reviewAnswer({ needFiles: ['large.txt', 'packed.bin', 'missing.txt'] }), reviewAnswer(),
+    requestAnswer(['large.txt', 'packed.bin', 'photo.png', 'document.pdf', 'document.docx', 'book.xlsx', 'src/', 'missing.txt']),
+    reviewAnswer(),
   ]);
-  await trackReviewFiles(repo, { 'large.txt': 'x', 'packed.bin': Buffer.from([0, 1]), 'missing.txt': 'Now deleted' });
-  await writeFile(join(repo, 'large.txt'), 'x'.repeat(5 * 1024 * 1024 + 1));
+  await mkdir(join(repo, 'src'));
+  await trackReviewFiles(repo, { 'large.txt': 'x'.repeat(64 * 1024 + 1), 'packed.bin': Buffer.from([0, 1]),
+    'photo.png': Buffer.from([0, 1]), 'document.pdf': Buffer.from([0, 1]), 'document.docx': Buffer.from([0, 1]),
+    'book.xlsx': Buffer.from([0, 1]), 'src/context.txt': 'Context', 'missing.txt': 'Now deleted' });
   await rm(join(repo, 'missing.txt'));
   const result = await run();
   expect(result.exit).toBe(0);
   expect(result.events[0].review.requestedFiles).toEqual([
-    { path: 'large.txt', sent: false, reason: 'too large' },
-    { path: 'packed.bin', sent: false, reason: 'binary' },
+    { path: 'large.txt', sent: false, reason: 'too large for an automatic request (65 KB); add it with --include' },
+    ...['packed.bin', 'photo.png', 'document.pdf', 'document.docx', 'book.xlsx'].map(path => ({
+      path, sent: false, reason: 'binary; add it with --include',
+    })),
+    { path: 'src/', sent: false, reason: 'a folder; ask for files' },
     { path: 'missing.txt', sent: false, reason: 'not found' },
   ]);
-  expect(prompt(1)).toContain('Here are the files you asked for: none. Not sent: large.txt (too large), ' +
-    'packed.bin (binary), missing.txt (not found)');
+  expect(prompt(1)).toContain('src/ (a folder; ask for files), missing.txt (not found)');
   expect(uploads).toHaveLength(2);
 });
 
@@ -1023,8 +1047,228 @@ test('rejects an oversized workspace guide and an oversized previous review even
 test.each([
   ['FAIL', 'fail', 10], ['FAIL', 'never', 0], ['PASS WITH ISSUES', 'fail', 0], ['PASS WITH ISSUES', 'issues', 10],
 ] as const)('preserves exit status for a %s verdict and --fail-on %s', async (verdict, failOn, exit) => {
-  const { run } = await reviewFixture([reviewAnswer({ verdict }, { markdown: 'VERDICT: ' + verdict })]);
+  const { run } = await reviewFixture([reviewAnswer({ verdict })]);
   const result = await run({ failOn });
   expect(result.exit).toBe(exit);
   expect(result.events[0]).toMatchObject({ verdict, ok: exit === 0, review: { json: 'ok' } });
+});
+
+test('prints and saves raw output when the JSON block is invalid', async () => {
+  const raw = 'VERDICT: PASS\n\n```json\n{broken}\n```';
+  const { repo, run, entries } = await reviewFixture([reviewAnswer({}, { raw })]);
+  const result = await withStderrTty(false, () => run({ out: 'review.md' }, { json: false }));
+  expect(result.exit).toBe(0);
+  expect(result.stdout).toBe(raw + '\n');
+  expect(result.stderr).toContain("kai: The review's JSON block was missing or invalid; structured findings are unavailable.\n");
+  expect(result.stderr.join('')).not.toContain('reviewing');
+  expect((await readFile(join(repo, 'review.md'), 'utf8')).endsWith(raw + '\n')).toBe(true);
+  await expect(stat(entries)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('keeps a valid JSON FAIL verdict when needFiles contains a malformed entry', async () => {
+  const raw = jsonBlock({ verdict: 'FAIL', needFiles: [false] });
+  const { run, chats } = await reviewFixture([reviewAnswer({}, { raw })]);
+  const result = await run({ failOn: 'fail' });
+  expect(result.exit).toBe(10);
+  expect(result.events[0]).toMatchObject({ text: raw, verdict: 'FAIL', warnings: expect.arrayContaining(['Dropped 1 malformed entries.']),
+    review: { json: 'ok', requestedFiles: [] } });
+  expect(chats).toHaveLength(1);
+});
+
+test('asks for the final review without files when request-only replies outlast both file rounds', async () => {
+  const { run, chats, uploads, prompt } = await reviewFixture([
+    requestAnswer(['one.txt']), requestAnswer(['two.txt']), requestAnswer(['three.txt']), reviewAnswer({ nits: ['Final'] }),
+  ]);
+  const result = await run();
+  expect(result.exit).toBe(0);
+  expect(result.events[0]).toMatchObject({ text: reviewReport({ nits: ['Final'] }), verdict: 'PASS',
+    review: { requestedFiles: ['one.txt', 'two.txt', 'three.txt'].map((path, index) => ({
+      path, sent: false, reason: index === 2 ? 'extra round limit reached' : 'not tracked',
+    })) } });
+  expect(chats).toHaveLength(4);
+  expect(uploads).toHaveLength(2);
+  expect(prompt(2)).toMatch(/Do not request more files\.$/);
+  expect(prompt(3)).toBe('Here are the files you asked for: none. Not sent: three.txt (extra round limit reached)' +
+    ' Now give the complete review as the json block. Do not request more files.');
+  expect(result.stderr).toContain('The reviewer still wanted: three.txt. Add them with --include.\n');
+});
+
+test('never promotes a request-only reply to the final result, including with auto files disabled', async () => {
+  const { run, entries, chats, uploads, prompt } = await reviewFixture([
+    requestAnswer(['one.txt']), requestAnswer(['two.txt']),
+  ]);
+  const result = await run({ noAutoFiles: true, out: 'review.md' });
+  expect(result.events[0]).toMatchObject({ text: '', verdict: 'UNKNOWN', out: null, review: { json: 'missing', findings: null,
+    requestedFiles: ['one.txt', 'two.txt'].map(path => ({ path, sent: false, reason: 'automatic file requests disabled' })) } });
+  expect(chats).toHaveLength(2);
+  expect(uploads).toHaveLength(2);
+  expect(prompt(1)).toMatch(/Do not request more files\.$/);
+  await expect(stat(entries)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test.each([
+  ['commit', { commit: 'HEAD' }, 'committed context', false],
+  ['range', { range: 'HEAD^..HEAD' }, 'committed context', false],
+  ['staged', { staged: true }, 'staged context', true],
+  ['base', {}, 'working context', true],
+  ['supplied patch', { diff: 'change.patch' }, 'working context', true],
+] as const)('fulfills file requests from the %s snapshot', async (_mode, selection, expected, indexTracks) => {
+  const { repo, run, uploads } = await reviewFixture([
+    requestAnswer(['context.txt', 'index-only.txt']), reviewAnswer(),
+  ]);
+  await trackReviewFiles(repo, { 'context.txt': 'committed context' });
+  await runGit(repo, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'target']);
+  await trackReviewFiles(repo, { 'context.txt': 'staged context', 'index-only.txt': 'Index only' });
+  await writeFile(join(repo, 'context.txt'), 'working context');
+  const result = await run({ diff: undefined, diffOnly: true, ...selection });
+  expect(result.exit).toBe(0);
+  expect(uploads.slice(2).map(({ name, content }) => [name, content])).toEqual([
+    ['context.txt', expected], ...(indexTracks ? [['index-only.txt', 'Index only']] : []),
+  ]);
+  expect(result.events[0].review.requestedFiles).toEqual([
+    { path: 'context.txt', sent: true, reason: null },
+    { path: 'index-only.txt', sent: indexTracks, reason: indexTracks ? null : 'not tracked' },
+  ]);
+});
+
+test('allows exactly 64 KB per requested file and 160 KB across the whole run', async () => {
+  const { repo, run, uploads } = await reviewFixture([
+    requestAnswer(['a.txt', 'b.txt']), requestAnswer(['c.txt', 'd.txt']), reviewAnswer(),
+  ]);
+  await trackReviewFiles(repo, {
+    'a.txt': 'x'.repeat(64 * 1024), 'b.txt': 'x'.repeat(64 * 1024), 'c.txt': 'x'.repeat(32 * 1024), 'd.txt': 'x',
+  });
+  const result = await run({}, { force: true });
+  expect(result.exit).toBe(0);
+  expect(uploads.slice(2).map(({ name, bytes }) => [name, bytes.byteLength])).toEqual([
+    ['a.txt', 64 * 1024], ['b.txt', 64 * 1024], ['c.txt', 32 * 1024],
+  ]);
+  expect(result.events[0].review.requestedFiles.map(({ sent, reason }: { sent: boolean; reason: string | null }) =>
+    [sent, reason])).toEqual([[true, null], [true, null], [true, null], [false, 'run limit reached; add it with --include']]);
+});
+
+test('allows a supported binary as an explicit workspace include', async () => {
+  const { repo, run, uploads } = await reviewFixture([reviewAnswer()]);
+  const bytes = Buffer.from([0, 1, 2]);
+  await writeFile(join(repo, 'document.pdf'), bytes);
+  expect((await run({ include: ['document.pdf'] })).exit).toBe(0);
+  expect(uploads.at(-1)).toMatchObject({ name: 'document.pdf', bytes, mimeType: 'application/pdf' });
+});
+
+test('a rejected initial continuation leaves its registry entry and report intact', async () => {
+  const { repo, run, entries } = await reviewFixture([reviewAnswer(), new Response('Rejected', { status: 500 })]);
+  const options = { out: 'review.md' };
+  await run(options);
+  const registry = await readFile(entries, 'utf8');
+  const [{ resultFile }] = Object.values(JSON.parse(registry)) as { resultFile: string }[];
+  const saved = await readFile(resultFile, 'utf8');
+  const out = join(repo, 'review.md');
+  const report = await readFile(out, 'utf8');
+  const failed = await run(options);
+  expect(failed.exit).toBe(1);
+  expect(failed.events[0]).toMatchObject({ text: '', verdict: 'UNKNOWN', out: null, error: { code: 'API_ERROR' } });
+  expect(await readFile(entries, 'utf8')).toBe(registry);
+  expect(await readFile(resultFile, 'utf8')).toBe(saved);
+  expect(await readFile(out, 'utf8')).toBe(report);
+});
+
+test.each([
+  ['HTTP error', () => new Response('Rejected', { status: 500 }), 'API_ERROR'],
+  ['HTTP 201', () => new Response(reviewAnswer(), { status: 201, headers: { 'content-type': 'text/event-stream' } }), 'API_ERROR'],
+  ['no acceptance event', () => sse({ type: 'finish', finishReason: 'stop' }, '[DONE]'), 'NETWORK'],
+])('marks an unaccepted extra send as failed and keeps the cached round (%s)', async (_label, rejected, code) => {
+  const { run, repo, entries, uploads } = await reviewFixture([
+    reviewAnswer({ nits: ['Saved'] }), requestAnswer(['context.txt']), rejected(),
+  ]);
+  await trackReviewFiles(repo, { 'context.txt': 'Requested context' });
+  await run();
+  const registry = await readFile(entries, 'utf8');
+  const [{ resultFile }] = Object.values(JSON.parse(registry)) as { resultFile: string }[];
+  const saved = await readFile(resultFile, 'utf8');
+  const failed = await run();
+  expect(failed.events[0]).toMatchObject({ ok: false, error: { code }, text: '', verdict: 'UNKNOWN',
+    review: { round: 2, requestedFiles: [{ path: 'context.txt', sent: false, reason: 'send failed' }] } });
+  expect(uploads.at(-1)?.name).toBe('context.txt');
+  expect(failed.events[0].files).not.toContain('context.txt');
+  expect(await readFile(entries, 'utf8')).toBe(registry);
+  expect(await readFile(resultFile, 'utf8')).toBe(saved);
+});
+
+test('retains the last valid review and accepted files when a later send fails', async () => {
+  const structured = { needFiles: ['second.txt'], nits: ['Keep this review'] };
+  const { run, repo } = await reviewFixture([
+    requestAnswer(['first.txt']), reviewAnswer(structured), new Response('Rejected', { status: 500 }),
+  ]);
+  await trackReviewFiles(repo, { 'first.txt': 'First context', 'second.txt': 'Second context' });
+  const result = await run({ out: 'review.md' });
+  expect(result.exit).toBe(1);
+  expect(result.events[0]).toMatchObject({ text: reviewReport(structured), verdict: 'PASS', error: { code: 'API_ERROR' },
+    files: ['brief.md', 'changes.diff.txt', 'first.txt'], review: { json: 'ok', requestedFiles: [
+      { path: 'first.txt', sent: true, reason: null }, { path: 'second.txt', sent: false, reason: 'send failed' },
+    ] } });
+  expect(await readFile(join(repo, 'review.md'), 'utf8')).toContain('## NITS\n- Keep this review');
+});
+
+test.each([false, true])('keeps the previous result if the atomic registry write fails (reuse round: %s)', async fresh => {
+  const { run, entries } = await reviewFixture([reviewAnswer({ nits: ['Original'] }), reviewAnswer({ nits: ['Replacement'] })]);
+  await run();
+  const registry = await readFile(entries, 'utf8');
+  const [{ resultFile }] = Object.values(JSON.parse(registry)) as { resultFile: string }[];
+  const saved = await readFile(resultFile, 'utf8');
+  const files: string[] = [];
+  const write = localPaths.writeAtomic;
+  vi.spyOn(localPaths, 'writeAtomic').mockImplementation(async (path, ...args) => {
+    if (path === entries) throw new Error('Simulated registry write failure');
+    await write(path, ...args);
+    files.push(path);
+  });
+  const next = await run({ fresh });
+  expect(next.exit).toBe(0);
+  expect(next.stderr).toContain('kai: Could not save the review session.\n');
+  expect(files).toHaveLength(1);
+  expect(files[0]).not.toBe(resultFile);
+  expect(await readFile(entries, 'utf8')).toBe(registry);
+  expect(await readFile(resultFile, 'utf8')).toBe(saved);
+});
+
+test.each(['registry', 'history'] as const)('guards an explicit thread with a stdin brief using prior %s tokens', async source => {
+  const { run, entries, fetcher, uploads, chats } = await reviewFixture([]);
+  const prior = (thread: string, age: number, promptTokens: number) => ({
+    threadId: thread, savedAt: new Date(Date.now() - age).toISOString(), round: 1,
+    model: 'gpt-6-1-sol', promptTokens, resultFile: 'prior.json',
+  });
+  if (source === 'registry') {
+    await writeFile(entries, JSON.stringify({
+      ['a'.repeat(64)]: prior(fixtureThread, 1000, 143_000),
+      ['b'.repeat(64)]: prior(fixtureThread, 2000, 1000),
+      ['c'.repeat(64)]: prior('unrelated_thread', 0, 1000),
+    }));
+  }
+  const message = (age: number, promptTokens: number, completionTokens: number): Message => ({
+    id: 'from-history', messageId: 'from-history', role: 'assistant', parts: [], createdAt: Date.now() - age,
+    metadata: { promptTokens, completionTokens },
+  });
+  const transport = fetcher.getMockImplementation()!;
+  let historyReads = 0;
+  fetcher.mockImplementation((url, init) => {
+    if (new URL(String(url)).pathname !== '/_serverFn/' + messagesId) return transport(url, init);
+    historyReads++;
+    return Promise.resolve(Response.json(toJSON({ result: [
+      message(1000, 81_000, 62_000), message(2000, 1_000, 10),
+      { ...message(0, 0, 0), role: 'user' },
+    ] }).t));
+  });
+  vi.spyOn(process.stdin, Symbol.asyncIterator).mockImplementation(() => Readable.from(['Piped brief'])[Symbol.asyncIterator]());
+  setTerminalCheck(() => false);
+  try {
+    const result = await run({ thread: fixtureThread, brief: '-', maxTokens: 150_000 });
+    expect(result.exit).toBe(1);
+    expect(result.events[0].error.message).toContain('about 151.006k tokens (limit 150k)');
+    expect(historyReads).toBe(source === 'registry' ? 0 : 1);
+    expect(uploads).toEqual([]);
+    expect(chats).toEqual([]);
+  } finally {
+    setTerminalCheck(() => process.stdin.isTTY === true);
+  }
 });

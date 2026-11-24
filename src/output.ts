@@ -53,6 +53,12 @@ export class Output {
     }
   }
 
+  note(message: string) {
+    if (this.options.quiet) return;
+    this.endText();
+    diagnostic(this.redact(message));
+  }
+
   event(event: StreamEvent) {
     if (this.options.streamJson && !this.options.json) json(event, this.redact);
     if (this.human && event.type === 'text' && event.delta) {

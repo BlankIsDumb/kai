@@ -106,10 +106,43 @@ The model has its own **per-thread** workspace, with tools `list_files`, `read_f
 Fetching that URL with **no** cookies returns the raw content (`text/plain` for text files). Browsers follow the
 redirect transparently. Without cookies the endpoint answers 401. Optional `&inline=1`.
 
-### 2.5 Uploads (from bundle, unverified)
-`POST /api/files/upload`, multipart `file` + `fileName`, returns `{ key }`. The chat composer reads text/code files
-client-side and inlines them, and sends images as AI SDK `{type:"file", mediaType, filename, url: <data URL>}`
-parts. Phase 2.
+### 2.5 Uploads go into the model's workspace (verified live 2026-11-24)
+**Upload:**
+- `POST /api/files/upload`, multipart with fields `file` (the blob, with a filename) and `fileName`. kai's session
+  cookies are enough (no bearer needed; a bearer also works).
+- The upload is independent of any thread. Its reply is
+  `{ key: "attachments/<userId>/<ms>-<uuid>-<name>", fileName, fileType, fileSize, uploadedAt, success: true }`.
+- For PDFs the reply also has `pdf: { pageCount, tokenEstimate, scanned }`.
+
+**Attaching to a message:** reference the key in the chat body's user message parts, before the text part:
+```json
+{ "type": "file", "data": "<key>", "mimeType": "text/plain", "filename": "probe.txt" }
+```
+This works for a new thread and for later messages in an existing thread (verified from kai with `gpt-6-luna`).
+
+**What the server does with it:**
+- It copies each file into the thread's **workspace**.
+- The user message's `metadata.turnContext` gets a manifest that the model sees:
+  `Workspace files:\n- probe.pdf (v1, 607 B, pdf, read-only)\n- probe.png (v1, 75 B, image, read-only)\n- probe.txt (v1, 54 B, text, editable)`.
+  The same text is in `metadata.workspaceManifest`.
+- **Text files are not pasted into the prompt.** The model reads them on demand with `read_file`.
+- Text files are **editable** in the workspace. PDFs and images are **read-only**.
+- The web UI says of PDFs: "This model reads the whole file, pictures included". Gemini Flash Lite answered from
+  the PDF and the image without a tool call.
+
+**Other facts:**
+- **Accepted types** (the web file input's `accept`): `image/*`, `.md .mdx .txt .csv .tsv .log .tex .js .jsx .ts
+  .tsx .py .java .c .cpp .go .rs .php .rb .swift .kt .dart .sql .sh .toml .ini .vue .svelte .css .scss .html .xml
+  .json .yaml .yml .docx .xlsx .pdf`.
+- **Costs:**
+  - The probe with a txt, a png, a pdf, `list_files` and `read_file` on Gemini 3.1 Flash Lite: $0.0019, 13.5k
+    prompt tokens across the tool steps.
+  - The kai test on `gpt-6-luna`: $0.0004 per message.
+- **The web UI now also sends `messages`** (the full UI message array) alongside `message` in the chat body. kai
+  sends only `message`, which still works.
+- **kai doesn't find the workspace-list function yet:** discovery reports
+  `Server function not found: workspaceFiles`. Its probe probably ran on threads with no files. The id prefix in
+  §3.2 is `706740198c`. The step that adds files has to fix the probe.
 
 ## 3. Server functions (verified)
 

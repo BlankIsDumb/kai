@@ -4,9 +4,9 @@ import type { ChatEvent, ToolCall } from './api/sse.js';
 import type { Effort } from './config.js';
 import { readObject, type KaiError, type ErrorCode } from './errors.js';
 import { formatUsd, type Cost, type Usage } from './util/history.js';
-import type { Verdict } from './util/review.js';
+import { emptyReview, type ReviewDetails, type Verdict } from './util/review.js';
 
-export type ReviewFields = { verdict: Verdict; base: string; files: string[]; out: string | null };
+export type ReviewFields = { verdict: Verdict; base: string; files: string[]; out: string | null; review: ReviewDetails };
 export type RequestResult = {
   ok: boolean; model: string | null; modelUsed: string | null; effort: Effort | null; threadId: string | null;
   text: string; finishReason: string | null; truncated: boolean; toolCalls: ToolCall[]; pulled: Pulled[];
@@ -25,7 +25,7 @@ export function emptyResult(review = false): RequestResult {
     ok: false, model: null, modelUsed: null, effort: null, threadId: null, text: '', finishReason: null,
     truncated: false, toolCalls: [], pulled: [], attachments: [], quota: { before: null, after: null },
     cost: null, usage: null, estimate: { dailyPct: null, combinedPct: null }, durationSec: 0, warnings: [], error: null,
-    ...(review ? { verdict: 'UNKNOWN', base: 'HEAD', files: [], out: null } : {}),
+    ...(review ? { verdict: 'UNKNOWN', base: 'HEAD', files: [], out: null, review: emptyReview() } : {}),
   };
 }
 
@@ -46,6 +46,13 @@ export class Output {
 
   private get human() { return !this.options.json && !this.options.streamJson; }
 
+  endText() {
+    if (this.human && this.needsNewline) {
+      process.stdout.write('\n');
+      this.needsNewline = false;
+    }
+  }
+
   event(event: StreamEvent) {
     if (this.options.streamJson && !this.options.json) json(event, this.redact);
     if (this.human && event.type === 'text' && event.delta) {
@@ -57,10 +64,7 @@ export class Output {
     }
     if (this.options.quiet) return;
     // Keep status lines off the end of a streamed answer line (stdout and stderr share a terminal).
-    if (this.human && this.needsNewline && (event.type === 'warning' || event.type === 'tool' || event.type === 'pulled')) {
-      process.stdout.write('\n');
-      this.needsNewline = false;
-    }
+    if (event.type === 'warning' || event.type === 'tool' || event.type === 'pulled') this.endText();
     if (event.type === 'warning') diagnostic('kai: ' + event.message);
     if (this.human && event.type === 'tool') {
       const path = readObject(event.input)?.path ?? readObject(event.output)?.path;
@@ -72,10 +76,7 @@ export class Output {
   finish(result: RequestResult) {
     if (this.options.json) json(result, this.redact);
     else if (this.options.streamJson) json({ type: 'result', ...result }, this.redact);
-    else if (this.needsNewline) {
-      process.stdout.write('\n');
-      this.needsNewline = false;
-    }
+    else this.endText();
     if (!this.options.quiet) {
       if (this.human && (result.text || result.finishReason)) {
         const cost = result.cost ? result.cost.dailyPct + '% day / ' + result.cost.combinedPct + '% week' : 'n/a';

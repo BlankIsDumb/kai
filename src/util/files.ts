@@ -22,6 +22,19 @@ export function fileBlock(path: string, content: string) {
   return '<file path="' + escaped + '">\n' + content + '\n</file>';
 }
 
+export async function readStdin(signal?: AbortSignal) {
+  const chunks: Buffer[] = [];
+  const interrupt = () => process.stdin.destroy(new Error('Interrupted'));
+  signal?.addEventListener('abort', interrupt, { once: true });
+  try {
+    signal?.throwIfAborted();
+    for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks);
+  } finally {
+    signal?.removeEventListener('abort', interrupt);
+  }
+}
+
 export async function inlineFiles(prompt: string, files: string[], cwd = process.cwd()) {
   for (const file of files) {
     const path = resolve(cwd, file);

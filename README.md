@@ -84,28 +84,83 @@ Uploads go into the chat’s workspace for the model to read as needed. The site
 Text files whose extensions the site does not recognize get a `.txt` suffix. Images, PDF, DOCX and XLSX can also be uploaded.
 
 `kai ask --file <path>` uploads files. Add `--inline` to paste text attachments into the prompt.
-`kai review` uploads the brief as `brief.md`, the patch as `changes.diff.txt` and the selected full files.
-`--inline` restores the single review prompt, and `--diff-only` omits the full files in either mode.
 
 Pulls default to `./kai-files/<chat>/` and preserve workspace paths. Existing files are kept, with new copies
 named `file (2).ext`, `file (3).ext` and so on. Use `--to <dir>` to pick a destination.
 `/autopull on` saves the preference for future interactive chats. `kai ask` still requires `--pull <dir>`.
 
+## Reviews
+
+Start a typical review with an implementation brief and a separate guide for settled decisions, review focus and files to read.
+
+```sh
+kai review --repo ../app --brief docs/spec.md --guide docs/review-guide.md --base HEAD --include src/review-context.ts --json --out first-review.md
+```
+
+Choose one scope per run.
+
+| Flag | Scope |
+|---|---|
+| `--base <ref>` | Working-tree diff against the ref, including untracked files. Defaults to `HEAD`. |
+| `--commit <sha>` | The change introduced by one commit, including a root commit. |
+| `--range <a>..<b>` | Changes between two commits. Full files come from `b`. |
+| `--staged` | Staged changes and full files from the index. |
+| `--diff <file>` | A supplied patch. |
+
+```sh
+kai review --brief docs/spec.md --range a..b
+kai review --brief docs/spec.md --commit HEAD
+kai review --brief docs/spec.md --staged --path src/
+```
+
+`--repo <dir>` selects the repository containing that folder. Repeat `--path <pathspec>` to narrow a Git scope,
+or `--include <path>` to add working-tree context. Both resolve relative to the `--repo` folder or the current
+folder if `--repo` is omitted. `--brief`, `--guide`, `--diff`, `--previous` and `--out` resolve relative to
+the current folder. Use `-` for either the brief or guide to pipe it in on stdin.
+
+Workspace reviews upload `brief.md`, optional `review-guide.md`, `changes.diff.txt`, an optional previous
+review and the selected full files. `--inline` puts the same material into the message. `--diff-only` omits
+full files from the initial message. `--max-findings <n>` caps findings at 1–50, default 10.
+`--max-tokens <n>` sets the estimated context limit at 1,000–2,000,000, default 150,000.
+`--no-auto-files` disables automatic file requests. Normally Kai can send up to 20 additional tracked files
+over two extra messages in the same chat.
+
+Run the same repo and brief again to continue the review within 14 days.
+
+```text
+$ kai review --brief docs/spec.md --staged
+kai: review round 2, continuing chat CHAT_ID (use --fresh for a new review)
+```
+
+```sh
+kai review --brief docs/spec.md --staged --fresh
+kai review --brief docs/spec.md --staged --previous first-review.json
+```
+
+`--thread <chat>` selects an existing chat by id or last-list number. A stdin brief needs `--thread` to
+continue a review. `--previous <file>` accepts Markdown or JSON and starts round 2 in a new chat by default.
+
+`--json` adds a `review` object with `json` (`ok`, `missing` or `invalid`), `round`, `requirements`,
+`unrequested`, `findings`, `previous`, `nits` and `requestedFiles` (path, sent and reason for each request).
+Structured lists are null if parsing fails. `--out review.md` saves Markdown without the final JSON block
+and writes `review.json` next to it with those fields plus `verdict`, `model`, `threadId` and `usage`.
+`--out review.json` writes that JSON file alone.
+
 ## Exit codes
 
 | Exit | Meaning |
 |---|---|
-| 0 | Success |
-| 1 | `USAGE`, `API_ERROR` or `INTERNAL` |
-| 2 | `AUTH_REQUIRED`, `AUTH_BAD_CREDENTIALS`, `AUTH_FAILED` or `AUTH_UNEXPECTED_PAGE` |
-| 3 | `BUDGET` |
-| 4 | `QUOTA` |
-| 5 | `MODEL_SWAP` |
-| 6 | `TRUNCATED` |
-| 7 | `SITE_CHANGED` |
-| 8 | `NETWORK` |
-| 10 | `REVIEW_FAIL` |
-| 130 | Interrupted with Ctrl-C |
+| 0 | The command succeeded. |
+| 1 | Usage, API or internal error. |
+| 2 | Sign-in or authentication failed. |
+| 3 | The local budget guard blocked the request. |
+| 4 | The site reported that the quota was exhausted. |
+| 5 | The request encountered a model swap. |
+| 6 | The model response was truncated. |
+| 7 | The site no longer matches the expected protocol. |
+| 8 | A network error stopped the request. |
+| 10 | The review verdict matched `--fail-on`. |
+| 130 | The command was interrupted with Ctrl-C. |
 
 ## Security notes
 

@@ -33,6 +33,27 @@ export function exactUsage(messages: Message[], ids: (string | null)[], startedA
   };
 }
 
+export function totalUsage(turns: (Usage | null)[]): Usage | null {
+  if (turns.length <= 1) return turns[0] ?? null;
+  const known = turns.filter(turn => turn !== null);
+  if (!known.length) return null;
+  const sum = (field: 'usdMicros' | 'promptTokens' | 'completionTokens' | 'reasoningTokens' | 'totalTokens') => {
+    const values = known.flatMap(turn => turn[field] ?? []);
+    return values.length ? values.reduce((total, value) => total + value, 0) : null;
+  };
+  const usdMicros = sum('usdMicros');
+  return {
+    usdMicros, usd: usdMicros === null ? null : usdMicros / 1e6,
+    promptTokens: sum('promptTokens'), completionTokens: sum('completionTokens'),
+    reasoningTokens: sum('reasoningTokens'), totalTokens: sum('totalTokens'),
+    incomplete: known.length < turns.length || known.some(turn => turn.incomplete === true) ? true :
+      known.every(turn => turn.incomplete === false) ? false : null,
+    quotaCharged: known.some(turn => turn.quotaCharged === true) ? true :
+      known.length === turns.length && known.every(turn => turn.quotaCharged === false) ? false : null,
+    modelId: known.filter(turn => turn.modelId !== null).at(-1)?.modelId ?? null,
+  };
+}
+
 export const formatUsd = (value: number) => '$' + value.toFixed(4);
 
 export async function appendHistory(path: string, row: HistoryRow) {

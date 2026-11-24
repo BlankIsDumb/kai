@@ -44,6 +44,38 @@ test('a leading --force parses and request flags stay off the other help pages',
 }, 15_000);
 
 test.each([
+  [['--base', 'HEAD', '--diff', 'patch'], 'Choose one of --base, --commit, --range, --staged or --diff.'],
+  [['--commit', 'HEAD', '--staged'], 'Choose one of --base, --commit, --range, --staged or --diff.'],
+  [['--path', 'src/', '--diff', 'patch'], '--path needs a git mode (--base, --commit, --range or --staged).'],
+  [['--guide', '-', '--brief', '-'], 'Only one of --brief and --guide can read stdin.'],
+  [['--fresh', '--thread', '1'], 'Choose either --fresh or --thread.'],
+  [['--range', 'HEAD'], 'Invalid --range; use <a>..<b>.'],
+  [['--range', 'HEAD...HEAD'], 'Invalid --range; use <a>..<b>.'],
+  [['--range', 'missing-review-test-ref..HEAD'], 'Invalid --range; use <a>..<b>.'],
+  [['--range', 'HEAD..missing-review-test-ref'], 'Invalid --range; use <a>..<b>.'],
+  [['--repo', 'does-not-exist'], "does-not-exist isn't inside a git repository."],
+] as const)('review rejects incompatible or invalid flags (%j)', async (flags, message) => {
+  const home = await tmp();
+  const brief = join(home, 'brief.md');
+  await writeFile(brief, 'Fixture brief');
+  const run = kai(home, ['review', '--brief', brief, ...flags, '--json']);
+  expect(run.status).toBe(1);
+  expect(JSON.parse(run.stdout)).toMatchObject({ error: { code: 'USAGE', message } });
+});
+
+test.each([
+  [['--max-findings', '0'], 'Maximum findings must be an integer between 1 and 50.'],
+  [['--max-findings', '1.5'], 'Maximum findings must be an integer between 1 and 50.'],
+  [['--max-tokens', '999'], 'Maximum tokens must be an integer between 1000 and 2000000.'],
+  [['--max-tokens', '2000001'], 'Maximum tokens must be an integer between 1000 and 2000000.'],
+] as const)('review bounds its numeric options (%j)', async (flags, message) => {
+  const home = await tmp();
+  const run = kai(home, ['review', '--brief', 'brief.md', ...flags, '--json']);
+  expect(run.status).toBe(1);
+  expect(JSON.parse(run.stdout).error).toEqual({ code: 'USAGE', message: expect.stringContaining(message) });
+});
+
+test.each([
   ['global zero', ['--lock-wait', '0', 'review']],
   ['local zero overrides global wait', ['--lock-wait', '600', 'review', '--lock-wait', '0']],
 ] as const)('review reaches the held lock with a zero wait (%s)', async (_case, args) => {

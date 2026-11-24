@@ -4,8 +4,8 @@ import { allowsBinaryUpload, binaryUploadMessage, maxUploadBytes, mimeFor, uploa
 import type { Http } from '../api/http.js';
 import { KaiError } from '../errors.js';
 import { isMissing } from '../paths.js';
-import { binaryFile, portablePath, pullPath } from './files.js';
-import { gitRoot, runGit } from './review.js';
+import { binaryFile, checkPullPath, portablePath, pullPath } from './files.js';
+import { gitRoot, outside, runGit } from './review.js';
 
 export type Attachment = { path: string; name: string; bytes: Uint8Array; chars: number };
 export type LocalAttachment = {
@@ -69,6 +69,36 @@ export async function readAttachment(base: string, absolute: string, signal?: Ab
     throw new KaiError('USAGE', 'Could not read attachment: ' + path);
   }
   return prepareAttachment(path, bytes, base);
+}
+
+export async function reviewRequestedAttachment(
+  root: string, requested: string, attached: ReadonlySet<string>, inline: boolean, signal: AbortSignal,
+): Promise<{ file: Attachment } | { reason: string }> {
+  const path = pullPath(root, requested);
+  if (!path || path.path.split('/').some(part => part.toLowerCase() === '.git')) return { reason: 'outside the repo' };
+  if (looksSecret(path.path)) return { reason: 'looks like a secret' };
+  if (attached.has(path.path)) return { reason: 'already attached' };
+  try {
+    // Treat reviewer-supplied paths literally, including pathspec metacharacters.
+    const tracked = await runGit(root, ['--literal-pathspecs', 'ls-files', '-z', '--error-unmatch', '--', path.path], signal);
+    if (!tracked.split('\0').includes(path.path)) return { reason: 'not tracked' };
+  } catch {
+    signal.throwIfAborted();
+    return { reason: 'not tracked' };
+  }
+  try {
+    const source = await realpath(path.target);
+    if (outside(root, source)) return { reason: 'outside the repo' };
+    if (looksSecret(source)) return { reason: 'looks like a secret' };
+    if (!(await checkPullPath(root, path))) return { reason: 'not found' };
+    const file = await readAttachment(root, path.target, signal, source);
+    if (inline && binaryFile(path.path, file.bytes)) return { reason: 'binary' };
+    return { file };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof AttachmentRuleError) return { reason: error.reason === 'binary' ? 'binary' : 'too large' };
+    return { reason: 'not found' };
+  }
 }
 
 export async function uploadAttachments(

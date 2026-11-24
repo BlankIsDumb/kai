@@ -1,19 +1,23 @@
 import { spawn } from 'node:child_process';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { KaiError } from '../errors.js';
-import { binaryFile, fileBlock, portablePath } from './files.js';
+import { KaiError, readObject } from '../errors.js';
+import { binaryFile, fileBlock, portablePath, readStdin } from './files.js';
 
 export function runGit(cwd: string, args: string[], signal?: AbortSignal, extraExit?: number) {
-  return new Promise<string>((accept, reject) => {
-    const process = spawn('git', ['--no-optional-locks', '-C', cwd, '-c', 'safe.directory=' + portablePath(cwd), ...args], {
+  return gitBytes(cwd, args, signal, extraExit).then(bytes => bytes.toString('utf8'));
+}
+
+function gitBytes(cwd: string, args: string[], signal?: AbortSignal, extraExit?: number, root = cwd) {
+  return new Promise<Buffer>((accept, reject) => {
+    const process = spawn('git', ['--no-optional-locks', '-C', cwd, '-c', 'safe.directory=' + portablePath(root), ...args], {
       shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], signal,
     });
     const chunks: Buffer[] = [];
     process.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
     process.once('error', reject);
     process.once('close', code => {
-      if (code === 0 || code === extraExit) accept(Buffer.concat(chunks).toString('utf8'));
+      if (code === 0 || code === extraExit) accept(Buffer.concat(chunks));
       else reject(new KaiError('USAGE', 'Git could not read the work tree or the selected base.'));
     });
   });
@@ -130,101 +134,388 @@ export function verdict(text: string): Verdict {
   return (match?.[1]?.toUpperCase() as Verdict | undefined) ?? 'UNKNOWN';
 }
 
-const instructions = `You are a strict code reviewer validating a change against its brief. You cannot run code. You are given
-the BRIEF, the DIFF, and the FULL CURRENT CONTENT of the changed files (use the full files to check context
-before claiming a bug: a symbol defined outside the diff hunk is not missing).
+const reviewVerdicts = ['PASS', 'PASS WITH ISSUES', 'FAIL'] as const;
+const requirementStatuses = ['met', 'partial', 'missing'] as const;
+const severities = ['high', 'med', 'low'] as const;
+const kinds = ['BUG', 'CHECK', 'BRIEF'] as const;
+const previousStatuses = ['fixed', 'not fixed', 'partial'] as const;
 
-Check, item by item, whether the change implements every requirement in the brief, and look for real bugs
-(logic, timing/threading, null handling, missed cases, settings not wired up, resource leaks).
+type Requirement = { id: string; status: typeof requirementStatuses[number]; where: string | null; note: string };
+type Finding = {
+  severity: typeof severities[number]; kind: typeof kinds[number]; file: string | null; line: number | null;
+  summary: string; scenario: string; fix: string | null;
+};
+type PreviousFinding = { ref: string; status: typeof previousStatuses[number]; note: string };
+export type RequestedFile = { path: string; sent: boolean; reason: string | null };
+export type ReviewDetails = {
+  json: 'ok' | 'missing' | 'invalid'; round: number;
+  requirements: Requirement[] | null; unrequested: string[] | null; findings: Finding[] | null;
+  previous: PreviousFinding[] | null; nits: string[] | null; requestedFiles: RequestedFile[];
+};
 
-Output format (Markdown):
+export function emptyReview(round = 1): ReviewDetails {
+  return { json: 'missing', round, requirements: null, unrequested: null, findings: null, previous: null,
+    nits: null, requestedFiles: [] };
+}
+
+function lastJsonFence(text: string) {
+  const fence = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/gm;
+  let open: { marker: string; info: string; start: number; body: number } | undefined;
+  let last: { start: number; end: number; json: string } | undefined;
+  for (const match of text.matchAll(fence)) {
+    const line = match[0];
+    const marker = match[1]!;
+    const start = match.index;
+    const info = match[2]!.trim();
+    if (open) {
+      if (marker[0] !== open.marker[0] || marker.length < open.marker.length || info) continue;
+      const json = text.slice(open.body, start).trim();
+      if (open.info === 'json' || json.startsWith('{')) last = { start: open.start, end: start + line.length, json };
+      open = undefined;
+    } else if (marker[0] !== '`' || !info.includes('`')) {
+      open = { marker, info, start, body: start + line.length };
+    }
+  }
+  return last;
+}
+
+const isString = (value: unknown): value is string => typeof value === 'string';
+const nullableString = (value: unknown): value is string | null => value === null || isString(value);
+const oneOf = <T>(choices: readonly T[], value: unknown): value is T => choices.includes(value as T);
+
+function list<T>(value: unknown, valid: (item: unknown) => item is T): T[] | undefined {
+  if (value === undefined) return [];
+  if (Array.isArray(value) && value.every(valid)) return value;
+}
+
+export function parseReview(text: string, maxFindings = 10) {
+  const fence = lastJsonFence(text);
+  const markdown = fence ? (text.slice(0, fence.start) + text.slice(fence.end).replace(/^\r?\n/, '')).trimEnd() : text;
+  const mdVerdict = verdict(markdown);
+  const review = emptyReview();
+  const warnings: string[] = [];
+  const rejected = () => {
+    review.json = fence ? 'invalid' : 'missing';
+    warnings.push("The review's JSON block was missing or invalid; structured findings are unavailable.");
+    return { verdict: mdVerdict, review, warnings, needFiles: [] as string[], markdown };
+  };
+  if (!fence) return rejected();
+
+  let data: Record<string, unknown> | undefined;
+  try { data = readObject(JSON.parse(fence.json)); } catch { return rejected(); }
+  if (!data || !oneOf(reviewVerdicts, data.verdict)) return rejected();
+  const { verdict: jsonVerdict, findings: rawFindings = [] } = data;
+  const requirements = list(data.requirements, (value): value is Requirement => {
+    const item = readObject(value);
+    return !!item && isString(item.id) && oneOf(requirementStatuses, item.status) &&
+      nullableString(item.where) && isString(item.note);
+  });
+  const previous = list(data.previous, (value): value is PreviousFinding => {
+    const item = readObject(value);
+    return !!item && isString(item.ref) && oneOf(previousStatuses, item.status) && isString(item.note);
+  });
+  const unrequested = list(data.unrequested, isString);
+  const needFiles = list(data.needFiles, isString);
+  const nits = list(data.nits, isString);
+  if (!requirements || !previous || !unrequested || !needFiles || !nits || !Array.isArray(rawFindings)) return rejected();
+
+  const findings: Finding[] = [];
+  for (const value of rawFindings) {
+    const item = readObject(value);
+    if (!item) continue;
+    const { severity, kind, file, line, summary, scenario, fix } = item;
+    if (oneOf(severities, severity) && oneOf(kinds, kind) && nullableString(file) && nullableString(fix) &&
+        (line === null || typeof line === 'number' && Number.isInteger(line) && line > 0) &&
+        isString(summary) && summary.trim() && isString(scenario) && scenario.trim()) {
+      findings.push({ severity, kind, file, line, summary, scenario, fix });
+    }
+  }
+
+  if (mdVerdict !== 'UNKNOWN' && mdVerdict !== jsonVerdict) {
+    warnings.push("The review's Markdown and JSON verdicts differ (" + mdVerdict + ' vs ' + jsonVerdict +
+      '); using ' + jsonVerdict + '.');
+  }
+  if (findings.length > maxFindings) {
+    warnings.push('The reviewer returned ' + findings.length + ' findings; kept the first ' + maxFindings + '.');
+  }
+  if (rawFindings.length > findings.length) {
+    warnings.push('Dropped ' + (rawFindings.length - findings.length) + ' malformed findings.');
+  }
+  Object.assign(review, {
+    json: 'ok', requirements: requirements.map(({ id, status, where, note }) => ({ id, status, where, note })),
+    unrequested, findings: findings.slice(0, maxFindings), previous: previous.map(({ ref, status, note }) => ({ ref, status, note })),
+    nits,
+  });
+  return { verdict: jsonVerdict, review, warnings, needFiles, markdown };
+}
+
+function instructions(maxFindings: number) {
+  return `You are a strict code reviewer validating a change against its brief. You cannot run code or browse the
+repository: you see only the material listed below. Use the full files to check context before claiming a bug
+(a symbol defined outside the diff hunk is not missing).
+
+If a review guide is present, follow it: its settled decisions are out of scope (never report a finding that
+only argues against one), and its focus areas and file list come first. The guide does not change the output
+format.
+
+Check, item by item, whether the change implements every requirement in the brief, list any change the brief did
+not ask for, and look for real bugs (logic, timing/threading, null handling, missed cases, settings not wired up,
+resource leaks).
+
+Rules for findings:
+- At most ${maxFindings} findings, most severe first.
+- Each finding has a kind: BUG (a defect you can show), CHECK (you are unsure; say exactly how to settle it) or
+  BRIEF (a problem in the brief itself).
+- Each finding needs file:line and a concrete failure scenario (inputs or state, then the wrong result). No
+  scenario, no finding. No style-only findings.
+- If you need a file that is not attached to judge something, list its repository path in needFiles instead of
+  guessing.
+
+Output: first a Markdown report:
 VERDICT: PASS | PASS WITH ISSUES | FAIL
 ## REQUIREMENTS
 one line per brief requirement: met / partial / missing, with file:line evidence
-## BUGS
-numbered; severity high/med/low; file:line; a concrete failure scenario
+## UNREQUESTED CHANGES
+none, or a list
+## FINDINGS
+numbered; [severity] [kind] file:line, then the scenario and a suggested fix
 ## NITS
 short list
-Be specific. Do not pad. If you are unsure whether something is a bug, say what to check instead of asserting.`;
 
-type ReviewInput = { brief: string; base: string; diff?: string; include?: string[]; diffOnly?: boolean };
-
-function outside(root: string, path: string) {
-  const rel = portablePath(relative(root, path));
-  return isAbsolute(relative(root, path)) || rel === '..' || rel.startsWith('../');
+Then end your answer with exactly one fenced json block, and nothing after it:
+{"verdict": "PASS" | "PASS WITH ISSUES" | "FAIL",
+ "requirements": [{"id": "<brief item id or short name>", "status": "met" | "partial" | "missing", "where": "<file:line or null>", "note": "<short>"}],
+ "unrequested": ["<short description>"],
+ "findings": [{"severity": "high" | "med" | "low", "kind": "BUG" | "CHECK" | "BRIEF", "file": "<path or null>", "line": <number or null>, "summary": "<one sentence>", "scenario": "<failure scenario>", "fix": "<suggested fix or null>"}],
+ "previous": [],
+ "needFiles": [],
+ "nits": ["<short>"]}`;
 }
 
-export async function assembleReview(options: ReviewInput & { inline?: boolean }, cwd = process.cwd(), signal?: AbortSignal) {
-  const briefPath = resolve(cwd, options.brief);
-  const brief = await readInput(briefPath, 'brief');
-  const briefSource = options.inline ? briefPath : await realpath(briefPath);
-  const root = await gitRoot(cwd, signal);
-  if (!root && !options.diff) throw new KaiError('USAGE', 'Run review inside a Git work tree or use --diff.');
-  const fileRoot = await realpath(root ?? cwd);
-  let diff: string;
-  let changed: string[] = [];
+export function followUpReview(round: number, hasPrevious: boolean) {
+  const previousFile = hasPrevious ? ' and from the attached previous-review file' : '';
+  return `This is round ${round} of the same review. Since the previous round, the author changed the code to address the
+findings. The current diff and the current full files are attached again.
+First, check every finding from the previous round${previousFile}: for each one, add {"ref": "<its number or
+short summary>", "status": "fixed" | "not fixed" | "partial", "note": "<short>"} to the json "previous" list.
+Then review the current change as usual, reporting only new or still-open issues in "findings".`;
+}
 
-  if (options.diff) {
-    diff = (await readInput(resolve(cwd, options.diff), 'diff')).toString('utf8');
-    if (!options.diffOnly) changed = diffPaths(diff);
-  } else {
-    if (!options.base.trim() || options.base.startsWith('-')) throw new KaiError('USAGE', 'Invalid Git base.');
-    const base = (await runGit(fileRoot, ['rev-parse', '--verify', '--end-of-options', options.base + '^{tree}'], signal)).trim();
-    if (!/^[a-f0-9]{40,64}$/.test(base)) throw new KaiError('USAGE', 'Invalid Git base.');
-    diff = await runGit(fileRoot, ['diff', '--no-ext-diff', '--no-textconv', base, '--'], signal);
-    if (!options.diffOnly) {
-      changed = (await runGit(fileRoot, ['diff', '--name-only', '-z', '--diff-filter=ACMRT', base, '--'], signal))
-        .split('\0').filter(Boolean);
+export type ReviewInput = {
+  brief: string; base: string; baseExplicit?: boolean; diff?: string; include?: string[]; diffOnly?: boolean;
+  repo?: string; guide?: string; commit?: string; range?: string; staged?: boolean; path?: string[];
+  previous?: string; fresh?: boolean; thread?: string; inline?: boolean;
+};
+
+const invalidRange = 'Invalid --range; use <a>..<b>.';
+
+function validateReview(options: ReviewInput) {
+  const modes = [!!options.baseExplicit, options.commit !== undefined, options.range !== undefined,
+    !!options.staged, options.diff !== undefined];
+  if (modes.filter(Boolean).length > 1) {
+    throw new KaiError('USAGE', 'Choose one of --base, --commit, --range, --staged or --diff.');
+  }
+  if (options.diff !== undefined && options.path?.length) {
+    throw new KaiError('USAGE', '--path needs a git mode (--base, --commit, --range or --staged).');
+  }
+  if (options.brief === '-' && options.guide === '-') {
+    throw new KaiError('USAGE', 'Only one of --brief and --guide can read stdin.');
+  }
+  if (options.fresh && options.thread !== undefined) throw new KaiError('USAGE', 'Choose either --fresh or --thread.');
+  if (options.range !== undefined) {
+    const refs = options.range.split('..');
+    if (refs.length !== 2 || !refs.every(Boolean) || options.range.includes('...')) {
+      throw new KaiError('USAGE', invalidRange);
     }
-    const untracked = (await runGit(fileRoot, ['ls-files', '-z', '--others', '--exclude-standard'], signal))
+  }
+}
+
+type Material = { bytes: Buffer; source?: string };
+
+async function reviewInput(
+  cwd: string, path: string, label: 'brief' | 'guide' | 'diff' | 'previous review', signal?: AbortSignal, tty?: boolean,
+): Promise<Material> {
+  if (path === '-' && (label === 'brief' || label === 'guide')) {
+    if (tty) throw new KaiError('USAGE', 'Pipe the ' + label + ' into kai review --' + label + ' -.');
+    const bytes = await readStdin(signal);
+    if (!bytes.toString('utf8').trim()) throw new KaiError('USAGE', 'The ' + label + ' from stdin is empty.');
+    return { bytes };
+  }
+  const absolute = resolve(cwd, path);
+  const bytes = await readInput(absolute, label);
+  return { bytes, source: await realpath(absolute) };
+}
+
+export function outside(root: string, path: string) {
+  const rel = portablePath(relative(root, path));
+  return isAbsolute(rel) || rel === '..' || rel.startsWith('../');
+}
+
+async function resolveGitRef(root: string, ref: string, type: 'tree' | 'commit', message: string, signal?: AbortSignal) {
+  if (!ref.trim() || ref.startsWith('-')) throw new KaiError('USAGE', message);
+  try {
+    const hash = (await runGit(root, ['rev-parse', '--verify', '--end-of-options', ref + '^{' + type + '}'], signal)).trim();
+    if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hash)) return hash;
+  } catch {
+    signal?.throwIfAborted();
+  }
+  throw new KaiError('USAGE', message);
+}
+
+async function gitScope(options: ReviewInput, root: string, pathBase: string, signal?: AbortSignal) {
+  let target: string | undefined;
+  let scope: string;
+  let revisions: string[];
+  if (options.commit !== undefined) {
+    target = await resolveGitRef(root, options.commit, 'commit', 'Invalid Git commit.', signal);
+    // Read the true first parent, including in shallow clones. A root commit has no parent header.
+    const header = (await runGit(root, ['cat-file', 'commit', target], signal)).split('\n\n', 1)[0]!;
+    const parent = /^parent ([a-f0-9]+)$/m.exec(header)?.[1] ??
+      (await runGit(root, ['hash-object', '-t', 'tree', '--stdin'], signal)).trim();
+    revisions = [parent, target];
+    scope = '--commit ' + options.commit;
+  } else if (options.range !== undefined) {
+    const [from, to] = options.range.split('..');
+    const base = await resolveGitRef(root, from!, 'commit', invalidRange, signal);
+    target = await resolveGitRef(root, to!, 'commit', invalidRange, signal);
+    revisions = [base, target];
+    scope = '--range ' + options.range;
+  } else if (options.staged) {
+    revisions = ['--cached']; // Git uses HEAD, or the empty tree in an unborn repository.
+    target = '';
+    scope = '--staged';
+  } else {
+    revisions = [await resolveGitRef(root, options.base, 'tree', 'Invalid Git base.', signal)];
+    scope = '--base ' + options.base;
+  }
+  const pathspecs = options.path ?? [];
+  // Git applies relative pathspecs from the chosen folder but returns root-relative names.
+  const dir = pathspecs.length ? pathBase : root;
+  const git = async (args: string[]) => (await gitBytes(dir, args, signal, undefined, root)).toString('utf8');
+  const args = [...revisions, '--', ...pathspecs];
+  let diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-relative', ...args]);
+  const changed = options.diffOnly ? [] :
+    (await git(['diff', '--no-ext-diff', '--no-textconv', '--no-relative', '--name-only', '-z', '--diff-filter=ACMRT', ...args]))
+      .split('\0').filter(Boolean);
+  if (target === undefined) {
+    const untracked = (await git(['ls-files', '--full-name', '-z', '--others', '--exclude-standard', '--', ...pathspecs]))
       .split('\0').filter(Boolean);
     for (const path of untracked) {
       changed.push(path);
-      const patch = await runGit(fileRoot,
+      const patch = await runGit(root,
         ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', path], signal, 1);
       diff += (diff && !diff.endsWith('\n') ? '\n' : '') + patch;
     }
   }
+  return { diff, changed, target, scope };
+}
 
-  const files: { label: string; source: string; bytes: Buffer }[] = [];
+export async function assembleReview(
+  options: ReviewInput, cwd = process.cwd(), signal?: AbortSignal, warn: (message: string) => void = () => {},
+  tty = process.stdin.isTTY === true,
+) {
+  validateReview(options);
+  const pathBase = resolve(cwd, options.repo ?? '.');
+  const root = options.repo !== undefined && !(await stat(pathBase).catch(() => undefined))?.isDirectory()
+    ? undefined : await gitRoot(await realpath(pathBase), signal);
+  if (!root && options.repo !== undefined) throw new KaiError('USAGE', options.repo + " isn't inside a git repository.");
+  if (!root && options.diff === undefined) throw new KaiError('USAGE', 'Run review inside a Git work tree or use --diff.');
+  const fileRoot = await realpath(root ?? cwd);
+  const brief = await reviewInput(cwd, options.brief, 'brief', signal, tty);
+  const guide = options.guide === undefined ? undefined : await reviewInput(cwd, options.guide, 'guide', signal, tty);
+  const previous = options.previous === undefined ? undefined : {
+    ...await reviewInput(cwd, options.previous, 'previous review', signal),
+    name: /\.json$/i.test(options.previous) ? 'previous-review.json' : 'previous-review.md',
+  };
+  const supplied = options.diff === undefined ? undefined : await reviewInput(cwd, options.diff, 'diff', signal);
+  const { diff, changed, target, scope } = supplied
+    ? suppliedPatch(supplied, options.diff!, !!options.diffOnly)
+    : await gitScope(options, fileRoot, await realpath(pathBase), signal);
+
+  const files: { label: string; source?: string; repoPath?: string; bytes: Buffer }[] = [];
   if (!options.diffOnly) {
-    const explicit = new Set((options.include ?? []).map(path => resolve(cwd, path)));
+    const explicit = new Set((options.include ?? []).map(path => resolve(pathBase, path)));
     const paths = new Set([...changed.map(path => resolve(fileRoot, path)), ...explicit]);
     for (const path of paths) {
       const included = explicit.has(path);
       // A patch can name local files or symlinks outside the review tree. Never inline those.
-      if (!included && outside(fileRoot, path)) continue;
-      if (binaryFile(path)) continue;
+      const repoPath = outside(fileRoot, path) ? undefined : portablePath(relative(fileRoot, path));
+      if ((!included && repoPath === undefined) || binaryFile(path)) continue;
       const label = portablePath(options.inline && included
-        ? (outside(cwd, path) ? path : relative(cwd, path))
-        : (outside(fileRoot, path) ? basename(path) : relative(fileRoot, path)));
+        ? (outside(pathBase, path) ? path : relative(pathBase, path))
+        : (repoPath ?? basename(path)));
       let bytes: Buffer;
-      let source: string;
-      try {
-        if (!(await (included ? stat(path) : lstat(path))).isFile()) continue;
-        source = await realpath(path);
-        if (!included && outside(fileRoot, source)) continue;
-        bytes = await readFile(source);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !included) continue;
-        throw new KaiError('USAGE', 'Could not read review file: ' + label);
+      let source: string | undefined;
+      if (!included && target !== undefined) {
+        // A gitlink can be in the name list without a file blob in the selected tree.
+        if (!repoPath) continue;
+        try {
+          bytes = await gitBytes(fileRoot, ['show', target + ':' + repoPath], signal);
+        } catch {
+          signal?.throwIfAborted();
+          continue;
+        }
+      } else {
+        if (included && target) {
+          const to = options.commit ?? options.range?.split('..')[1];
+          warn('--include reads the working tree, not ' + to + ': ' + label);
+        }
+        try {
+          if (!(await (included ? stat(path) : lstat(path))).isFile()) continue;
+          source = await realpath(path);
+          if (!included && outside(fileRoot, source)) continue;
+          bytes = await readFile(source, { signal });
+        } catch (error) {
+          signal?.throwIfAborted();
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !included) continue;
+          throw new KaiError('USAGE', 'Could not read review file: ' + label);
+        }
       }
       if (binaryFile(path, bytes)) continue;
-      files.push({ label, source, bytes });
+      files.push({ label, source, repoPath, bytes });
     }
   }
 
-  return { brief, briefSource, diff, files };
+  return { brief, guide, diff, diffSource: supplied?.source, previous, files, root, fileRoot, scope };
 }
 
-export function inlineReview({ brief, diff, files }: Awaited<ReturnType<typeof assembleReview>>) {
+function suppliedPatch(material: Material, path: string, diffOnly: boolean) {
+  const diff = material.bytes.toString('utf8');
+  return { diff, changed: diffOnly ? [] : diffPaths(diff), target: undefined, scope: '--diff ' + path };
+}
+
+type ReviewMaterial = Awaited<ReturnType<typeof assembleReview>>;
+
+export function reviewChars({ brief, guide, diff, previous, files }: ReviewMaterial) {
+  return brief.bytes.toString('utf8').length + (guide?.bytes.toString('utf8').length ?? 0) + diff.length +
+    (previous?.bytes.toString('utf8').length ?? 0) + files.reduce((total, file) => total + file.bytes.toString('utf8').length, 0);
+}
+
+export function guardReviewSize(chars: number, maxTokens: number, priorTokens = 0) {
+  const estimate = Math.ceil(chars / 4) + 8000 + priorTokens;
+  if (estimate > maxTokens) {
+    const thousands = (tokens: number) => Number((tokens / 1000).toFixed(3)) + 'k';
+    throw new KaiError('USAGE', 'This review would send about ' + thousands(estimate) + ' tokens (limit ' +
+      thousands(maxTokens) + '). Narrow it with --path, --diff-only or fewer --include, or raise --max-tokens.');
+  }
+  return estimate;
+}
+
+function reviewInstructions(maxFindings: number, round: number, hasPrevious: boolean) {
+  return instructions(maxFindings) + (round === 1 ? '' : '\n\n' + followUpReview(round, hasPrevious));
+}
+
+export function inlineReview({ brief, guide, diff, previous, files }: ReviewMaterial, maxFindings = 10, round = 1) {
   const full = files.map(({ label, bytes }) => fileBlock(label, bytes.toString('utf8')));
-  return instructions + '\n\n# BRIEF\n' + brief.toString('utf8') + '\n\n# DIFF\n' + diff + '\n\n# FULL FILES\n' + full.join('\n\n');
+  return reviewInstructions(maxFindings, round, !!previous) + '\n\n# BRIEF\n' + brief.bytes.toString('utf8') +
+    (guide ? '\n\n# REVIEW GUIDE\n' + guide.bytes.toString('utf8') : '') + '\n\n# DIFF\n' + diff +
+    (previous ? '\n\n# PREVIOUS REVIEW\n' + previous.bytes.toString('utf8') : '') + '\n\n# FULL FILES\n' + full.join('\n\n');
 }
 
-export function workspaceReview(paths: string[]) {
-  return [instructions, '', 'The review material is in your workspace:',
-    '- brief.md: the requirements (read it first)', '- changes.diff.txt: the patch under review',
+export function workspaceReview(paths: string[], maxFindings: number, round: number, guide: boolean, previous?: string) {
+  return [reviewInstructions(maxFindings, round, !!previous), '', 'The review material is in your workspace:',
+    '- brief.md: the requirements (read it first)', ...(guide ? ['- review-guide.md: the reviewer guide'] : []),
+    '- changes.diff.txt: the patch under review', ...(previous ? ['- ' + previous + ': the previous review'] : []),
     ...paths.map(path => '- ' + path + ': full file'),
     'These files are attached to this message, so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
   ].join('\n');

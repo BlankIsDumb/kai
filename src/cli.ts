@@ -54,12 +54,12 @@ for (const [flags, description] of outputFlags) program.option(flags, descriptio
 const lockWaitOption = () => new Option('--lock-wait <sec>', 'seconds to wait for the request lock')
   .argParser(numeric('Lock wait', 0));
 
-function requestCompatibilityOptions(command: Command, hidden = false) {
+function requestCompatibilityOptions(command: Command, hidden = false, review = false) {
   const maxInput = new Option('--max-input <chars>', 'maximum assembled prompt size')
     .argParser(numeric('Maximum input', 1, undefined, true));
   const lockWait = lockWaitOption();
   if (!hidden) {
-    maxInput.default(600_000);
+    if (!review) maxInput.default(600_000);
     lockWait.default(600);
   }
   for (const option of [maxInput, lockWait, new Option('--no-lock', 'skip the request lock'),
@@ -79,8 +79,8 @@ function sharedOptions(command: Command) {
   return options;
 }
 
-function requestOptions(command: Command) {
-  return requestCompatibilityOptions(command)
+function requestOptions(command: Command, review = false) {
+  return requestCompatibilityOptions(command, false, review)
     .option('-m, --model <id>', 'requested model')
     .addOption(new Option('-e, --effort <level>', 'reasoning effort').choices(['low', 'medium', 'high']))
     .option('-p, --profile <name>', 'use a config profile')
@@ -100,18 +100,33 @@ requestOptions(program.command('ask [prompt...]').description('Send a prompt and
     process.exitCode = await runRequest(sharedOptions(command), options, words, run.signal);
   });
 
-requestOptions(program.command('review').description('Check a patch against a brief using the reviewer profile'))
-  .requiredOption('--brief <file>', 'requirements for the review')
-  .option('--base <git-ref>', 'git diff base', 'HEAD')
+requestOptions(program.command('review').description('Check a patch against a brief using the reviewer profile'), true)
+  .requiredOption('--brief <file>', 'requirements for the review (use - for stdin)')
+  .option('--guide <file>', 'reviewer guide (use - for stdin)')
+  .option('--repo <dir>', 'review the Git repository containing this folder')
+  .option('--base <git-ref>', 'review the working tree and untracked files against this ref', 'HEAD')
+  .option('--commit <sha>', 'review one commit')
+  .option('--range <a>..<b>', 'review changes between two commits')
+  .option('--staged', 'review only the staged changes')
   .option('--diff <patch-file>', 'use a supplied patch')
-  .option('--include <path>', 'include another text file (repeatable)', collect)
+  .option('--path <pathspec>', 'limit the Git scope (repeatable, relative to --repo or the current folder)', collect)
+  .option('--include <path>', 'include another working-tree file (repeatable, relative to --repo or the current folder)', collect)
   .option('--diff-only', 'omit full changed files')
-  .option('--inline', 'paste the brief, diff and full files into one prompt')
-  .option('--out <file>', 'save the review to Markdown')
+  .option('--max-findings <n>', 'maximum number of findings', numeric('Maximum findings', 1, 50, true), 10)
+  .option('--max-tokens <n>', 'maximum estimated review context tokens', numeric('Maximum tokens', 1000, 2_000_000, true), 150_000)
+  .option('--fresh', 'start a new review chat')
+  .option('--thread <chat>', 'continue a chat by id or list number')
+  .option('--previous <file>', 'attach an earlier .md or .json review')
+  .option('--no-auto-files', 'skip the reviewer’s file requests')
+  .option('--inline', 'paste review material into one prompt')
+  .option('--out <file>', 'save Markdown and a JSON sidecar, or only JSON for a .json path')
   .addOption(new Option('--fail-on <level>', 'which verdicts set exit code 10').choices(['fail', 'issues', 'never']).default('fail'))
+  .addHelpText('after', '\n--brief, --guide, --diff, --previous and --out paths are relative to the current folder.')
   .action(async (options: ReviewOptions, command: Command) => {
     const shared = sharedOptions(command);
     if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
+    options.baseExplicit = command.getOptionValueSource('base') === 'cli';
+    shared.maxInput ??= Number.MAX_SAFE_INTEGER; // Reviews use the token guard by default.
     process.exitCode = await runRequest(shared, options, [], run.signal, options);
   });
 
@@ -228,7 +243,7 @@ try {
       : failure(cause, run.signal);
     const command = program.args[0] ?? flags.find(arg => arg === 'ask' || arg === 'review');
     // An unknown option can echo user input before the command creates its HTTP client.
-    if (cause instanceof CommanderError && command && ['list', 'show', 'chat', 'files', 'pull'].includes(command)) {
+    if (cause instanceof CommanderError && command && ['list', 'show', 'chat', 'files', 'pull', 'review'].includes(command)) {
       const session = new SessionStore(paths().session);
       await session.load(false).catch(() => {});
       error = new KaiError(error.code, new Http(session, run.signal).redact(error.message));

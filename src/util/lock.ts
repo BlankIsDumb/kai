@@ -7,15 +7,16 @@ import { KaiError } from '../errors.js';
 
 export async function takeLock(
   path: string, wait: number, signal: AbortSignal, compromised: (error: KaiError) => void, onWait?: () => void,
+  { createFile = true } = {},
 ) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await (await open(path, 'a', 0o600)).close();
+  if (createFile) await (await open(path, 'a', 0o600)).close();
   const deadline = performance.now() + wait * 1000;
   while (true) {
     signal.throwIfAborted();
     try {
       return await lockfile.lock(path, {
-        stale: 900_000, retries: 0,
+        stale: 900_000, retries: 0, realpath: createFile,
         onCompromised: () => compromised(new KaiError('INTERNAL', 'The request lock was lost.')),
       });
     } catch (error) {

@@ -131,6 +131,19 @@ This works for a new thread and for later messages in an existing thread (verifi
   the PDF and the image without a tool call.
 
 **Other facts:**
+- **Server checks (verified with kai uploads):**
+  - The server checks the **last** extension of `fileName`, case-insensitively.
+    - Rejected: `Foo.cs`, `review.diff`, `a.patch`, `Makefile`, `.gitignore`, `x.txt.cs`, a `.bin`.
+    - Accepted: `Foo.cs.txt`, `review.diff.txt`, `Makefile.txt`, `FOO.TXT`, `notes.MD`.
+    - The MIME type sent doesn't matter.
+    - A rejection is HTTP 400 `{"error":"Unsupported file type: <name>"}`.
+  - **Size limit: 5 MB per file.** A larger file gets HTTP 400 `{"error":"File size exceeds 5MB limit. Current size: <n> bytes"}`.
+  - **Folder paths in `fileName` are kept:** `src/deep/path.ts` appears in the workspace as `src/deep/path.ts`.
+- **Workspace list function** (`706740198c…`, `{threadId}`):
+  - Item shape: `[{id, path, versionId, version, size, contentType, kind:"text", editable:true, source:"upload",
+    createdAt, updatedAt}]`.
+  - It returns `[]` for a thread without files, and so do **8 other** `{threadId}` candidates. Discovery can only
+    classify it with a thread that has files.
 - **Accepted types** (the web file input's `accept`): `image/*`, `.md .mdx .txt .csv .tsv .log .tex .js .jsx .ts
   .tsx .py .java .c .cpp .go .rs .php .rb .swift .kt .dart .sql .sh .toml .ini .vue .svelte .css .scss .html .xml
   .json .yaml .yml .docx .xlsx .pdf`.

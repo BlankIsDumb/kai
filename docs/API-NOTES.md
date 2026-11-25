@@ -154,6 +154,10 @@ This works for a new thread and for later messages in an existing thread (verifi
     - A rejection is HTTP 400 `{"error":"Unsupported file type: <name>"}`.
   - **Size limit: 5 MB per file.** A larger file gets HTTP 400 `{"error":"File size exceeds 5MB limit. Current size: <n> bytes"}`.
   - **Folder paths in `fileName` are kept:** `src/deep/path.ts` appears in the workspace as `src/deep/path.ts`.
+  - **At most 10 files per message (verified 2026-11-25 on `gpt-6-luna`).**
+    - 10 tiny files work. With 11, every upload succeeds, but the chat send fails within about 2 s with the generic
+      `API_ERROR` "Something went wrong. Please try again later." Nothing is charged.
+    - Found when a `kai review` of 8 changed files needed 11 attachments: brief, guide, diff and the 8 files.
 - **Workspace list function** (`706740198c…`, `{threadId}`):
   - Item shape: `[{id, path, versionId, version, size, contentType, kind:"text", editable:true, source:"upload",
     createdAt, updatedAt}]`.

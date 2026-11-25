@@ -78,6 +78,23 @@ test('staged reads the index, while base still includes tracked and untracked wo
   expect(working.files.map(file => file.label).sort()).toEqual(['new.txt', 'src/main.txt', 'src/new.txt']);
 });
 
+test('repeated briefs become one brief.md, keyed by the first brief', async () => {
+  const { cwd } = await scopeFixture();
+  await writeFile(join(cwd, 'fixes.md'), 'fix R1');
+  const one = await assembleReview({ brief: ['brief.md'], base: 'HEAD', repo: 'repo' }, cwd);
+  expect(one.brief.bytes.toString()).toBe('requirements');
+  expect(one.brief.sources).toEqual([one.brief.source]);
+  const two = await assembleReview({ brief: ['brief.md', 'fixes.md'], base: 'HEAD', repo: 'repo' }, cwd);
+  expect(two.brief.bytes.toString()).toBe('requirements\n\n---\n\n# Brief 2 of 2: fixes.md (it amends the briefs above)\n\nfix R1');
+  expect(two.brief.source).toBe(one.brief.source);
+  expect(two.brief.sources).toHaveLength(2);
+  expect(two.brief.sources[1]).toMatch(/fixes\.md$/);
+  await expect(assembleReview({ brief: ['-', '-'], base: 'HEAD', repo: 'repo' }, cwd, undefined, undefined, false))
+    .rejects.toThrow('Only one --brief or --guide can read stdin.');
+  await expect(assembleReview({ brief: ['brief.md', '-'], guide: '-', base: 'HEAD', repo: 'repo' }, cwd, undefined, undefined, false))
+    .rejects.toThrow('Only one --brief or --guide can read stdin.');
+});
+
 test('resolves repeated pathspecs and includes relative to --repo or the current subdirectory', async () => {
   const { cwd, src, a, b } = await scopeFixture();
   await writeFile(join(src, 'context.txt'), 'working context');

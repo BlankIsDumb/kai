@@ -116,7 +116,14 @@ kai review --brief docs/spec.md --staged --path src/
 `--repo <dir>` selects the repository containing that folder. Repeat `--path <pathspec>` to narrow a Git scope,
 or `--include <path>` to add working-tree context. Both resolve relative to the `--repo` folder or the current
 folder if `--repo` is omitted. `--brief`, `--guide`, `--diff`, `--previous` and `--out` resolve relative to
-the current folder. Use `-` for either the brief or guide to pipe it in on stdin.
+the current folder. Use `-` for one brief or the guide to pipe it in on stdin.
+
+Repeat `--brief` to add a fix brief to the main brief. Later briefs amend earlier ones. They are sent together as
+`brief.md`. The first brief identifies the review, so a follow-up round with a new fix brief continues the same chat.
+
+```sh
+kai review --brief docs/briefs/feature.md --brief docs/briefs/feature-fixes.md
+```
 
 Workspace reviews upload `brief.md`, optional `review-guide.md`, `changes.diff.txt`, an optional previous
 review and the selected full files. `--inline` puts the same material into the message. `--diff-only` omits

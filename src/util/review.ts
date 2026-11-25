@@ -329,7 +329,7 @@ Then review the current change as usual, reporting only new or still-open issues
 }
 
 export type ReviewInput = {
-  brief: string; base: string; baseExplicit?: boolean; diff?: string; include?: string[]; diffOnly?: boolean;
+  brief: string | string[]; base: string; baseExplicit?: boolean; diff?: string; include?: string[]; diffOnly?: boolean;
   repo?: string; guide?: string; commit?: string; range?: string; staged?: boolean; path?: string[];
   previous?: string; fresh?: boolean; thread?: string; inline?: boolean;
 };
@@ -345,8 +345,10 @@ function validateReview(options: ReviewInput) {
   if (options.diff !== undefined && options.path?.length) {
     throw new KaiError('USAGE', '--path needs a git mode (--base, --commit, --range or --staged).');
   }
-  if (options.brief === '-' && options.guide === '-') {
-    throw new KaiError('USAGE', 'Only one of --brief and --guide can read stdin.');
+  const briefs = briefPaths(options);
+  if (!briefs.length) throw new KaiError('USAGE', 'A --brief is required.');
+  if (briefs.filter(path => path === '-').length + (options.guide === '-' ? 1 : 0) > 1) {
+    throw new KaiError('USAGE', 'Only one --brief or --guide can read stdin.');
   }
   if (options.fresh && options.thread !== undefined) throw new KaiError('USAGE', 'Choose either --fresh or --thread.');
   if (options.range !== undefined) {
@@ -358,6 +360,24 @@ function validateReview(options: ReviewInput) {
 }
 
 type Material = { bytes: Buffer; source?: string };
+
+const briefPaths = (options: ReviewInput) => typeof options.brief === 'string' ? [options.brief] : options.brief;
+
+// Several briefs become one brief.md. Later briefs (for example a fix brief) amend the earlier ones. The first brief's
+// path stays the review's identity, so follow-up rounds with a new fix brief continue the same review.
+async function reviewBriefs(cwd: string, paths: string[], signal?: AbortSignal, tty?: boolean) {
+  const parts = [];
+  for (const path of paths) parts.push(await reviewInput(cwd, path, 'brief', signal, tty));
+  const [first] = parts;
+  if (parts.length === 1) return { ...first!, sources: first!.source ? [first!.source] : [] };
+  const text = parts.map(({ bytes }, index) => index === 0 ? bytes.toString('utf8') :
+    '\n\n---\n\n# Brief ' + (index + 1) + ' of ' + parts.length + ': ' +
+    (paths[index] === '-' ? 'stdin' : basename(paths[index]!)) + ' (it amends the briefs above)\n\n' + bytes.toString('utf8'));
+  return {
+    bytes: Buffer.from(text.join(''), 'utf8'), source: first!.source,
+    sources: parts.flatMap(({ source }) => source ? [source] : []),
+  };
+}
 
 async function reviewInput(
   cwd: string, path: string, label: 'brief' | 'guide' | 'diff' | 'previous review', signal?: AbortSignal, tty?: boolean,
@@ -454,7 +474,7 @@ export async function assembleReview(
   if (!root && options.repo !== undefined) throw new KaiError('USAGE', options.repo + " isn't inside a git repository.");
   if (!root && options.diff === undefined) throw new KaiError('USAGE', 'Run review inside a Git work tree or use --diff.');
   const fileRoot = await realpath(root ?? cwd);
-  const brief = await reviewInput(cwd, options.brief, 'brief', signal, tty);
+  const brief = await reviewBriefs(cwd, briefPaths(options), signal, tty);
   const guide = options.guide === undefined ? undefined : await reviewInput(cwd, options.guide, 'guide', signal, tty);
   const previous = options.previous === undefined ? undefined : {
     ...await reviewInput(cwd, options.previous, 'previous review', signal),

@@ -332,7 +332,7 @@ export async function runRequest(
         throw new KaiError('USAGE', 'The previous review exceeds the 5 MB per-file limit.');
       }
       if (assembled.root && assembled.brief.source) stateKey = reviewKey(assembled.fileRoot, assembled.brief.source);
-      const materials = [assembled.brief.source, assembled.guide?.source, assembled.diffSource, assembled.previous?.source];
+      const materials = [...assembled.brief.sources, assembled.guide?.source, assembled.diffSource, assembled.previous?.source];
       for (const source of materials) {
         if (source && !outside(assembled.fileRoot, source)) {
           attached.add(portablePath(relative(assembled.fileRoot, source)));

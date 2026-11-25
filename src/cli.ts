@@ -101,7 +101,7 @@ requestOptions(program.command('ask [prompt...]').description('Send a prompt and
   });
 
 requestOptions(program.command('review').description('Check a patch against a brief using the reviewer profile'), true)
-  .requiredOption('--brief <file>', 'requirements for the review (use - for stdin)')
+  .requiredOption('--brief <file>', 'requirements for the review (repeatable: later briefs amend earlier ones; use - for stdin)', collect)
   .option('--guide <file>', 'reviewer guide (use - for stdin)')
   .option('--repo <dir>', 'review the Git repository containing this folder')
   .option('--base <git-ref>', 'review the working tree and untracked files against this ref', 'HEAD')

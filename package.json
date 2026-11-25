@@ -1,6 +1,6 @@
 {
   "name": "kai-cli",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Unofficial command-line client for the KMITL AI chat (ai.kmitl.ac.th), for humans and agents",
   "private": true,
   "type": "module",

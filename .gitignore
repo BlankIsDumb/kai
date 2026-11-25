@@ -5,3 +5,5 @@ coverage/
 .env
 .kai-home/
 .tmp-test/
+.DS_Store
+kai-files/

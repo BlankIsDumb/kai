@@ -144,7 +144,7 @@ test('serializes ordered file parts before text and preserves the no-file wire b
   ]);
 });
 
-test('expands only tracked folder files, skips binary and oversize files and caps expansion at 50', async () => {
+test('expands only tracked folder files, skips binary and oversize files and caps expansion at 10', async () => {
   const dir = await tmp();
   const nested = join(dir, 'tracked');
   await mkdir(nested);
@@ -161,9 +161,10 @@ test('expands only tracked folder files, skips binary and oversize files and cap
   expect(git).toHaveBeenLastCalledWith(dir, ['--literal-pathspecs', 'ls-files', '-z', '--', 'tracked'], signal);
   expect(warn).toHaveBeenCalledExactlyOnceWith('· skipped 2 files: tracked/a.bin (binary), tracked/large.log (6.0 MB)');
   git.mockImplementation(async (_cwd, args) => args[0] === 'rev-parse' ? dir
-    : Array.from({ length: 51 }, (_, index) => 'tracked/' + index + '.ts\0').join(''));
+    : Array.from({ length: 11 }, (_, index) => 'tracked/' + index + '.ts\0').join(''));
   await expect(expandAttachment(dir, nested, warn, signal, git))
-    .rejects.toThrow('tracked has 51 tracked files (limit 50); attach a smaller folder.');
+    .rejects.toMatchObject({ code: 'USAGE',
+      message: 'tracked has 11 tracked files; the site accepts at most 10 files per message. Attach a smaller folder or individual files.' });
   git.mockImplementation(async () => '');
   await expect(expandAttachment(dir, nested, warn, signal, git))
     .rejects.toThrow("tracked isn't in a git repository; attach its files individually.");

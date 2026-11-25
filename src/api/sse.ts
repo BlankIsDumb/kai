@@ -102,8 +102,9 @@ export class ChatStream {
         if (typeof e.finishReason === 'string') this.finishReason = e.finishReason;
         break;
       case 'error': {
-        const message = typeof e.errorText === 'string' ? e.errorText : 'The chat stream reported an error.';
-        throw new KaiError(/\b(?:quotas?|limits?|rate[-_ ]limit(?:ed|s)?)\b/i.test(message) ? 'QUOTA' : 'API_ERROR', this.redact(message));
+        const errorText = typeof e.errorText === 'string' ? e.errorText : 'The chat stream reported an error.';
+        const code = /\b(?:quotas?|limits?|rate[-_ ]limit(?:ed|s)?)\b/i.test(errorText) ? 'QUOTA' : 'API_ERROR';
+        throw new KaiError(code, 'The site reported an error: ' + this.redact(errorText));
       }
     }
     return false;

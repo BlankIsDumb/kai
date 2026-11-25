@@ -226,7 +226,7 @@ export async function manageCommand(
     data.estimates(), data.economy(), readHistory(storage.history),
   ] as const);
   const rows = Object.entries(estimates).map(([id, estimate]) => ({
-    id, ...estimate, multiplier: modelMultiplier(history, id) ?? null,
+    id, ...estimate, multiplier: modelMultiplier(history, id, estimate.weeklyPercentPer100kTokens),
     economyBlocked: !!economy?.enabled && !economy.allowedModelIds.includes(id),
   }));
   rows.sort((a, b) => (options.sort === 'cost' ? a.weeklyPercent - b.weeklyPercent : 0) || a.id.localeCompare(b.id));
@@ -238,7 +238,7 @@ export async function manageCommand(
     console.log(row('Model', '%week/message', '%week/100k', 'Multiplier'));
     for (const model of rows) {
       console.log(row(model.id, String(model.weeklyPercent), String(model.weeklyPercentPer100kTokens),
-        (model.multiplier === null ? '—' : round(model.multiplier) + 'x') + (model.economyBlocked ? ' (economy blocked)' : '')));
+        round(model.multiplier) + 'x' + (model.economyBlocked ? ' (economy blocked)' : '')));
     }
   }
   return 0;

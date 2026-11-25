@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createInterface } from 'node:readline/promises';
 import { appearsSwapped, sendChat } from '../api/chat.js';
-import { maxUploadBytes } from '../api/files.js';
+import { maxFilesPerMessage, maxUploadBytes } from '../api/files.js';
 import { Discovery } from '../api/discovery.js';
 import { SiteData, type Economy, type Estimates, type Quota } from '../api/data.js';
 import { ChatStream } from '../api/sse.js';
@@ -170,6 +170,7 @@ function reviewAttachments(
     required('changes.diff.txt', Buffer.from(review.diff, 'utf8')),
     ...(review.previous ? [required(review.previous.name, review.previous.bytes)] : []),
   ];
+  const fixedCount = files.length;
   const reserved = new Map([
     ['brief.md', review.brief.source], ['changes.diff.txt', review.diffSource],
     ...(review.guide ? [['review-guide.md', review.guide.source] as const] : []),
@@ -191,7 +192,7 @@ function reviewAttachments(
     fullNames.push(file.name);
     if (repoPath) repoPaths.push(repoPath);
   }
-  return { files, fullNames, repoPaths };
+  return { files, fixedCount, fullNames, repoPaths };
 }
 
 async function saveReview(
@@ -252,6 +253,7 @@ export async function runRequest(
   let swapped = false;
   let chars = 0;
   let raw: number | null = null;
+  let estimatedTokens = 0;
   let stateKey: string | undefined;
   let lastPromptTokens: number | null = null;
   let assembled: Awaited<ReturnType<typeof assembleReview>> | undefined;
@@ -317,6 +319,7 @@ export async function runRequest(
     let attachments: Attachment[] = [];
     let materialChars = 0;
     let fullNames: string[] = [];
+    let fixedFileCount = 0;
     const attached = new Set<string>();
     const workspaceNames = new Set<string>();
     if (review) {
@@ -338,6 +341,7 @@ export async function runRequest(
       } else {
         const workspace = reviewAttachments(assembled, warn);
         attachments = workspace.files;
+        fixedFileCount = workspace.fixedCount;
         fullNames = workspace.fullNames;
         result.files = attachments.map(file => file.name);
         for (const name of result.files) workspaceNames.add(name);
@@ -360,11 +364,18 @@ export async function runRequest(
         const file = await readAttachment(cwd, absolute, signal);
         if (!looksSecret(absolute) || await confirmSecret(basename(absolute), signal, redact)) attachments.push(file);
       }
+    }
+    uniqueAttachments(attachments);
+    if (!review && !options.inline) {
+      if (attachments.length > maxFilesPerMessage) {
+        throw new KaiError('USAGE', 'The site accepts at most ' + maxFilesPerMessage + ' files per message; this request has ' +
+          attachments.length + '.');
+      }
       if (attachments.length) prompt += '\nAttached files (their contents are in this message): ' +
         attachments.map(file => file.name).join(', ');
       inputGuard(prompt, shared.maxInput, false);
     }
-    uniqueAttachments(attachments);
+    const stagedCount = review && !review.inline ? Math.max(0, attachments.length - maxFilesPerMessage) : 0;
     let verifiedEpoch: typeof auth.store.loadedEpoch;
     const thread = review ? review.thread : options.thread;
     if (stateKey && shared.lock) {
@@ -403,7 +414,7 @@ export async function runRequest(
       }
       const maxFindings = review.maxFindings ?? 10;
       prompt = review.inline ? inlineReview(assembled, maxFindings, roundNumber) :
-        workspaceReview(fullNames, assembled.scopeLine, maxFindings, roundNumber, !!assembled.guide, assembled.previous?.name);
+        workspaceReview(fullNames, assembled.scopeLine, maxFindings, roundNumber, !!assembled.guide, assembled.previous?.name, stagedCount);
       initialEstimate = guardReviewSize(materialChars, review.maxTokens ?? 150_000, contextTokens);
       inputGuard(prompt, shared.maxInput, true);
       if (autoContinued) warn('review round ' + roundNumber + ', continuing chat ' + result.threadId +
@@ -448,38 +459,54 @@ export async function runRequest(
         progress?.stopSpinner();
       }
     };
-    const send = async (text: string, files: Awaited<ReturnType<typeof upload>> | undefined) => {
+    const send = async (text: string, files: Awaited<ReturnType<typeof upload>> | undefined, stageLabel?: string) => {
       signal.throwIfAborted();
       sent = true;
       chars += text.length;
       if (checked) {
         raw = (raw ?? 0) + checked.raw;
+        estimatedTokens += checked.tokens;
         estimatedDaily += checked.dailyPct;
         estimatedCombined += checked.combinedPct;
+        // A staged review has one initial estimate covering all its material sends and the review request.
+        checked = undefined;
       }
       const startedAt = Date.now();
-      stream = newStream();
-      reviewProgress?.startSpinner('reviewing', true);
+      const turnStream = newStream();
+      // Only a review answer can be recovered as a partial report after a disconnect.
+      if (!stageLabel) stream = turnStream;
+      reviewProgress?.startSpinner(stageLabel ?? 'reviewing', true);
       let proposedId: string;
       try {
-        proposedId = await sendChat(http, stream, {
-          model: selected.model, effort: selected.effort, prompt: text, requireAccepted: !!review,
+        proposedId = await sendChat(http, turnStream, {
+          model: selected.model, effort: stageLabel ? 'low' : selected.effort, prompt: text, requireAccepted: !!review,
           thread: result.threadId ?? undefined, web: !review && selected.web, files, signal,
         }, options.timeout);
       } finally {
         reviewProgress?.stopSpinner();
       }
-      copyStream();
-      if (result.truncated) warn('The response was truncated (finish reason: length).');
-      if (result.modelUsed && appearsSwapped(selected.model, result.modelUsed)) {
-        warn('The site used ' + result.modelUsed + ' for a request to ' + selected.model + '.');
+      if (stageLabel) {
+        const threadId = turnStream.threadId === null ? result.threadId : redact(turnStream.threadId);
+        if (!threadId) throw new KaiError('SITE_CHANGED', 'The site did not return a chat ID.');
+        if (result.threadId && result.threadId !== threadId) {
+          throw new KaiError('SITE_CHANGED', 'The site returned a different chat ID.');
+        }
+        result.threadId = threadId;
+      } else {
+        copyStream();
+        if (result.truncated) warn('The response was truncated (finish reason: length).');
       }
-      return { proposedId, startedAt };
+      const modelUsed = stageLabel && turnStream.modelUsed ? redact(turnStream.modelUsed) : result.modelUsed;
+      if (modelUsed && appearsSwapped(selected.model, modelUsed)) {
+        swapped = true;
+        warn('The site used ' + modelUsed + ' for a request to ' + selected.model + '.');
+      }
+      return { proposedId, startedAt, messageId: turnStream.messageId };
     };
-    const readUsage = async ({ proposedId, startedAt }: Awaited<ReturnType<typeof send>>, fallback = true) => {
+    const readUsage = async ({ proposedId, startedAt, messageId }: Awaited<ReturnType<typeof send>>, fallback = true) => {
       if (!result.threadId) return null;
       try {
-        const usage = exactUsage(await threads.getMessages(result.threadId, signal), [stream.messageId, proposedId],
+        const usage = exactUsage(await threads.getMessages(result.threadId, signal), [messageId, proposedId],
           startedAt, { fallback });
         if (usage?.modelId) usage.modelId = redact(usage.modelId);
         return usage;
@@ -492,7 +519,10 @@ export async function runRequest(
     let files;
     let beforeUpload: Quota | undefined;
     let uploadEpoch: typeof auth.store.loadedEpoch;
-    const costChars = prompt.length + attachmentChars + contextTokens * 4;
+    // The initial uploads are fixed material followed by full files. Only the earliest full files move to staging.
+    const stagedFilesEnd = fixedFileCount + stagedCount;
+    const stagedChars = attachments.slice(fixedFileCount, stagedFilesEnd).reduce((total, file) => total + file.chars, 0);
+    const costChars = prompt.length + attachmentChars + contextTokens * 4 + Math.ceil(0.15 * stagedChars);
     if (attachments.length) {
       if (result.threadId === null) await auth.ensure(signal);
       beforeUpload = await check(costChars);
@@ -506,8 +536,6 @@ export async function runRequest(
     }
     if (result.threadId !== null && verifiedEpoch !== auth.store.loadedEpoch) await refs.verifyThread(result.threadId);
     const quota = beforeUpload && !shared.lock ? beforeUpload : await check(costChars, !!files);
-    const first = await send(prompt, files);
-    firstTurnCompleted = true;
     const settleQuota = async () => {
       try {
         await measure(data, quota, result, signal);
@@ -516,6 +544,35 @@ export async function runRequest(
         warn('Could not measure the settled quota: ' + failure(error).message);
       }
     };
+    const usages: (Usage | null)[] = [];
+    if (files && stagedCount) {
+      const stagingTurns = Math.ceil(stagedCount / maxFilesPerMessage);
+      const messageCount = stagingTurns + 1;
+      warn('the site accepts ' + maxFilesPerMessage + ' files per message; sending the review material in ' + messageCount + ' messages');
+      for (let i = 0; i < stagingTurns; i++) {
+        const start = i * maxFilesPerMessage;
+        const end = Math.min(start + maxFilesPerMessage, stagedCount);
+        const names = fullNames.slice(start, end);
+        const part = i + 1;
+        const text = 'Review material, part ' + part + ' of ' + messageCount + ': full copies of ' + names.length +
+          ' files (' + names.join(', ') + '). They are attached to this message, so their contents are already in your context. ' +
+          'The review request follows in a later message. Do not review yet. Reply with just: OK';
+        try {
+          const turn = await send(text, files.slice(fixedFileCount + start, fixedFileCount + end),
+            'sending review material ' + part + '/' + stagingTurns);
+          settleReviewQuota = settleQuota;
+          usages.push(await readUsage(turn, false));
+          result.usage = totalUsage(usages);
+        } catch (error) {
+          const original = failure(error);
+          throw new KaiError(original.code, 'Sending review material part ' + part + ' of ' + messageCount +
+            ' failed: ' + original.message);
+        }
+      }
+      files = [...files.slice(0, fixedFileCount), ...files.slice(stagedFilesEnd)];
+    }
+    const first = await send(prompt, files);
+    firstTurnCompleted = true;
     if (review) settleReviewQuota = settleQuota;
 
     if (options.pull && !review) {
@@ -530,11 +587,13 @@ export async function runRequest(
         if (result.truncated) warn(requestError.message);
       }
     }
-    const usages = [await readUsage(first)];
-    result.usage = usages[0] ?? null;
+    // In a staged review, a timestamp fallback could mistake a staging answer for the review answer.
+    const firstUsage = await readUsage(first, stagedCount === 0);
+    usages.push(firstUsage);
+    result.usage = totalUsage(usages);
     if (review && assembled) {
-      lastPromptTokens = result.usage?.promptTokens ?? lastPromptTokens;
-      let priorEstimate = result.usage?.promptTokens ?? initialEstimate;
+      lastPromptTokens = firstUsage?.promptTokens ?? lastPromptTokens;
+      let priorEstimate = firstUsage?.promptTokens ?? initialEstimate;
       let reply = recordAnswer();
       const { root, fileRoot, target } = assembled;
       const maxRequestedBytes = 160 * 1024;
@@ -608,12 +667,14 @@ export async function runRequest(
           signal.throwIfAborted();
           const request = addRequest(path, 'not sent');
           const choice = redact(path) !== path ? { reason: 'looks like a secret' }
-            : sentFiles + batch.length >= 20 ? { reason: 'file limit reached' }
             : root ? await reviewRequestedAttachment(fileRoot, target, path, attached, signal) : { reason: 'not tracked' };
           if ('file' in choice) {
             const { file } = choice;
-            if (sentBytes + batchBytes + file.bytes.byteLength > maxRequestedBytes) {
-              request.reason = 'run limit reached; add it with --include';
+            const limit = sentBytes + batchBytes + file.bytes.byteLength > maxRequestedBytes ? 'run limit reached; add it with --include'
+              : sentFiles + batch.length >= 20 ? 'file limit reached'
+              : batch.length >= maxFilesPerMessage ? 'message limit reached (' + maxFilesPerMessage + ' files per message)' : undefined;
+            if (limit) {
+              request.reason = limit;
               skipped.push(request);
               continue;
             }
@@ -712,6 +773,7 @@ export async function runRequest(
         await appendHistory(storage.history, {
           ts: new Date().toISOString(), cmd: review ? 'review' : 'ask', model: result.model, effort: result.effort,
           modelUsed: result.modelUsed, threadId: result.threadId, promptChars: chars, estimatedCombinedPctRaw: raw,
+          estimatedTokens: Math.round(estimatedTokens),
           estimatedCombinedPct: result.estimate.combinedPct, cost: result.cost, usage: result.usage, durationSec: result.durationSec,
           finishReason: result.finishReason, swapped, ok: !requestError,
           ...(requestError ? { errorCode: requestError.code } : {}),

@@ -1,6 +1,6 @@
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
-import { allowsBinaryUpload, binaryUploadMessage, maxUploadBytes, mimeFor, uploadFile, uploadName } from '../api/files.js';
+import { allowsBinaryUpload, binaryUploadMessage, maxFilesPerMessage, maxUploadBytes, mimeFor, uploadFile, uploadName } from '../api/files.js';
 import type { Http } from '../api/http.js';
 import { KaiError } from '../errors.js';
 import { isMissing } from '../paths.js';
@@ -170,8 +170,9 @@ export async function expandAttachment(
   // Use a literal pathspec so glob characters in a folder cannot expand into other folders.
   const tracked = [...new Set((await git(root, ['--literal-pathspecs', 'ls-files', '-z', '--', pathspec], signal))
     .split('\0').filter(Boolean))];
-  if (tracked.length > 50) {
-    throw new KaiError('USAGE', dir + ' has ' + tracked.length + ' tracked files (limit 50); attach a smaller folder.');
+  if (tracked.length > maxFilesPerMessage) {
+    throw new KaiError('USAGE', dir + ' has ' + tracked.length + ' tracked files; the site accepts at most ' +
+      maxFilesPerMessage + ' files per message. Attach a smaller folder or individual files.');
   }
   const files = [];
   const skipped = [];

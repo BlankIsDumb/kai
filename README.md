@@ -71,7 +71,7 @@ Chat numbers refer to the last `kai list` and expire after 24 hours.
 Enter sends. End a line with one `\` to continue on the next line. Ctrl-C stops an answer or clears the input.
 Ctrl-D or two Ctrl-C presses at an empty prompt exit. Up and Down recall input during the session, and Tab
 completes slash commands, model ids and paths after `@`, `/attach` or `/detach`. Use `//` to send a literal leading slash.
-Mention a file with `@src/cli.ts` or `@"notes with spaces.md"` to attach it directly. A folder expands to at most 50 Git-tracked files.
+Mention a file with `@src/cli.ts` or `@"notes with spaces.md"` to attach it directly. A folder expands to at most 10 Git-tracked files.
 
 Multi-line pastes appear as `[Pasted text #k …]` and expand when you press Enter to send. Model, effort and web
 settings apply only to this session.
@@ -80,7 +80,7 @@ The request lock is taken per message, so agents' `kai ask` calls can run betwee
 
 ## Files
 
-Uploads go into the chat’s workspace for the model to read as needed. The site limits each upload to 5 MB.
+Uploads go into the chat’s workspace for the model to read as needed. The site accepts at most 10 files per message and limits each upload to 5 MB.
 Text files whose extensions the site does not recognize get a `.txt` suffix. Images, PDF, DOCX and XLSX can also be uploaded.
 
 `kai ask --file <path>` uploads files. Add `--inline` to paste text attachments into the prompt.
@@ -121,6 +121,7 @@ the current folder. Use `-` for either the brief or guide to pipe it in on stdin
 Workspace reviews upload `brief.md`, optional `review-guide.md`, `changes.diff.txt`, an optional previous
 review and the selected full files. `--inline` puts the same material into the message. `--diff-only` omits
 full files from the initial message. `--max-findings <n>` caps findings at 1–50, default 10.
+A workspace review with more than 10 files sends the material over several messages, which costs a little more.
 `--max-tokens <n>` sets the estimated context limit at 1,000–2,000,000, default 150,000.
 `--no-auto-files` disables automatic file fulfillment. Kai can send up to 20 additional tracked text files
 over two extra file rounds in the same chat, with limits of 64 KB per file and 160 KB total. Automatic

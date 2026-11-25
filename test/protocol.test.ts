@@ -108,11 +108,11 @@ describe('SSE', () => {
   });
 
   test('maps stream errors and keeps completed deltas', async () => {
-    const stream = new ChatStream();
+    const stream = new ChatStream(undefined, message => message.replace('limit', '[redacted]'));
     await expect(stream.consume(splitBytes(
       'data: {"type":"text-delta","id":"a","delta":"partial"}\n\n' +
       'data: {"type":"error","errorText":"Weekly limit exceeded"}\n\n',
-    ))).rejects.toMatchObject({ code: 'QUOTA' });
+    ))).rejects.toMatchObject({ code: 'QUOTA', message: 'The site reported an error: Weekly [redacted] exceeded' });
     expect(stream.text).toBe('partial');
   });
 });
@@ -325,8 +325,12 @@ test('reauthenticates parallel 401s once and maps unauthorized, rate-limit and o
   await Promise.all([http.request('/chat', { chat: true }), http.request('/chat', { chat: true })]);
   expect(recoveries).toBe(1);
   expect(requests).toBe(4);
-  await expect(http.request('/limited', { chat: true })).rejects.toMatchObject({ code: 'QUOTA', message: 'Out of quota' });
-  await expect(http.request('/error', { chat: true })).rejects.toMatchObject({ code: 'API_ERROR', message: 'This request failed' });
+  await expect(http.request('/limited', { chat: true })).rejects.toMatchObject({
+    code: 'QUOTA', message: 'The site rejected the message (HTTP 429): Out of quota',
+  });
+  await expect(http.request('/error', { chat: true })).rejects.toMatchObject({
+    code: 'API_ERROR', message: 'The site rejected the message (HTTP 400): This request failed',
+  });
   await expect(http.request('/denied')).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
   expect(recoveries).toBe(2);
 });

@@ -93,30 +93,64 @@ test('rejects workspace path escapes on Windows and macOS', async () => {
 });
 
 test('models and budgets use fallback values and historical medians', () => {
-  expect(estimateCost(400000, 2, [], 'm')).toEqual({ raw: 2, combinedPct: 10, dailyPct: 60 });
+  expect(estimateCost(400000, 2, [], 'm')).toEqual({ raw: 2, tokens: 100000, combinedPct: 10, dailyPct: 60 });
   const row = (combinedPct: number, dailyPct: number, model = 'm', ok = true) => ({
     model, ok, estimatedCombinedPctRaw: 1, cost: { dailyPct, combinedPct },
   });
   const history = Array.from({ length: 10 }, (_, i) => row(i + 1, (i + 1) * 7));
   expect(estimateCost(400000, 2, [row(1, 7), ...history, row(99, 693, 'other'), row(9999, 1, 'm', false)], 'm'))
-    .toEqual({ raw: 2, combinedPct: 11, dailyPct: 77 });
-  expect(estimateCost(400000, 2, [row(0, 0)], 'm')).toEqual({ raw: 2, combinedPct: 10, dailyPct: 60 });
+    .toEqual({ raw: 2, tokens: 100000, combinedPct: 11, dailyPct: 77 });
+  expect(estimateCost(400000, 2, [row(0, 0)], 'm')).toEqual({ raw: 2, tokens: 100000, combinedPct: 10, dailyPct: 60 });
 });
 
 test('cheap swapped and failed runs cannot lower the next estimate', () => {
   const successful = { model: 'm', ok: true, estimatedCombinedPctRaw: 1, cost: { dailyPct: 40, combinedPct: 5 } };
   const cheap = { ...successful, cost: { dailyPct: 0.1, combinedPct: 0.1 } };
   const history = [successful, { ...cheap, swapped: true }, { ...cheap, swapped: false, ok: false }];
-  expect(estimateCost(400000, 2, history, 'm')).toEqual({ raw: 2, combinedPct: 10, dailyPct: 80 });
+  expect(estimateCost(400000, 2, history, 'm')).toEqual({ raw: 2, tokens: 100000, combinedPct: 10, dailyPct: 80 });
 });
 
 test('chat rows do not displace measured costs or contribute to calibration', () => {
   const ask = { cmd: 'ask', model: 'm', ok: true, estimatedCombinedPctRaw: 1, cost: { combinedPct: 2, dailyPct: 14 } };
   const chat = { ...ask, cmd: 'chat', cost: null };
   const history = [ask, ...Array.from({ length: 10 }, () => chat)];
-  expect(modelMultiplier(history, 'm')).toBe(2);
+  expect(modelMultiplier(history, 'm', 2)).toBe(2);
   expect(estimateCost(400000, 2, [...history, { ...chat, cost: { combinedPct: 8, dailyPct: 8 } }], 'm'))
-    .toEqual({ raw: 2, combinedPct: 4, dailyPct: 28 });
+    .toEqual({ raw: 2, tokens: 100000, combinedPct: 4, dailyPct: 28 });
+});
+
+test('cost calibration ignores tiny asks and derives legacy token counts from each model rate', () => {
+  const sol = 'gpt-6-1-sol';
+  const luna = 'gpt-6-luna';
+  const row = (model: string, raw: number, actual: number) => ({
+    cmd: 'ask', model, ok: true, estimatedCombinedPctRaw: raw, cost: { combinedPct: actual },
+  });
+  const history = [row(luna, 0.0000095, 0.004), ...[
+    [0.012, 13], [0.1, 6.6], [0.733, 2.0], [1.587, 2.5], [1.398, 3.38],
+  ].map(([raw, multiplier]) => row(sol, raw!, raw! * multiplier!))];
+  expect(modelMultiplier(history, sol, 1.9)).toBe(2.5);
+  expect(modelMultiplier(history, luna, 0.2)).toBe(5);
+  expect(modelMultiplier(history, sol)).toBe(5);
+  expect(estimateCost(400000, 1.9, history, sol).combinedPct).toBe(4.75);
+});
+
+test('takes the last ten qualifying samples and prefers stored token estimates', () => {
+  const sample = (multiplier: number, estimatedTokens = 20_000) => ({
+    cmd: 'review', model: 'm', ok: true, estimatedTokens, estimatedCombinedPctRaw: 1, cost: { combinedPct: multiplier },
+  });
+  const recent = Array.from({ length: 10 }, (_, i) => sample(i + 1));
+  const tiny = Array.from({ length: 12 }, () => sample(900, 19_999));
+  const history = [sample(100), ...recent, ...tiny, { ...sample(800), cost: null }];
+  expect(modelMultiplier(history, 'm', 10)).toBe(5.5);
+  expect(modelMultiplier([sample(2)], 'm', 0)).toBe(2);
+  expect(modelMultiplier(tiny, 'm', 1)).toBe(5);
+});
+
+test('daily to combined ratio ignores rounded costs below 0.05 percent', () => {
+  const row = (combinedPct: number, dailyPct: number) => ({ cmd: 'ask', model: 'm', ok: true, cost: { combinedPct, dailyPct } });
+  const tiny = [row(0.04, 2), row(0.001, 0.5)];
+  expect(estimateCost(400000, 2, tiny, 'm').dailyPct).toBe(60);
+  expect(estimateCost(400000, 2, [...tiny, row(0.05, 0.4)], 'm').dailyPct).toBe(80);
 });
 
 test.each([

@@ -7,6 +7,7 @@ export const uploadExtensions: ReadonlySet<string> = new Set((
   'scss html xml json yaml yml docx xlsx pdf png jpg jpeg gif webp'
 ).split(' '));
 export const maxUploadBytes = 5 * 1024 * 1024;
+export const maxFilesPerMessage = 10;
 
 export type Upload = { key: string; name: string; mimeType: string; size: number; pdfPages?: number };
 const mimeTypes = new Map([

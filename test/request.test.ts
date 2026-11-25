@@ -7,12 +7,13 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { decodeServerFn } from '../src/api/seroval.js';
 import type { Message, Thread } from '../src/api/threads.js';
 import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
+import { manageCommand } from '../src/commands/manage.js';
 import { budgetGuard, runRequest, setTerminalCheck, type SharedOptions, type ReviewOptions } from '../src/commands/request.js';
 import { emptyResult, Output } from '../src/output.js';
 import * as localPaths from '../src/paths.js';
 import { inlineFiles, portablePath } from '../src/util/files.js';
 import { takeLock } from '../src/util/lock.js';
-import { runGit } from '../src/util/review.js';
+import { assembleReview, inlineReview, runGit } from '../src/util/review.js';
 
 vi.mock('node:timers/promises', async importOriginal => ({
   ...await importOriginal<typeof import('node:timers/promises')>(),
@@ -511,7 +512,35 @@ test('ask uploads --file attachments with the manifest line and returns NDJSON m
   ] });
   expect(downloads).toEqual([]);
   expect(JSON.stringify(response.events)).not.toContain('fixture-key-');
-  expect(await readFile(storage.history, 'utf8')).not.toContain('fixture-key-');
+  const history = await readFile(storage.history, 'utf8');
+  expect(history).not.toContain('fixture-key-');
+  const { text } = (chats[0] as { message: { parts: { text?: string }[] } }).message.parts.at(-1)!;
+  expect(JSON.parse(history).estimatedTokens).toBe(Math.round((text!.length + 16 + 4000) / 4));
+});
+
+test('ask rejects 11 --file paths before making an upload or chat request', async () => {
+  const { storage, fetcher } = await setup([]);
+  const files = Array.from({ length: 11 }, (_, i) => join(storage.data, 'file-' + i + '.txt'));
+  await Promise.all(files.map(path => writeFile(path, 'fixture')));
+  const result = await capture(() => runRequest(shared, { ...ask, file: files }, ['read these'], signal()));
+  expect(result.exit).toBe(1);
+  expect(result.events[0].error).toEqual({
+    code: 'USAGE', message: 'The site accepts at most 10 files per message; this request has 11.',
+  });
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+test('models displays the calibrated multiplier from the model rate and falls back to 5', async () => {
+  const { storage } = await setup([]);
+  const row = (raw: number, multiplier: number) => ({
+    cmd: 'ask', model: 'gpt-6-1-sol', ok: true, estimatedCombinedPctRaw: raw, cost: { combinedPct: raw * multiplier },
+  });
+  await writeFile(storage.history, [row(0.4, 2.5), row(0.1, 20), row(0.001, 500)].map(item => JSON.stringify(item)).join('\n'));
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  expect(await manageCommand('models', {}, signal())).toBe(0);
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/^Model\s+%week\/message\s+%week\/100k\s+Multiplier$/));
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/^gpt-6-1-sol\s+0\.36\s+2\s+2\.5x$/));
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/^claude-opus-5-5\s+2\.8\s+8\.4\s+5x$/));
 });
 
 test('ask --inline reproduces the old prompt byte for byte', async () => {
@@ -706,9 +735,10 @@ async function reviewFixture(events: (string | Response)[], extra: Partial<Revie
     const output = { ...shared, quiet: false, ...flags };
     return capture(() => runRequest(output, opts, [], signal(), opts), output.json);
   };
-  const prompt = (turn: number) => (api.chats[turn] as { message: { parts: { text?: string }[] } })
-    .message.parts.at(-1)?.text;
-  return { ...api, repo, run, prompt, entries: join(api.storage.data, 'reviews.json') };
+  const chats = api.chats as { message: { parts: { type: string; text?: string; filename?: string; data?: string }[] } }[];
+  const prompt = (turn: number) => chats[turn]!.message.parts.at(-1)?.text;
+  const filesFor = (turn: number) => chats[turn]!.message.parts.filter(part => part.type === 'file');
+  return { ...api, chats, repo, run, prompt, filesFor, entries: join(api.storage.data, 'reviews.json') };
 }
 
 test('review guide is uploaded in order and inlined after the brief, with the requested findings limit', async () => {
@@ -858,6 +888,142 @@ async function trackReviewFiles(repo: string, files: Record<string, string | Uin
   await runGit(repo, ['add', '-f', '--', ...Object.keys(files)]);
 }
 
+test('a workspace review with exactly ten files sends one message with the original prompt', async () => {
+  const { run, repo, chats, uploads, prompt, filesFor } = await reviewFixture([reviewAnswer()]);
+  const names = Array.from({ length: 8 }, (_, i) => 'file-' + i + '.txt');
+  await Promise.all(names.map(name => writeFile(join(repo, name), 'Full file')));
+  const result = await run({ include: names });
+  expect(result.exit).toBe(0);
+  expect(chats).toHaveLength(1);
+  expect(filesFor(0).map(file => file.filename)).toEqual(['brief.md', 'changes.diff.txt', ...names]);
+  expect(uploads).toHaveLength(10);
+  const material = await assembleReview({ brief: 'brief.md', diff: 'change.patch', base: 'HEAD' }, repo);
+  const instructions = inlineReview(material).split('\n\n# BRIEF\n')[0];
+  expect(prompt(0)).toBe([
+    instructions, '', 'The review material is in your workspace:', '- brief.md: the requirements (read it first)',
+    '- changes.diff.txt: the patch under review', 'Scope: a supplied patch. Files outside this scope are not part of the change.',
+    ...names.map(name => '- ' + name + ': full file'),
+    'These files are attached to this message, so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
+  ].join('\n'));
+  expect(result.events[0].warnings).not.toContainEqual(expect.stringContaining('sending the review material'));
+});
+
+test('stages one full file before a guided review and uses the final turn context for extra files', async () => {
+  const names = ['first.cs', ...Array.from({ length: 7 }, (_, i) => 'file-' + i + '.txt')];
+  const ids = ['material-answer', 'review-answer', 'extra-answer'];
+  const { run, repo, chats, uploads, prompt, filesFor, fetcher, entries, storage } = await reviewFixture([
+    reviewAnswer({ verdict: 'FAIL' }, { id: ids[0] }),
+    reviewAnswer({}, { raw: jsonBlock({ needFiles: ['first.cs', 'context.txt'] }), id: ids[1] }),
+    reviewAnswer({ nits: ['Final answer'] }, { id: ids[2] }),
+  ]);
+  await trackReviewFiles(repo, { 'first.cs': 'x'.repeat(64), 'context.txt': 'Context' });
+  await writeFile(join(repo, 'change.patch'), 'diff --git a/first.cs b/first.cs\n--- a/first.cs\n+++ b/first.cs\n');
+  await writeFile(join(repo, 'guide.txt'), 'Fixture guide');
+  await Promise.all(names.slice(1).map(name => writeFile(join(repo, name), 'Full file')));
+  const transport = fetcher.getMockImplementation()!;
+  const quotaReadsAtSend: number[] = [];
+  let quotaReads = 0;
+  fetcher.mockImplementation(async (url, init) => {
+    const { pathname } = new URL(String(url));
+    if (pathname === '/_serverFn/' + 'a'.repeat(64)) quotaReads++;
+    if (pathname === '/api/chat') quotaReadsAtSend.push(quotaReads);
+    if (pathname !== '/_serverFn/' + messagesId) return transport(url, init);
+    const result: Message[] = ids.slice(0, chats.length).map((id, index) => ({
+      id: id!, messageId: id!, role: 'assistant', parts: [], createdAt: Date.now(),
+      metadata: { usdMicros: index + 1, promptTokens: [12_000, 9_000, 10_000][index], completionTokens: 2 },
+    }));
+    return Response.json(toJSON({ result }).t);
+  });
+  const result = await run({ guide: 'guide.txt', include: names.slice(1), maxTokens: 18_000, web: true });
+  expect(result.exit).toBe(0);
+  expect(chats).toHaveLength(3);
+  expect(chats[0]).not.toHaveProperty('id');
+  expect(chats[0]).toMatchObject({ model: 'gpt-6-1-sol', reasoningEffort: 'low', enabledTools: [] });
+  expect(chats[1]).toMatchObject({ id: fixtureThread, model: 'gpt-6-1-sol', reasoningEffort: 'high', enabledTools: [] });
+  expect(chats[2]).toMatchObject({ id: fixtureThread });
+  expect(prompt(0)).toBe('Review material, part 1 of 2: full copies of 1 files (first.cs.txt). They are attached to this ' +
+    'message, so their contents are already in your context. The review request follows in a later message. Do not review yet. Reply with just: OK');
+  const fixed = ['brief.md', 'review-guide.md', 'changes.diff.txt'];
+  expect(filesFor(0)).toMatchObject([{ filename: 'first.cs.txt', data: 'fixture-key-4' }]);
+  expect(filesFor(1).map(file => file.filename)).toEqual([...fixed, ...names.slice(1)]);
+  expect(uploads.map(file => file.name)).toEqual([...fixed, 'first.cs.txt', ...names.slice(1), 'context.txt']);
+  expect(prompt(1)).toContain('- first.cs.txt: full file (attached to an earlier message)\n- file-0.txt: full file\n');
+  expect(prompt(1)?.split('\n').at(-1)).toBe('These files are attached to this message or to an earlier message in this chat, ' +
+    'so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.');
+  expect(prompt(2)).toContain('Here are the files you asked for: context.txt. Not sent: first.cs (already attached)');
+  expect(quotaReadsAtSend[1]).toBe(quotaReadsAtSend[0]);
+  expect(quotaReadsAtSend[2]).toBe(quotaReadsAtSend[1]! + 1);
+  const estimateChars = prompt(1)!.length + uploads.slice(0, -1).reduce((sum, file) => sum + file.content.length, 0) + 10;
+  const totalEstimateChars = estimateChars + 9_000 * 4 + 'Context'.length + prompt(2)!.length;
+  const row = JSON.parse(await readFile(storage.history, 'utf8'));
+  expect(row.estimatedCombinedPctRaw).toBeCloseTo(totalEstimateChars / 4 / 100_000 * 2, 12);
+  expect(row.estimatedTokens).toBe(Math.round(totalEstimateChars / 4));
+  const warning = 'the site accepts 10 files per message; sending the review material in 2 messages';
+  expect(result.events[0].warnings.filter((message: string) => message.includes('sending the review material'))).toEqual([warning]);
+  expect(result.events[0]).toMatchObject({
+    text: reviewReport({ nits: ['Final answer'] }), verdict: 'PASS',
+    usage: { usdMicros: 6, promptTokens: 31_000, completionTokens: 6 },
+    review: { round: 1, requestedFiles: [{ path: 'first.cs', sent: false, reason: 'already attached' },
+      { path: 'context.txt', sent: true, reason: null }] },
+  });
+  const [entry] = Object.values(JSON.parse(await readFile(entries, 'utf8')));
+  expect(entry).toMatchObject({ round: 1, threadId: fixtureThread, promptTokens: 10_000 });
+});
+
+test('stages full files in batches of ten and seven before reviewing in an explicit thread', async () => {
+  const names = Array.from({ length: 25 }, (_, i) => 'file-' + i + '.txt');
+  const { run, repo, chats, uploads, prompt, filesFor, entries } = await reviewFixture([
+    reviewAnswer({}, { raw: 'OK' }), reviewAnswer({}, { raw: 'OK' }), reviewAnswer(),
+  ]);
+  await Promise.all(names.map(name => writeFile(join(repo, name), 'Full file')));
+  await writeFile(join(repo, 'oversize.txt'), Buffer.alloc(5 * 1024 * 1024 + 1));
+  const result = await withStderrTty(true, () => run({
+    thread: fixtureThread, include: [...names.slice(0, 4), 'oversize.txt', ...names.slice(4)],
+  }, { json: false }));
+  expect(result.exit).toBe(0);
+  expect(chats).toHaveLength(3);
+  expect(chats[0]).toMatchObject({ id: fixtureThread, reasoningEffort: 'low' });
+  expect(chats[1]).toMatchObject({ id: fixtureThread, reasoningEffort: 'low' });
+  expect(chats[2]).toMatchObject({ id: fixtureThread, reasoningEffort: 'high' });
+  const fixed = ['brief.md', 'changes.diff.txt'];
+  expect(filesFor(0).map(file => file.filename)).toEqual(names.slice(0, 10));
+  expect(filesFor(1).map(file => file.filename)).toEqual(names.slice(10, 17));
+  expect(filesFor(2).map(file => file.filename)).toEqual([...fixed, ...names.slice(17)]);
+  expect(uploads.map(file => file.name)).toEqual([...fixed, ...names]);
+  expect(prompt(1)).toContain('Review material, part 2 of 3: full copies of 7 files (' + names.slice(10, 17).join(', ') + ').');
+  expect(prompt(2)?.match(/\(attached to an earlier message\)/g)).toHaveLength(17);
+  const stderr = result.stderr.join('');
+  expect(stderr.match(/the site accepts 10 files per message; sending the review material in 3 messages/g)).toHaveLength(1);
+  expect(stderr).toContain('sending review material 1/2');
+  expect(stderr).toContain('sending review material 2/2');
+  expect(stderr).toContain('reviewing');
+  expect(stderr.indexOf('sending the review material')).toBeLessThan(stderr.indexOf('sending review material 1/2'));
+  const [entry] = Object.values(JSON.parse(await readFile(entries, 'utf8')));
+  expect(entry).toMatchObject({ round: 2, threadId: fixtureThread });
+});
+
+test.each([
+  ['HTTP quota rejection', () => Response.json({ code: 'rate_limit:chat', message: 'Out of quota' }, { status: 429 }),
+    4, 'QUOTA', 'The site rejected the message (HTTP 429): Out of quota'],
+  ['stream error after an apparent verdict', () => sse({ type: 'start', messageId: 'stage-reply' },
+    { type: 'text-delta', id: 't', delta: reviewReport() }, { type: 'error', errorText: 'Staging failed' }),
+    1, 'API_ERROR', 'The site reported an error: Staging failed'],
+  ['unaccepted stream', () => sse({ type: 'finish', finishReason: 'stop' }, '[DONE]'),
+    8, 'NETWORK', 'The event stream ended before the review was accepted.'],
+] as const)('a failed staging send preserves its error code and writes no review entry (%s)', async (_label, reply, exit, code, message) => {
+  const { run, repo, chats, uploads, entries } = await reviewFixture([reply()]);
+  const names = Array.from({ length: 9 }, (_, i) => 'file-' + i + '.txt');
+  await Promise.all(names.map(name => writeFile(join(repo, name), 'Full file')));
+  const result = await run({ include: names, out: 'review.md' });
+  expect(result.exit).toBe(exit);
+  expect(result.events[0]).toMatchObject({ text: '', verdict: 'UNKNOWN', out: null, review: { round: 1 },
+    error: { code, message: 'Sending review material part 1 of 2 failed: ' + message } });
+  expect(chats).toHaveLength(1);
+  expect(uploads).toHaveLength(11);
+  await expect(stat(entries)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(stat(join(repo, 'review.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 test('sends only safe new tracked requests and sums usage from the two assistant messages', async () => {
   const first = 'review_assistant_1';
   const last = 'review_assistant_2';
@@ -908,8 +1074,8 @@ test('sends only safe new tracked requests and sums usage from the two assistant
 test('caps file fulfilment at 20 files and two extra messages and records remaining requests', async () => {
   const requested = Array.from({ length: 22 }, (_, index) => 'context-' + index + '.txt');
   const { run, repo, chats, uploads, prompt } = await reviewFixture([
-    reviewAnswer({ needFiles: requested.slice(0, 21) }),
-    reviewAnswer({ needFiles: requested.slice(21) }),
+    reviewAnswer({ needFiles: requested.slice(0, 10) }),
+    reviewAnswer({ needFiles: requested.slice(10) }),
     reviewAnswer({ needFiles: ['final.txt'] }),
   ]);
   await trackReviewFiles(repo, Object.fromEntries(requested.map(path => [path, 'Context'])));
@@ -917,7 +1083,7 @@ test('caps file fulfilment at 20 files and two extra messages and records remain
   expect(result.exit).toBe(0);
   expect(chats).toHaveLength(3);
   expect(uploads.slice(2).map(file => file.name)).toEqual(requested.slice(0, 20));
-  expect(prompt(2)).toContain('Here are the files you asked for: none. Not sent: context-21.txt (file limit reached)');
+  expect(prompt(2)).toContain('Not sent: context-20.txt (file limit reached), context-21.txt (file limit reached)');
   expect(prompt(2)).toMatch(/Now give the complete review as the json block\. Do not request more files\.$/);
   expect(result.events[0].review.requestedFiles.slice(20)).toEqual([
     { path: 'context-20.txt', sent: false, reason: 'file limit reached' },
@@ -925,6 +1091,20 @@ test('caps file fulfilment at 20 files and two extra messages and records remain
     { path: 'final.txt', sent: false, reason: 'extra round limit reached' },
   ]);
   expect(result.stderr).toContain('The reviewer still wanted: final.txt. Add them with --include.\n');
+});
+
+test('caps one automatic file round at 10 and tells the reviewer why the other files were skipped', async () => {
+  const requested = Array.from({ length: 12 }, (_, i) => 'context-' + i + '.txt');
+  const { run, repo, uploads, prompt } = await reviewFixture([requestAnswer(requested), reviewAnswer()]);
+  await trackReviewFiles(repo, Object.fromEntries(requested.map(path => [path, 'Context'])));
+  const result = await run();
+  expect(result.exit).toBe(0);
+  expect(uploads.slice(2).map(file => file.name)).toEqual(requested.slice(0, 10));
+  expect(prompt(1)).toContain('Not sent: context-10.txt (message limit reached (10 files per message)), ' +
+    'context-11.txt (message limit reached (10 files per message))');
+  expect(result.events[0].review.requestedFiles.slice(10)).toEqual(requested.slice(10).map(path => ({
+    path, sent: false, reason: 'message limit reached (10 files per message)',
+  })));
 });
 
 test('records disabled file requests without another message or upload', async () => {

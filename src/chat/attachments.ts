@@ -1,6 +1,7 @@
 import { readdirSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
+import { maxFilesPerMessage } from '../api/files.js';
 import { KaiError } from '../errors.js';
 import { isMissing } from '../paths.js';
 import { expandAttachment, looksSecret, readAttachment, uniqueAttachments, workspacePath, type Attachment,
@@ -41,6 +42,11 @@ export async function stagePaths(
     added.push(...files.map(({ local }) => local));
   }
   uniqueAttachments([...staged, ...added]);
+  const total = staged.length + added.length;
+  if (total > maxFilesPerMessage) {
+    throw new KaiError('USAGE', 'That would stage ' + total + ' files; the site accepts at most ' +
+      maxFilesPerMessage + ' per message. Nothing was added.');
+  }
   staged.push(...added);
   const size = added.reduce((total, file) => total + file.size, 0);
   if (added.length) render.out(render.safeLine('Attached: ' + added.map(file => file.name).join(', ') + ' (' + formatSize(size) + ')'));
@@ -134,6 +140,10 @@ export async function resolveMessageAttachments(
 
   const kept = files.filter(({ local }) => !declined.has(local.absolute));
   uniqueAttachments(kept.map(({ file }) => file));
+  if (kept.length > maxFilesPerMessage) {
+    throw new KaiError('USAGE', 'This message would attach ' + kept.length + ' files; the site accepts at most ' +
+      maxFilesPerMessage + ' per message. Nothing was sent. Use /detach, or send the files over several messages.');
+  }
   let prompt = '';
   let offset = 0;
   for (const { start, end, files } of mentions) {

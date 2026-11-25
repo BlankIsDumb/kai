@@ -13,7 +13,8 @@ export type Usage = {
 };
 export type HistoryRow = {
   ts: string; cmd: 'ask' | 'review' | 'chat'; model: string; effort: Effort; modelUsed: string | null; threadId: string | null;
-  promptChars: number; estimatedCombinedPctRaw: number | null; estimatedCombinedPct: number | null; cost: Cost | null;
+  promptChars: number; estimatedTokens?: number; estimatedCombinedPctRaw: number | null;
+  estimatedCombinedPct: number | null; cost: Cost | null;
   usage: Usage | null; durationSec: number; finishReason: string | null; swapped: boolean; ok: boolean; errorCode?: ErrorCode;
 };
 
@@ -90,24 +91,33 @@ function positive(value: unknown): value is number {
 
 type History = Awaited<ReturnType<typeof readHistory>>;
 
-export function modelMultiplier(history: History, model: string) {
-  const recent = history.filter(row => row.cmd !== 'chat' && row.ok === true && row.swapped !== true && row.model === model).slice(-10);
-  return median(recent.flatMap(row => {
+export function modelMultiplier(history: History, model: string, weeklyPer100k?: number) {
+  const samples: number[] = [];
+  for (let i = history.length - 1; i >= 0 && samples.length < 10; i--) {
+    const row = history[i]!;
+    if (row.cmd === 'chat' || row.ok !== true || row.swapped === true || row.model !== model) continue;
     const actual = readObject(row.cost)?.combinedPct;
     const raw = row.estimatedCombinedPctRaw;
-    return positive(actual) && positive(raw) && positive(actual / raw) ? [actual / raw] : [];
-  }));
+    if (!positive(actual) || !positive(raw) || !positive(actual / raw)) continue;
+    // Small inputs mostly measure per-message overhead, which doesn't scale with input size.
+    const tokens = Object.hasOwn(row, 'estimatedTokens') ? row.estimatedTokens
+      : positive(weeklyPer100k) ? raw / weeklyPer100k * 100_000 : undefined;
+    if (positive(tokens) && tokens >= 20_000) samples.push(actual / raw);
+  }
+  return median(samples) ?? 5;
 }
 
 export function estimateCost(chars: number, weeklyPer100k: number, history: History, model: string) {
-  const raw = chars / 4 / 100_000 * weeklyPer100k;
-  const combinedPct = raw * (modelMultiplier(history, model) ?? 5);
+  const tokens = chars / 4;
+  const raw = tokens / 100_000 * weeklyPer100k;
+  const combinedPct = raw * modelMultiplier(history, model, weeklyPer100k);
   const dailyPerCombined = median(history.flatMap(row => {
     const cost = readObject(row.cost);
-    return row.cmd !== 'chat' && row.ok === true && row.swapped !== true && positive(cost?.dailyPct) && positive(cost.combinedPct) &&
-        positive(cost.dailyPct / cost.combinedPct) ? [cost.dailyPct / cost.combinedPct] : [];
+    return row.cmd !== 'chat' && row.ok === true && row.swapped !== true && positive(cost?.dailyPct) &&
+        positive(cost.combinedPct) && cost.combinedPct >= 0.05 && positive(cost.dailyPct / cost.combinedPct)
+      ? [cost.dailyPct / cost.combinedPct] : [];
   })) ?? 6;
-  return { raw, combinedPct, dailyPct: combinedPct * dailyPerCombined };
+  return { raw, tokens, combinedPct, dailyPct: combinedPct * dailyPerCombined };
 }
 
 export const round = (value: number) => Number(value.toFixed(3));

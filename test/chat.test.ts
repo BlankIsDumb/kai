@@ -911,7 +911,7 @@ test('redacts errors and stream fields, strips delta controls and handles tools,
   };
   const tty = await api.open();
   await tty.send('trigger error');
-  expect(tty.log.stderr).toContain('kai: Backend said [redacted]');
+  expect(tty.log.stderr).toContain('kai: The site rejected the message (HTTP 400): Backend said [redacted]');
   await tty.send('try again');
   expect(tty.log.stdout).toContain('[31mtext\tend');
   expect(tty.log.stdout).not.toContain('\x1b[31m\rtext');
@@ -933,9 +933,10 @@ test.each([false, true])('a failed stream prints a footer only when usage was fo
     '\n\ndata: {"type":"error","errorText":"Synthetic stream failure."}\n\n';
   const tty = await api.open();
   await tty.send('first');
-  expect(tty.log.stderr).toContain('kai: Synthetic stream failure.');
-  if (exact) expect(tty.log.stderr).toMatch(/— .*\$0\.0021[^\n]*\n\nkai: Synthetic stream failure\./);
-  else expect(tty.log.stderr).toBe('kai: Synthetic stream failure.\n');
+  const error = 'kai: The site reported an error: Synthetic stream failure.\n';
+  expect(tty.log.stderr).toContain(error);
+  if (exact) expect(tty.log.stderr).toMatch(/— .*\$0\.0021[^\n]*\n\nkai: The site reported an error: Synthetic stream failure\./);
+  else expect(tty.log.stderr).toBe(error);
   expect((await readHistory(api.storage.history))[0]).toMatchObject({
     ok: false, errorCode: 'API_ERROR', threadId, usage: exact ? { usdMicros: 2134 } : null,
   });
@@ -1072,6 +1073,55 @@ test('stages, lists, completes, detaches, and uploads local mentions with their 
   await tty.send('/attach keep.txt');
   await tty.send('/detach --all');
   expect(tty.log.stdout).toContain('Detached: keep.txt');
+  await tty.quit();
+});
+
+test('/attach over the message limit leaves the existing staging list intact', async () => {
+  const api = await setup();
+  const files = Array.from({ length: 11 }, (_, i) => 'file-' + i + '.txt');
+  await Promise.all(files.map(file => writeFile(join(api.storage.data, file), 'fixture')));
+  const tty = await api.open();
+  await tty.send('/attach ' + files[0]);
+  await tty.send('/attach ' + files.slice(1).join(' '));
+  expect(tty.log.stderr).toContain('kai: That would stage 11 files; the site accepts at most 10 per message. Nothing was added.\n');
+  const from = tty.log.stdout.length;
+  await tty.send('/attach');
+  expect(tty.log.stdout.slice(from)).toContain('file-0.txt (7 B)');
+  expect(tty.log.stdout.slice(from)).not.toContain('file-1.txt (7 B)');
+  expect(tty.log.stdout.slice(from)).toContain('+1 file');
+  expect(api.chats).toEqual([]);
+  await tty.quit();
+});
+
+test('a chat send over the message limit keeps staging and allows another turn', async () => {
+  const api = await setup();
+  const staged = Array.from({ length: 9 }, (_, i) => 'file-' + i + '.txt');
+  await Promise.all([...staged, 'mention-a.txt', 'mention-b.txt', '.env'].map(file =>
+    writeFile(join(api.storage.data, file), 'fixture')));
+  const uploads: string[] = [];
+  api.options.hook = async (url, init) => {
+    if (url.pathname !== '/api/files/upload') return;
+    uploads.push((await new Response(init.body).formData()).get('fileName') as string);
+    return Response.json({ key: 'fixture-upload-' + uploads.length });
+  };
+  const tty = await api.open();
+  await tty.send('/attach ' + [...staged, '.env'].join(' '));
+  await tty.send('read @mention-a.txt @mention-b.txt', '.env looks like it may contain secrets. Attach it anyway? [y/N] ');
+  await tty.send('n');
+  expect(tty.log.stderr).toContain('kai: This message would attach 11 files; the site accepts at most 10 per message. ' +
+    'Nothing was sent. Use /detach, or send the files over several messages.\n');
+  expect(api.chats).toEqual([]);
+  expect(uploads).toEqual([]);
+  await expect(readHistory(api.storage.history)).resolves.toEqual([]);
+  const from = tty.log.stdout.length;
+  await tty.send('/attach');
+  const list = tty.log.stdout.slice(from);
+  for (const path of staged) expect(list).toContain(path + ' (7 B)');
+  expect(list).toContain('+9 files');
+  expect(list).not.toMatch(/\.env|mention-[ab]\.txt/);
+  await tty.send('try again with @mention-a.txt');
+  expect(api.chats).toHaveLength(1);
+  expect(uploads).toEqual([...staged, 'mention-a.txt']);
   await tty.quit();
 });
 

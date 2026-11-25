@@ -550,13 +550,14 @@ export function inlineReview({ brief, guide, diff, previous, files, scopeLine }:
 }
 
 export function workspaceReview(
-  paths: string[], scopeLine: string, maxFindings: number, round: number, guide: boolean, previous?: string,
+  paths: string[], scopeLine: string, maxFindings: number, round: number, guide: boolean, previous?: string, stagedCount = 0,
 ) {
   return [reviewInstructions(maxFindings, round, !!previous), '', 'The review material is in your workspace:',
     '- brief.md: the requirements (read it first)', ...(guide ? ['- review-guide.md: the reviewer guide'] : []),
     '- changes.diff.txt: the patch under review', ...(previous ? ['- ' + previous + ': the previous review'] : []),
     scopeLine,
-    ...paths.map(path => '- ' + path + ': full file'),
-    'These files are attached to this message, so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
+    ...paths.map((path, i) => '- ' + path + ': full file' + (i < stagedCount ? ' (attached to an earlier message)' : '')),
+    'These files are attached to this message' + (stagedCount ? ' or to an earlier message in this chat' : '') +
+      ', so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
   ].join('\n');
 }

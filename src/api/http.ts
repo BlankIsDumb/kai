@@ -220,7 +220,9 @@ export class Http {
     if (result.unauthorized) throw authRequired();
     if (!response.ok && chat) {
       const code = result.error?.code?.startsWith('rate_limit:') ? 'QUOTA' : 'API_ERROR';
-      throw new KaiError(code, result.error?.message ?? 'The chat request failed (HTTP ' + response.status + ').');
+      const message = result.error?.message;
+      throw new KaiError(code, message ? 'The site rejected the message (HTTP ' + response.status + '): ' + message
+        : 'The chat request failed (HTTP ' + response.status + ').');
     }
     return response;
   }

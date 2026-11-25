@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { allowedUrl, SessionStore, SITE, SSO } from '../auth/cookies.js';
 import { authRequired, KaiError, readObject } from '../errors.js';
 
-type RequestOptions = RequestInit & { bearer?: boolean; chat?: boolean; recover?: false };
+type RequestOptions = RequestInit & { bearer?: boolean; chat?: boolean; recover?: false; beforeSend?: () => void };
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
 const storageHost = /^[a-z0-9-]+\.s3\.kmitl\.ac\.th$/i;
 const httpsUrl = /https:\/\/[^\s<>"'`]+/gi;
@@ -185,12 +185,14 @@ export class Http {
   }
 
   async request(path: string, options: RequestOptions = {}): Promise<Response> {
-    const { bearer, chat, recover, ...init } = options;
+    const { bearer, chat, recover, beforeSend, ...init } = options;
     const url = new URL(path, SITE);
     if (url.origin !== SITE) throw new KaiError('INTERNAL', 'Invalid API destination.');
     const signal = this.signal(init.signal ?? undefined);
 
     const send = () => {
+      // A caller can bind a request body to the session that prepared it, including after auth recovery.
+      beforeSend?.();
       const headers = new Headers(init.headers);
       if (bearer && this.session.jwt) headers.set('authorization', 'Bearer ' + this.session.jwt.token);
       return this.raw(url, { ...init, headers, signal });

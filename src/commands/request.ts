@@ -257,6 +257,9 @@ export async function runRequest(
   let stateKey: string | undefined;
   let lastPromptTokens: number | null = null;
   let assembled: Awaited<ReturnType<typeof assembleReview>> | undefined;
+  let stagedThreadId: string | null = null;
+  const differentStagedChat = new KaiError('SITE_CHANGED', 'The site returned a different chat ID.');
+  const isDifferentStagedThread = (id: string | null) => stagedThreadId !== null && id !== null && id !== stagedThreadId;
   type ReviewAnswer = { stream: ChatStream; parsed: ReturnType<typeof parseReview> };
   let answer: ReviewAnswer | undefined;
   let lastValidAnswer: ReviewAnswer | undefined;
@@ -275,6 +278,7 @@ export async function runRequest(
     else output.note(message);
   };
   const newStream = () => new ChatStream(event => {
+    if (event.type === 'thread' && isDifferentStagedThread(event.threadId)) throw differentStagedChat;
     if (review && event.type === 'text') return;
     if (event.type === 'tool') reviewProgress?.stopSpinner();
     output.event(event);
@@ -459,8 +463,11 @@ export async function runRequest(
         progress?.stopSpinner();
       }
     };
-    const send = async (text: string, files: Awaited<ReturnType<typeof upload>> | undefined, stageLabel?: string) => {
+    const send = async (
+      text: string, files: Awaited<ReturnType<typeof upload>> | undefined, stageLabel?: string, beforeSend?: () => void,
+    ) => {
       signal.throwIfAborted();
+      beforeSend?.();
       sent = true;
       chars += text.length;
       if (checked) {
@@ -480,7 +487,7 @@ export async function runRequest(
       try {
         proposedId = await sendChat(http, turnStream, {
           model: selected.model, effort: stageLabel ? 'low' : selected.effort, prompt: text, requireAccepted: !!review,
-          thread: result.threadId ?? undefined, web: !review && selected.web, files, signal,
+          thread: result.threadId ?? undefined, web: !review && selected.web, files, signal, beforeSend,
         }, options.timeout);
       } finally {
         reviewProgress?.stopSpinner();
@@ -492,6 +499,8 @@ export async function runRequest(
           throw new KaiError('SITE_CHANGED', 'The site returned a different chat ID.');
         }
         result.threadId = threadId;
+        // Keep the exact ID for comparisons even though results redact it for output.
+        stagedThreadId ??= turnStream.threadId ?? threadId;
       } else {
         copyStream();
         if (result.truncated) warn('The response was truncated (finish reason: length).');
@@ -503,22 +512,30 @@ export async function runRequest(
       }
       return { proposedId, startedAt, messageId: turnStream.messageId };
     };
-    const readUsage = async ({ proposedId, startedAt, messageId }: Awaited<ReturnType<typeof send>>, fallback = true) => {
-      if (!result.threadId) return null;
+    const readUsageMessages = async () => {
+      if (!result.threadId) return [];
       try {
-        const usage = exactUsage(await threads.getMessages(result.threadId, signal), [messageId, proposedId],
-          startedAt, { fallback });
-        if (usage?.modelId) usage.modelId = redact(usage.modelId);
-        return usage;
+        return await threads.getMessages(result.threadId, signal);
       } catch (error) {
         warn('Could not read the exact cost: ' + failure(error).message);
-        return null;
+        return [];
       }
+    };
+    const usageFrom = (
+      messages: Message[], { proposedId, startedAt, messageId }: Awaited<ReturnType<typeof send>>, fallback: boolean,
+    ) => {
+      const usage = exactUsage(messages, [messageId, proposedId], startedAt, { fallback });
+      if (usage?.modelId) usage.modelId = redact(usage.modelId);
+      return usage;
     };
 
     let files;
     let beforeUpload: Quota | undefined;
     let uploadEpoch: typeof auth.store.loadedEpoch;
+    const reviewEpochError = new KaiError('AUTH_REQUIRED', 'The sign-in changed during the review. Run the request again.');
+    const checkUploadEpoch = stagedCount ? () => {
+      if (uploadEpoch !== http.session.loadedEpoch) throw reviewEpochError;
+    } : undefined;
     // The initial uploads are fixed material followed by full files. Only the earliest full files move to staging.
     const stagedFilesEnd = fixedFileCount + stagedCount;
     const stagedChars = attachments.slice(fixedFileCount, stagedFilesEnd).reduce((total, file) => total + file.chars, 0);
@@ -532,7 +549,7 @@ export async function runRequest(
     await holdLock();
     if (shared.lock || (result.threadId === null && !attachments.length)) await auth.ensure();
     if (files && uploadEpoch !== auth.store.loadedEpoch) {
-      throw new KaiError('AUTH_REQUIRED', 'The sign-in changed after upload. Run the request again.');
+      throw checkUploadEpoch ? reviewEpochError : new KaiError('AUTH_REQUIRED', 'The sign-in changed after upload. Run the request again.');
     }
     if (result.threadId !== null && verifiedEpoch !== auth.store.loadedEpoch) await refs.verifyThread(result.threadId);
     const quota = beforeUpload && !shared.lock ? beforeUpload : await check(costChars, !!files);
@@ -545,11 +562,12 @@ export async function runRequest(
       }
     };
     const usages: (Usage | null)[] = [];
+    const stagingTurns: Awaited<ReturnType<typeof send>>[] = [];
     if (files && stagedCount) {
-      const stagingTurns = Math.ceil(stagedCount / maxFilesPerMessage);
-      const messageCount = stagingTurns + 1;
+      const stagingMessageCount = Math.ceil(stagedCount / maxFilesPerMessage);
+      const messageCount = stagingMessageCount + 1;
       warn('the site accepts ' + maxFilesPerMessage + ' files per message; sending the review material in ' + messageCount + ' messages');
-      for (let i = 0; i < stagingTurns; i++) {
+      for (let i = 0; i < stagingMessageCount; i++) {
         const start = i * maxFilesPerMessage;
         const end = Math.min(start + maxFilesPerMessage, stagedCount);
         const names = fullNames.slice(start, end);
@@ -559,11 +577,13 @@ export async function runRequest(
           'The review request follows in a later message. Do not review yet. Reply with just: OK';
         try {
           const turn = await send(text, files.slice(fixedFileCount + start, fixedFileCount + end),
-            'sending review material ' + part + '/' + stagingTurns);
+            'sending review material ' + part + '/' + stagingMessageCount, checkUploadEpoch);
           settleReviewQuota = settleQuota;
-          usages.push(await readUsage(turn, false));
+          stagingTurns.push(turn);
+          usages.push(usageFrom(await readUsageMessages(), turn, false));
           result.usage = totalUsage(usages);
         } catch (error) {
+          if (error === reviewEpochError || error === differentStagedChat) throw error;
           const original = failure(error);
           throw new KaiError(original.code, 'Sending review material part ' + part + ' of ' + messageCount +
             ' failed: ' + original.message);
@@ -571,7 +591,7 @@ export async function runRequest(
       }
       files = [...files.slice(0, fixedFileCount), ...files.slice(stagedFilesEnd)];
     }
-    const first = await send(prompt, files);
+    const first = await send(prompt, files, undefined, checkUploadEpoch);
     firstTurnCompleted = true;
     if (review) settleReviewQuota = settleQuota;
 
@@ -588,7 +608,10 @@ export async function runRequest(
       }
     }
     // In a staged review, a timestamp fallback could mistake a staging answer for the review answer.
-    const firstUsage = await readUsage(first, stagedCount === 0);
+    const messages = await readUsageMessages();
+    const firstUsage = usageFrom(messages, first, stagedCount === 0);
+    // The final history snapshot can contain staging replies that were missing on their first lookup.
+    for (const [index, turn] of stagingTurns.entries()) usages[index] ??= usageFrom(messages, turn, false);
     usages.push(firstUsage);
     result.usage = totalUsage(usages);
     if (review && assembled) {
@@ -651,7 +674,7 @@ export async function runRequest(
         }
         result.files!.push(...names);
         // An extra answer may not be in history yet. A timestamp fallback could count the preceding answer twice.
-        const extraUsage = await readUsage(turn, false);
+        const extraUsage = usageFrom(await readUsageMessages(), turn, false);
         usages.push(extraUsage);
         result.usage = totalUsage(usages);
         lastPromptTokens = extraUsage?.promptTokens ?? lastPromptTokens;
@@ -671,8 +694,8 @@ export async function runRequest(
           if ('file' in choice) {
             const { file } = choice;
             const limit = sentBytes + batchBytes + file.bytes.byteLength > maxRequestedBytes ? 'run limit reached; add it with --include'
-              : sentFiles + batch.length >= 20 ? 'file limit reached'
-              : batch.length >= maxFilesPerMessage ? 'message limit reached (' + maxFilesPerMessage + ' files per message)' : undefined;
+              : batch.length >= maxFilesPerMessage ? 'message limit reached (' + maxFilesPerMessage + ' files per message)'
+              : sentFiles + batch.length >= 20 ? 'file limit reached' : undefined;
             if (limit) {
               request.reason = limit;
               skipped.push(request);
@@ -714,7 +737,7 @@ export async function runRequest(
     if (result.truncated) requestError = new KaiError('TRUNCATED', 'The response was truncated.');
   } catch (error) {
     if (!review) copyStream();
-    if (review && !firstTurnCompleted && stream.accepted) {
+    if (review && !firstTurnCompleted && stream.accepted && !isDifferentStagedThread(stream.threadId)) {
       // A stream can disconnect after delivering a complete fenced review.
       const parsed = parseReview(stream.text, review.maxFindings, result.review!.round);
       if (parsed.jsonVerdict) {

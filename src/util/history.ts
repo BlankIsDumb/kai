@@ -104,13 +104,13 @@ export function modelMultiplier(history: History, model: string, weeklyPer100k?:
       : positive(weeklyPer100k) ? raw / weeklyPer100k * 100_000 : undefined;
     if (positive(tokens) && tokens >= 20_000) samples.push(actual / raw);
   }
-  return median(samples) ?? 5;
+  return median(samples);
 }
 
 export function estimateCost(chars: number, weeklyPer100k: number, history: History, model: string) {
   const tokens = chars / 4;
   const raw = tokens / 100_000 * weeklyPer100k;
-  const combinedPct = raw * modelMultiplier(history, model, weeklyPer100k);
+  const combinedPct = raw * (modelMultiplier(history, model, weeklyPer100k) ?? 5);
   const dailyPerCombined = median(history.flatMap(row => {
     const cost = readObject(row.cost);
     return row.cmd !== 'chat' && row.ok === true && row.swapped !== true && positive(cost?.dailyPct) &&

@@ -129,9 +129,10 @@ test('cost calibration ignores tiny asks and derives legacy token counts from ea
     [0.012, 13], [0.1, 6.6], [0.733, 2.0], [1.587, 2.5], [1.398, 3.38],
   ].map(([raw, multiplier]) => row(sol, raw!, raw! * multiplier!))];
   expect(modelMultiplier(history, sol, 1.9)).toBe(2.5);
-  expect(modelMultiplier(history, luna, 0.2)).toBe(5);
-  expect(modelMultiplier(history, sol)).toBe(5);
+  expect(modelMultiplier(history, luna, 0.2)).toBeUndefined();
+  expect(modelMultiplier(history, sol)).toBeUndefined();
   expect(estimateCost(400000, 1.9, history, sol).combinedPct).toBe(4.75);
+  expect(estimateCost(400000, 0.2, history, luna).combinedPct).toBe(1);
 });
 
 test('takes the last ten qualifying samples and prefers stored token estimates', () => {
@@ -143,7 +144,7 @@ test('takes the last ten qualifying samples and prefers stored token estimates',
   const history = [sample(100), ...recent, ...tiny, { ...sample(800), cost: null }];
   expect(modelMultiplier(history, 'm', 10)).toBe(5.5);
   expect(modelMultiplier([sample(2)], 'm', 0)).toBe(2);
-  expect(modelMultiplier(tiny, 'm', 1)).toBe(5);
+  expect(modelMultiplier(tiny, 'm', 1)).toBeUndefined();
 });
 
 test('daily to combined ratio ignores rounded costs below 0.05 percent', () => {

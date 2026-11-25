@@ -127,6 +127,62 @@ export function diffPaths(diff: string) {
   return [...paths];
 }
 
+// New files whose diff section holds their whole text, mapped to the number of added lines. A new text file's section is
+// one pure-addition hunk, so a full copy would repeat it.
+export function newFilesInDiff(diff: string) {
+  const files = new Map<string, number>();
+  let path: string | undefined;
+  let isNew = false;
+  let pure = true;
+  let hunks = false;
+  let added = 0;
+  let before = 0;
+  let after = 0;
+  const finish = () => {
+    if (path && isNew && pure && hunks) files.set(path, added);
+  };
+  for (const line of diff.split(/\r?\n/)) {
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      before = Number(hunk[1] ?? 1);
+      after = Number(hunk[2] ?? 1);
+      hunks = true;
+      if (before) pure = false;
+    } else if (before || after) {
+      if (line.startsWith('+')) {
+        after--;
+        added++;
+      } else {
+        pure = false;
+        if (line.startsWith('-') || line.startsWith(' ')) before--;
+        if (line.startsWith(' ')) after--;
+      }
+    } else if (line.startsWith('diff --git ')) {
+      finish();
+      path = diffHeaderPath(line.slice('diff --git '.length));
+      isNew = false;
+      pure = true;
+      hunks = false;
+      added = 0;
+    } else if (line.startsWith('new file mode ') || line === '--- /dev/null') {
+      isNew = true;
+    } else if (line.startsWith('+++ ')) {
+      const target = unquoteGitPath(line.slice(4));
+      if (target && target !== '/dev/null') path = target.replace(/^b\//, '');
+    }
+  }
+  finish();
+  return files;
+}
+
+// Git counts lines by \n. A final line without one still counts.
+function lineCount(bytes: Buffer) {
+  if (!bytes.byteLength) return 0;
+  let count = 0;
+  for (const byte of bytes) if (byte === 0x0a) count++;
+  return bytes[bytes.byteLength - 1] === 0x0a ? count : count + 1;
+}
+
 export const verdicts = ['PASS', 'PASS WITH ISSUES', 'FAIL', 'UNKNOWN'] as const;
 export type Verdict = typeof verdicts[number];
 
@@ -486,7 +542,10 @@ export async function assembleReview(
     : await gitScope(options, fileRoot, await realpath(pathBase), signal);
 
   const files: { label: string; source?: string; repoPath?: string; bytes: Buffer }[] = [];
+  // New files already complete in the diff. They aren't sent a second time as full files.
+  const inDiff: string[] = [];
   if (!options.diffOnly) {
+    const added = newFilesInDiff(diff);
     const explicit = new Set((options.include ?? []).map(path => resolve(pathBase, path)));
     const paths = new Set([...changed.map(path => resolve(fileRoot, path)), ...explicit]);
     for (const path of paths) {
@@ -526,12 +585,17 @@ export async function assembleReview(
         }
       }
       if (!allowBinary && binaryFile(path, bytes)) continue;
+      // Skip only when the diff's added lines are the whole file, so a partial patch never loses content.
+      if (!included && repoPath !== undefined && added.get(repoPath) === lineCount(bytes)) {
+        inDiff.push(repoPath);
+        continue;
+      }
       files.push({ label, source, repoPath, bytes });
     }
   }
 
   const scopeLine = 'Scope: ' + description + '. Files outside this scope are not part of the change.';
-  return { brief, guide, diff, diffSource: supplied?.source, previous, files, root, fileRoot, target, scope, scopeLine };
+  return { brief, guide, diff, diffSource: supplied?.source, previous, files, inDiff, root, fileRoot, target, scope, scopeLine };
 }
 
 function suppliedPatch(material: Material, path: string, diffOnly: boolean) {
@@ -547,36 +611,63 @@ export function reviewChars({ brief, guide, diff, previous, files }: ReviewMater
     (previous?.bytes.toString('utf8').length ?? 0) + files.reduce((total, file) => total + file.bytes.toString('utf8').length, 0);
 }
 
-export function guardReviewSize(chars: number, maxTokens: number, priorTokens = 0) {
+// The parts are labelled character counts. A refusal lists them, so the caller can see what makes the review big.
+export function guardReviewSize(chars: number, maxTokens: number, priorTokens = 0, parts?: [string, number][]) {
   const estimate = Math.ceil(chars / 4) + 8000 + priorTokens;
   if (estimate > maxTokens) {
     const thousands = (tokens: number) => Number((tokens / 1000).toFixed(3)) + 'k';
+    const rounded = (tokens: number) => tokens < 100 ? '<0.1k' : Number((tokens / 1000).toFixed(1)) + 'k';
+    const breakdown = parts ? ': ' + [
+      ...parts.filter(([, size]) => size > 0).map(([label, size]) => label + ' ' + rounded(Math.ceil(size / 4))),
+      ...(priorTokens ? ['chat so far ' + rounded(priorTokens)] : []), 'fixed overhead 8k',
+    ].join(', ') : '';
     throw new KaiError('USAGE', 'This review would send about ' + thousands(estimate) + ' tokens (limit ' +
-      thousands(maxTokens) + '). Narrow it with --path, --diff-only or fewer --include, or raise --max-tokens.');
+      thousands(maxTokens) + ')' + breakdown + '. Narrow it with --path, --diff-only or fewer --include, or raise --max-tokens.');
   }
   return estimate;
 }
+
+// The labelled sizes of the first review message, for guardReviewSize.
+export function reviewParts({ brief, guide, diff, previous, files, inDiff }: ReviewMaterial): [string, number][] {
+  const text = (bytes?: Buffer) => bytes?.toString('utf8').length ?? 0;
+  const fileChars = files.reduce((total, file) => total + text(file.bytes), 0);
+  return [
+    ['diff' + (inDiff.length ? ' (with ' + inDiff.length + ' new ' + (inDiff.length === 1 ? 'file' : 'files') + ')' : ''), diff.length],
+    [files.length + (files.length === 1 ? ' full file' : ' full files'), fileChars],
+    [guide ? 'brief and guide' : 'brief', text(brief.bytes) + text(guide?.bytes)],
+    ['previous review', text(previous?.bytes)],
+  ];
+}
+
+const newFilesLine = (inDiff: string[], where: string) => 'New files, complete in ' + where +
+  ' and not repeated as full files: ' + inDiff.join(', ') + '. Read each from its diff section: line 1 is its first + line.';
 
 function reviewInstructions(maxFindings: number, round: number, hasPrevious: boolean) {
   return instructions(maxFindings) + (round === 1 ? '' : '\n\n' + followUpReview(round, hasPrevious));
 }
 
-export function inlineReview({ brief, guide, diff, previous, files, scopeLine }: ReviewMaterial, maxFindings = 10, round = 1) {
+export function inlineReview(
+  { brief, guide, diff, previous, files, inDiff = [], scopeLine }: Omit<ReviewMaterial, 'inDiff'> & { inDiff?: string[] },
+  maxFindings = 10, round = 1,
+) {
   const full = files.map(({ label, bytes }) => fileBlock(label, bytes.toString('utf8')));
   return reviewInstructions(maxFindings, round, !!previous) + '\n\n# BRIEF\n' + brief.bytes.toString('utf8') +
     (guide ? '\n\n# REVIEW GUIDE\n' + guide.bytes.toString('utf8') : '') + '\n\n# DIFF\n' + diff +
     (previous ? '\n\n# PREVIOUS REVIEW\n' + previous.bytes.toString('utf8') : '') +
-    '\n\n' + scopeLine + '\n\n# FULL FILES\n' + full.join('\n\n');
+    '\n\n' + scopeLine + '\n\n# FULL FILES\n' + (inDiff.length ? newFilesLine(inDiff, 'the diff above') + '\n\n' : '') +
+    full.join('\n\n');
 }
 
 export function workspaceReview(
   paths: string[], scopeLine: string, maxFindings: number, round: number, guide: boolean, previous?: string, stagedCount = 0,
+  inDiff: string[] = [],
 ) {
   return [reviewInstructions(maxFindings, round, !!previous), '', 'The review material is in your workspace:',
     '- brief.md: the requirements (read it first)', ...(guide ? ['- review-guide.md: the reviewer guide'] : []),
     '- changes.diff.txt: the patch under review', ...(previous ? ['- ' + previous + ': the previous review'] : []),
     scopeLine,
     ...paths.map((path, i) => '- ' + path + ': full file' + (i < stagedCount ? ' (attached to an earlier message)' : '')),
+    ...(inDiff.length ? [newFilesLine(inDiff, 'changes.diff.txt')] : []),
     'These files are attached to this message' + (stagedCount ? ' or to an earlier message in this chat' : '') +
       ', so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
   ].join('\n');

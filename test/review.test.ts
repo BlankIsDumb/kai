@@ -1,7 +1,9 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
-import { assembleReview, inlineReview, parseReview, renderReview, runGit, workspaceReview } from '../src/util/review.js';
+import { assembleReview, guardReviewSize, inlineReview, newFilesInDiff, parseReview, renderReview, runGit, workspaceReview }
+  from '../src/util/review.js';
+import { reviewRequestedAttachment } from '../src/util/attachments.js';
 
 const scratch: string[] = [];
 const commit = (repo: string, message: string) => runGit(repo, [
@@ -49,7 +51,9 @@ test('commit and range scopes use the target blobs, including a root commit and 
   const options = { brief: 'brief.md', base: 'HEAD', repo: 'repo' };
   const root = await assembleReview({ ...options, commit: a }, cwd);
   expect(root.diff).toContain('+root version');
-  expect(root.files.find(file => file.label === 'src/main.txt')?.bytes.toString()).toBe('root version\n');
+  // A root commit adds every file, so the diff holds them all and no full copies are sent.
+  expect(root.files).toEqual([]);
+  expect(root.inDiff.sort()).toEqual(['other.txt', 'src/main.txt']);
   for (const selection of [{ commit: b }, { range: 'HEAD^..HEAD' }]) {
     const result = await assembleReview({ ...options, ...selection }, cwd);
     expect(result.diff).toContain('-root version');
@@ -75,7 +79,51 @@ test('staged reads the index, while base still includes tracked and untracked wo
   expect(working.diff).toContain('+working version');
   expect(working.diff).toContain('+untracked at root');
   expect(working.diff).toContain('+untracked in src');
-  expect(working.files.map(file => file.label).sort()).toEqual(['new.txt', 'src/main.txt', 'src/new.txt']);
+  expect(working.files.map(file => file.label).sort()).toEqual(['src/main.txt']);
+  expect(working.inDiff.sort()).toEqual(['new.txt', 'src/new.txt']);
+});
+
+test('finds new files whose whole text is in the diff', () => {
+  const diff = [
+    'diff --git a/added.txt b/added.txt', 'new file mode 100644', 'index 0000000..1111111', '--- /dev/null', '+++ b/added.txt',
+    '@@ -0,0 +1,2 @@', '+one', '+diff --git looks like a header but is content',
+    'diff --git a/no-newline.txt b/no-newline.txt', 'new file mode 100644', '--- /dev/null', '+++ b/no-newline.txt',
+    '@@ -0,0 +1 @@', '+last', '\\ No newline at end of file',
+    'diff --git a/changed.txt b/changed.txt', 'index 1111111..2222222 100644', '--- a/changed.txt', '+++ b/changed.txt',
+    '@@ -1 +1,2 @@', ' keep', '+more',
+    'diff --git a/empty.txt b/empty.txt', 'new file mode 100644', 'index 0000000..e69de29',
+    'diff --git a/image.png b/image.png', 'new file mode 100644', 'Binary files /dev/null and b/image.png differ',
+    'diff --git a/gone.txt b/gone.txt', 'deleted file mode 100644', '--- a/gone.txt', '+++ /dev/null', '@@ -1 +0,0 @@', '-gone',
+  ].join('\n') + '\n';
+  expect([...newFilesInDiff(diff)]).toEqual([['added.txt', 2], ['no-newline.txt', 1]]);
+});
+
+test('keeps a new file as a full file when it is included or the patch does not hold all of it', async () => {
+  const { cwd, src } = await scopeFixture();
+  const included = await assembleReview({ brief: 'brief.md', base: 'HEAD', repo: 'repo', include: ['src/new.txt'] }, cwd);
+  expect(included.files.map(file => file.label)).toContain('src/new.txt');
+  expect(included.inDiff).not.toContain('src/new.txt');
+  // A supplied patch that adds only one line of a two-line file keeps the full file.
+  await writeFile(join(src, 'partial.txt'), 'first\nsecond\n');
+  await writeFile(join(cwd, 'partial.diff'), 'diff --git a/src/partial.txt b/src/partial.txt\nnew file mode 100644\n' +
+    '--- /dev/null\n+++ b/src/partial.txt\n@@ -0,0 +1 @@\n+first\n');
+  const partial = await assembleReview({ brief: 'brief.md', base: 'HEAD', repo: 'repo', diff: 'partial.diff' }, cwd);
+  expect(partial.files.map(file => file.label)).toEqual(['src/partial.txt']);
+  expect(partial.inDiff).toEqual([]);
+  expect(workspaceReview([], 'Scope: x.', 10, 1, false, undefined, 0, ['src/new.txt']))
+    .toContain('\nNew files, complete in changes.diff.txt and not repeated as full files: src/new.txt. ');
+  // A reviewer request for such a file is answered with where it already is.
+  const request = await reviewRequestedAttachment(included.fileRoot, undefined, 'src/new.txt', new Set(),
+    new AbortController().signal, new Set(['src/new.txt']));
+  expect(request).toEqual({ reason: 'a new file; complete in the diff' });
+});
+
+test('a refused review lists what makes it big, including the chat so far', () => {
+  expect(() => guardReviewSize(400_000, 150_000, 60_000,
+    [['diff (with 2 new files)', 160_000], ['5 full files', 200_000], ['brief and guide', 40_000], ['previous review', 0]]))
+    .toThrow('This review would send about 168k tokens (limit 150k): diff (with 2 new files) 40k, 5 full files 50k, ' +
+      'brief and guide 10k, chat so far 60k, fixed overhead 8k. Narrow it with');
+  expect(guardReviewSize(4000, 150_000)).toBe(9000);
 });
 
 test('repeated briefs become one brief.md, keyed by the first brief', async () => {
@@ -106,7 +154,8 @@ test('resolves repeated pathspecs and includes relative to --repo or the current
     expect(result.diff).toContain('+++ b/src/main.txt');
     expect(result.diff).toContain('+++ b/src/new.txt');
     expect(result.diff).not.toMatch(/untracked at root|other\.txt|context\.txt/);
-    expect(result.files.map(file => file.label)).toEqual(['src/main.txt', 'src/new.txt', 'src/context.txt']);
+    expect(result.files.map(file => file.label)).toEqual(['src/main.txt', 'src/context.txt']);
+    expect(result.inDiff).toEqual(['src/new.txt']);
   }
   const ranged = await assembleReview({ ...options, include: [], brief: 'brief.md', repo: 'repo/src', range: a + '..' + b }, cwd);
   expect(ranged.diff).not.toContain('other.txt');

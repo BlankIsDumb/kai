@@ -176,14 +176,18 @@ test('assembles review diff and current content from a temp Git repository', asy
   await writeFile(join(dir, 'untracked.txt'), 'extra\n');
   await writeFile(join(dir, 'binary.png'), Buffer.from([0, 1]));
   const result = await assembleReview({ brief: 'brief.md', base: 'HEAD' }, dir);
-  expect(result.files.map(file => file.label)).toEqual(['tracked.txt', 'untracked.txt']);
+  // The untracked file is complete in the diff, so it isn't repeated as a full file.
+  expect(result.files.map(file => file.label)).toEqual(['tracked.txt']);
+  expect(result.inDiff).toEqual(['untracked.txt']);
   expect(inlineReview(result)).toContain('# BRIEF\nRequirement\n\n# DIFF');
   expect(inlineReview(result)).toContain('-old');
   expect(inlineReview(result)).toContain('+new again');
   expect(inlineReview(result)).toContain('+++ b/untracked.txt');
   expect(inlineReview(result)).toContain('+extra');
   expect(inlineReview(result)).toContain('<file path="tracked.txt">\nnew again\nkeep\n\n</file>');
-  expect(inlineReview(result)).toContain('<file path="untracked.txt">\nextra\n\n</file>');
+  expect(inlineReview(result)).not.toContain('<file path="untracked.txt">');
+  expect(inlineReview(result)).toContain('# FULL FILES\nNew files, complete in the diff above and not repeated as full files: ' +
+    'untracked.txt. Read each from its diff section: line 1 is its first + line.\n\n<file path="tracked.txt">');
   expect(inlineReview(result)).not.toContain('ignored.txt');
 });
 

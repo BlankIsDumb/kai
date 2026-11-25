@@ -658,6 +658,13 @@ test.each(['same source', 'different source'])('workspace review handles reserve
   const repo = await reviewRepo(storage.data);
   const brief = join(scenario === 'same source' ? repo : storage.data, 'brief.md');
   await writeFile(brief, 'The requirements\n');
+  // Commit the colliding names first: a new file isn't sent in full (the diff holds it), but a modified one is.
+  const collisions = ['changes.diff', ...(scenario === 'different source' ? ['brief.md'] : [])];
+  for (const name of collisions) await writeFile(join(repo, name), 'base\n');
+  await runGit(repo, ['add', '--', ...collisions]);
+  await runGit(repo, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'collisions']);
+  await writeFile(brief, 'The requirements\n');
   if (scenario === 'different source') await writeFile(join(repo, 'brief.md'), 'Unrelated full file\n');
   await writeFile(join(repo, 'changes.diff'), 'The changed diff file\n');
   const options: ReviewOptions = { ...ask, brief, base: 'HEAD', failOn: 'fail' };
@@ -1272,7 +1279,8 @@ test('refuses oversized initial and continued contexts before uploading even wit
   const initial = await run({ maxTokens: 8000 }, { force: true });
   expect(initial.exit).toBe(1);
   expect(initial.events[0].error).toEqual({ code: 'USAGE',
-    message: 'This review would send about 8.009k tokens (limit 8k). Narrow it with --path, --diff-only or fewer --include, or raise --max-tokens.' });
+    message: 'This review would send about 8.009k tokens (limit 8k): diff <0.1k, brief <0.1k, fixed overhead 8k. ' +
+      'Narrow it with --path, --diff-only or fewer --include, or raise --max-tokens.' });
   expect(uploads).toEqual([]);
   expect((await run({ maxTokens: 9000 })).exit).toBe(0);
   const continued = await run({ maxTokens: 9000 });

@@ -73,6 +73,7 @@ export async function readAttachment(base: string, absolute: string, signal?: Ab
 
 export async function reviewRequestedAttachment(
   root: string, target: string | undefined, requested: string, attached: ReadonlySet<string>, signal: AbortSignal,
+  inDiff: ReadonlySet<string> = new Set(),
 ): Promise<{ file: Attachment } | { reason: string }> {
   // A trailing slash can identify a folder, but must never turn into a request for a file.
   const folderHint = /[\\/]$/.test(requested);
@@ -80,6 +81,7 @@ export async function reviewRequestedAttachment(
   if (!path || path.path.split('/').some(part => part.toLowerCase() === '.git')) return { reason: 'outside the repo' };
   if (looksSecret(path.path)) return { reason: 'looks like a secret' };
   if (attached.has(path.path)) return { reason: 'already attached' };
+  if (inDiff.has(path.path)) return { reason: 'a new file; complete in the diff' };
   const folder = { reason: 'a folder; ask for files' };
   const binary = { reason: 'binary; add it with --include' };
   const tooLarge = (size: number) => ({

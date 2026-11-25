@@ -136,7 +136,7 @@ Workspace reviews upload `brief.md`, optional `review-guide.md`, `changes.diff.t
 review and the selected full files. `--inline` puts the same material into the message. `--diff-only` omits
 full files from the initial message. `--max-findings <n>` caps findings at 1–50, default 10.
 A workspace review with more than 10 files sends the material over several messages, which costs a little more.
-`--max-tokens <n>` sets the estimated context limit at 1,000–2,000,000, default 150,000.
+`--max-tokens <n>` sets the estimated context limit at 1,000–2,000,000, default 150,000. A refused review sends nothing and lists its parts (diff, full files, brief, chat so far). New files are sent once, inside the diff, not again as full files.
 `--no-auto-files` disables automatic file fulfillment. Kai can send up to 20 additional tracked text files
 over two extra file rounds in the same chat, with limits of 64 KB per file and 160 KB total. Automatic
 requests use the selected commit or index for `--commit`, `--range` and `--staged`. Use `--include` to

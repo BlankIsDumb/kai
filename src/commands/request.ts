@@ -23,7 +23,7 @@ import { fileBlock, inlineFiles, inputGuard, portablePath, readStdin } from '../
 import { appendHistory, estimateCost, exactUsage, readHistory, round, totalUsage, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 import { readReviewEntry, readReviewThreadTokens, reviewKey, reviewSidecar, saveReviewEntry } from '../util/review-state.js';
-import { assembleReview, guardReviewSize, inlineReview, outside, parseReview, renderReview, reviewChars, workspaceReview,
+import { assembleReview, guardReviewSize, inlineReview, outside, parseReview, renderReview, reviewChars, reviewParts, workspaceReview,
   type RequestedFile, type ReviewInput } from '../util/review.js';
 
 export type SharedOptions = OutputOptions & {
@@ -418,8 +418,9 @@ export async function runRequest(
       }
       const maxFindings = review.maxFindings ?? 10;
       prompt = review.inline ? inlineReview(assembled, maxFindings, roundNumber) :
-        workspaceReview(fullNames, assembled.scopeLine, maxFindings, roundNumber, !!assembled.guide, assembled.previous?.name, stagedCount);
-      initialEstimate = guardReviewSize(materialChars, review.maxTokens ?? 150_000, contextTokens);
+        workspaceReview(fullNames, assembled.scopeLine, maxFindings, roundNumber, !!assembled.guide, assembled.previous?.name, stagedCount,
+          assembled.inDiff);
+      initialEstimate = guardReviewSize(materialChars, review.maxTokens ?? 150_000, contextTokens, reviewParts(assembled));
       inputGuard(prompt, shared.maxInput, true);
       if (autoContinued) warn('review round ' + roundNumber + ', continuing chat ' + result.threadId +
         ' (use --fresh for a new review)');
@@ -619,6 +620,7 @@ export async function runRequest(
       let priorEstimate = firstUsage?.promptTokens ?? initialEstimate;
       let reply = recordAnswer();
       const { root, fileRoot, target } = assembled;
+      const inDiff = new Set(assembled.inDiff);
       const maxRequestedBytes = 160 * 1024;
       let sentFiles = 0;
       let sentBytes = 0;
@@ -641,7 +643,8 @@ export async function runRequest(
         followUp += 'Now give the complete review as the json block.';
         if (extra === undefined || extra === 2) followUp += ' Do not request more files.';
         const batchChars = batch.reduce((total, { file }) => total + file.chars, 0);
-        const estimated = guardReviewSize(batchChars, review.maxTokens ?? 150_000, priorEstimate);
+        const estimated = guardReviewSize(batchChars, review.maxTokens ?? 150_000, priorEstimate,
+          [[batch.length + (batch.length === 1 ? ' requested file' : ' requested files'), batchChars]]);
         const originalQuota = result.quota.before;
         const epoch = http.session.loadedEpoch;
         try {
@@ -690,7 +693,7 @@ export async function runRequest(
           signal.throwIfAborted();
           const request = addRequest(path, 'not sent');
           const choice = redact(path) !== path ? { reason: 'looks like a secret' }
-            : root ? await reviewRequestedAttachment(fileRoot, target, path, attached, signal) : { reason: 'not tracked' };
+            : root ? await reviewRequestedAttachment(fileRoot, target, path, attached, signal, inDiff) : { reason: 'not tracked' };
           if ('file' in choice) {
             const { file } = choice;
             const limit = sentBytes + batchBytes + file.bytes.byteLength > maxRequestedBytes ? 'run limit reached; add it with --include'

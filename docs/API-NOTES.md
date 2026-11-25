@@ -154,6 +154,12 @@ This works for a new thread and for later messages in an existing thread (verifi
     - A rejection is HTTP 400 `{"error":"Unsupported file type: <name>"}`.
   - **Size limit: 5 MB per file.** A larger file gets HTTP 400 `{"error":"File size exceeds 5MB limit. Current size: <n> bytes"}`.
   - **Folder paths in `fileName` are kept:** `src/deep/path.ts` appears in the workspace as `src/deep/path.ts`.
+  - **At most 32,000 estimated tokens per text file (verified 2026-11-25).** The upload is rejected with HTTP 400
+    and `File "<name>" exceeds 32,000 token limit (estimated: <n> tokens)`.
+    - The site estimates characters ÷ 4: a 249,156-character diff was reported as 62,289 tokens. So the cap is
+      128,000 characters per text file.
+    - Found on a 13-new-file refactor, whose diff was 249k characters. Earlier reviews (diffs under 50k
+      characters, full files under 91k) never hit it.
   - **At most 10 files per message (verified 2026-11-25 on `gpt-6-luna`).**
     - 10 tiny files work. With 11, every upload succeeds, but the chat send fails within about 2 s with the generic
       `API_ERROR` "Something went wrong. Please try again later." Nothing is charged.

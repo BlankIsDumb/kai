@@ -47,7 +47,7 @@ test.each([
   [['--base', 'HEAD', '--diff', 'patch'], 'Choose one of --base, --commit, --range, --staged or --diff.'],
   [['--commit', 'HEAD', '--staged'], 'Choose one of --base, --commit, --range, --staged or --diff.'],
   [['--path', 'src/', '--diff', 'patch'], '--path needs a git mode (--base, --commit, --range or --staged).'],
-  [['--guide', '-', '--brief', '-'], 'Only one of --brief and --guide can read stdin.'],
+  [['--guide', '-', '--brief', '-'], 'Only one --brief or --guide can read stdin.'],
   [['--fresh', '--thread', '1'], 'Choose either --fresh or --thread.'],
   [['--range', 'HEAD'], 'Invalid --range; use <a>..<b>.'],
   [['--range', 'HEAD...HEAD'], 'Invalid --range; use <a>..<b>.'],

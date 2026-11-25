@@ -1,6 +1,13 @@
 # kai
 
-An unofficial command-line client for KMITL AI chat. Site updates can break it. Start with `kai doctor` when something stops working.
+An unofficial command-line client for [ai.KMITL](https://ai.kmitl.ac.th), the KMITL AI chat. Site updates can break it. Start with `kai doctor` when something stops working.
+
+**kai is not made, endorsed or supported by KMITL or KDMC.** It talks to the site the way the web app does, with your own account and quota.
+
+- **Use your own KMITL account.** The site allows individual use only, so don't share credentials or sessions.
+- **Follow the site's rules:** educational and personal use, and the weekly quota.
+- **Credentials stay on your machine,** in the OS keychain only if you choose `--save`. kai sends them only to KMITL's own sign-in page.
+- **Report problems with kai here, not to KDMC.** Report security issues in the site itself privately to kdmc@kmitl.ac.th.
 
 ## Install
 
@@ -91,10 +98,10 @@ named `file (2).ext`, `file (3).ext` and so on. Use `--to <dir>` to pick a desti
 
 ## Reviews
 
-Start a typical review with an implementation brief and a separate guide for settled decisions, review focus and files to read.
+Start a review with an implementation brief and a separate guide for settled decisions, review focus and files to read.
 
 ```sh
-kai review --repo ../app --brief docs/spec.md --guide docs/review-guide.md --base HEAD --include src/review-context.ts --json --out first-review.md
+kai review --repo ../my-app --brief docs/feature.md --guide docs/feature-review.md --base HEAD --include src/review-context.ts --json --out feature-review.md
 ```
 
 Choose one scope per run.
@@ -144,7 +151,7 @@ kai: review round 2, continuing chat CHAT_ID (use --fresh for a new review)
 
 ```sh
 kai review --brief docs/spec.md --staged --fresh
-kai review --brief docs/spec.md --staged --previous first-review.json
+kai review --brief docs/spec.md --staged --previous feature-review.json
 ```
 
 `--thread <chat>` selects an existing chat by id or last-list number. A stdin brief needs `--thread` to
@@ -184,3 +191,7 @@ can replace a checked directory with a symlink before the write.
 Use `--json` and check the exit code. Prefer `-p reviewer` for review workloads. Run one request at a time. The default lock queues overlapping requests from other processes. For incremental responses, `kai ask --stream-json` emits NDJSON and ends with a result event.
 
 `TRUNCATED` means the result contains what the model produced before reaching its output limit. `BUDGET` means kai refused the request before sending the prompt. Check the estimate and remaining quota before retrying.
+
+## License
+
+[WTFPL](LICENSE): do what the fuck you want to.

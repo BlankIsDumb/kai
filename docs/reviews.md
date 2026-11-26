@@ -96,7 +96,7 @@ Kai drops malformed list entries. Structured lists are null if the block is miss
 
 `--out review.md` also writes `review.json` next to it. The sidecar contains the review fields plus `verdict`, `model`,
 `threadId` and `usage`. `--out review.json` writes the sidecar alone. JSON results include `warnings[]`.
-Saved reports include large-review and follow-up refusal warnings when present. They list requested files and their skip reasons.
+Saved reports include the review warnings and list requested files with their skip reasons.
 
 `--fail-on fail` is the default and returns exit 10 for `FAIL`. `--fail-on issues` returns exit 10 for `FAIL`
 or `PASS WITH ISSUES`. `--fail-on never` leaves the exit code unaffected by the verdict.

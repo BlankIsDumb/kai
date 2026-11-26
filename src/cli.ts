@@ -244,6 +244,16 @@ for (const command of program.commands) {
 }
 
 const args = process.argv.slice(2);
+
+function commandBeforeParseError(flags: string[]) {
+  // Invalid global options can throw before Commander populates program.args.
+  for (let index = 0; index < flags.length; index++) {
+    const arg = flags[index]!;
+    if (!arg.startsWith('-')) return arg;
+    if (program.options.some(option => option.required && (option.long === arg || option.short === arg))) index++;
+  }
+}
+
 try {
   if (args.length === 0) program.outputHelp();
   else await program.parseAsync(process.argv);
@@ -256,9 +266,10 @@ try {
     });
     let error = cause instanceof CommanderError ? new KaiError('USAGE', cause.message.replace(/^error: /, ''))
       : failure(cause, run.signal);
-    const command = program.args[0] ?? flags.find(arg => arg === 'ask' || arg === 'review');
+    const command = program.args[0] ?? commandBeforeParseError(flags);
     // An unknown option can echo user input before the command creates its HTTP client.
-    if (cause instanceof CommanderError && command && ['list', 'show', 'chat', 'files', 'pull', 'review'].includes(command)) {
+    if (command === 'config' || cause instanceof CommanderError && command &&
+        ['list', 'show', 'chat', 'files', 'pull', 'review'].includes(command)) {
       const session = new SessionStore(paths().session);
       await session.load(false).catch(() => {});
       error = new KaiError(error.code, new Http(session, run.signal).redact(error.message));

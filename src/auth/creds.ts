@@ -20,6 +20,12 @@ export const keychain: Keychain = {
   async forget(username) { (await entry(username)).deletePassword(); },
 };
 
+export async function savedCredentialNote(oldUsername: string | null, username: string | null, store: Keychain) {
+  if (oldUsername && oldUsername !== username && (await store.get(oldUsername).catch(() => null)) != null) {
+    return 'The saved password stays in the keychain. Run kai logout --forget first to remove it.';
+  }
+}
+
 export async function storedCredentials(
   username: string | null,
   store: Keychain,

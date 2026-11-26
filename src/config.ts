@@ -193,19 +193,25 @@ function unknownKey(key: string, name?: string) {
     (closest ? ' Did you mean ' + closest + '?' : '') + ' Run kai config keys for the list.');
 }
 
-// A legacy profile can contain dots. Longest existing name wins, and edit can pass an exact name.
-function configPath(config: Config, key: string, literalName?: string): string[] {
+// Reads use the longest existing name. Editor mutations already have the literal name.
+export function configPath(config: Config, key: string, { literalName, mutation = false }: {
+  literalName?: string; mutation?: boolean;
+} = {}): string[] {
   const parts = segments(key);
   if (parts[0] !== 'profiles' || parts.length < 2) return parts;
   if (literalName !== undefined) {
     const prefix = 'profiles.' + literalName;
     return key === prefix ? ['profiles', literalName] : ['profiles', literalName, key.slice(prefix.length + 1)];
   }
+  let match: string[] | undefined;
   for (let end = parts.length; end >= 2; end--) {
     const name = parts.slice(1, end).join('.');
-    if (Object.hasOwn(config.profiles, name)) return ['profiles', name, ...parts.slice(end)];
+    if (!Object.hasOwn(config.profiles, name)) continue;
+    if (match) throw new KaiError('USAGE', 'Ambiguous config key: ' + key + ' matches more than one profile. Use kai config edit.');
+    match = ['profiles', name, ...parts.slice(end)];
+    if (!mutation) return match;
   }
-  return parts;
+  return match ?? parts;
 }
 
 export function getConfig(config: Config, key: string): unknown {
@@ -280,7 +286,7 @@ function replaceFields(section: ConfigSection, key: string, old: unknown, value:
 }
 
 function setTarget(config: Config, key: string, literalName?: string) {
-  const parts = configPath(config, key, literalName);
+  const parts = configPath(config, key, { literalName, mutation: true });
   const section = parts[0] as ConfigSection;
   const name = section === 'profiles' ? parts[1] : undefined;
   const objectLength = name === undefined ? 1 : 2;

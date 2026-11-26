@@ -13,7 +13,7 @@ import { takeLock } from '../src/util/lock.js';
 vi.mock('@inquirer/prompts', () => ({ input: vi.fn(), password: vi.fn() }));
 vi.mock('../src/auth/creds.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/auth/creds.js')>(),
-  keychain: { get: vi.fn(), save: vi.fn(), forget: vi.fn() },
+  keychain: { get: vi.fn(async () => null), save: vi.fn(), forget: vi.fn() },
 }));
 
 const signal = new AbortController().signal;
@@ -112,7 +112,8 @@ test.each(['verified', 'no form', 'rejected'] as const)('login --save requires a
       expect(marker.username).toBe(scenario === 'rejected' ? 'prompted-user' : 'saved-user');
     }
   } finally { restore(); }
-  expect(keychain.get).not.toHaveBeenCalled();
+  if (scenario === 'verified') expect(keychain.get).toHaveBeenCalledExactlyOnceWith('saved-user');
+  else expect(keychain.get).not.toHaveBeenCalled();
   expect(posts).toBe(scenario === 'no form' ? 0 : 1);
   expect(password).toHaveBeenCalledWith(expect.objectContaining({ mask: true, toggleMask: false }), expect.anything());
 });
@@ -130,16 +131,21 @@ test('login --save needs a TTY even when env credentials exist', async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
-test('login --save preserves an autopull update made while SSO is in progress', async () => {
+test.each([false, true])('login --save keeps concurrent config changes and warns about the replaced credential (JSON: %s)', async json => {
   const storage = paths();
   const form = await readFile('docs/fixtures/keycloak-login-excerpt.html', 'utf8');
-  await writeFile(storage.configFile, '{"chat":{"autopull":false}}');
+  await writeFile(storage.configFile, '{"auth":{"username":"initial-user"},"chat":{"autopull":false}}');
   vi.mocked(input).mockResolvedValue('fixture-user');
   vi.mocked(password).mockResolvedValue('fixture-password');
+  const oldPassword = 'synthetic-keychain-fixture';
+  vi.mocked(keychain.get).mockResolvedValueOnce(oldPassword);
   vi.mocked(fetch).mockImplementation(async input => {
     const { pathname } = new URL(String(input));
     if (pathname === '/api/auth/sign-in/sso') {
-      await updateConfig(storage.configFile, config => { config.chat.autopull = true; });
+      await updateConfig(storage.configFile, config => {
+        config.chat.autopull = true;
+        config.auth.username = 'concurrent-user';
+      });
       return Response.json({ url: SSO + '/login' });
     }
     if (pathname === '/login') return new Response(form);
@@ -151,9 +157,18 @@ test('login --save preserves an autopull update made while SSO is in progress', 
     throw new Error('Unexpected request during fixture login');
   });
   const restore = mockTerminal(true);
+  let stderr = '';
+  const err = vi.spyOn(process.stderr, 'write').mockImplementation(chunk => { stderr += String(chunk); return true; });
   try {
-    expect((await capture(() => manageCommand('login', { save: true, json: true }, signal))).exit).toBe(0);
-  } finally { restore(); }
+    const result = await capture(() => manageCommand('login', { save: true, json }, signal));
+    const note = 'The saved password stays in the keychain. Run kai logout --forget first to remove it.';
+    expect(result.exit).toBe(0);
+    expect(stderr).toBe(note + '\n');
+    expect(result.text + stderr).not.toContain(oldPassword);
+    if (json) expect(JSON.parse(result.text)).toMatchObject({ signedIn: true, warnings: [note] });
+    else expect(result.text).toContain('Signed in as Fixture\n');
+  } finally { err.mockRestore(); restore(); }
+  expect(keychain.get).toHaveBeenCalledExactlyOnceWith('concurrent-user');
   expect(await loadConfig(storage.configFile)).toMatchObject({ auth: { username: 'fixture-user' }, chat: { autopull: true } });
 });
 

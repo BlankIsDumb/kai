@@ -262,6 +262,20 @@ kai config unset defaults.effort
 kai config edit
 ```
 
+For a JSON object, use the form for your shell. In Windows PowerShell 5.1, write each inner `"` as `\"`.
+
+macOS/Linux
+
+```sh
+kai config set chat '{"autopull":true}'
+```
+
+Windows PowerShell 5.1
+
+```powershell
+kai config set chat '{\"autopull\":true}'
+```
+
 ## Code review
 
 ### `review`

@@ -13,7 +13,8 @@ kai models --sort cost
 kai config set defaults.maxCost 20
 ```
 
-Kai estimates each turn's cost before it sends. The budget guard blocks if the daily or combined quota is
+Kai estimates a staged workspace review's cost for its staging messages and the review message together.
+It checks automatic follow-ups one at a time. The budget guard blocks if the daily or combined quota is
 used up, or if the estimate exceeds the remaining daily budget. Set `defaults.maxCost`, a profile's `maxCost`
 or `--max-cost <pct>` to impose another cap as a percentage of the daily budget. Model estimates are approximate.
 Kai uses recent measured costs where available. `--force` skips the local guard. Site limits still apply.

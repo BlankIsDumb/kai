@@ -181,6 +181,22 @@ test('whole-object writes replace registered fields and keep legacy names and ex
     message: 'Unknown config key: profiles.Old.team.oldFlag. Run kai config keys for the list.' });
 });
 
+test('dotted reads choose the longest legacy profile and ambiguous mutations leave both profiles intact', async () => {
+  const profiles = { 'Team.Legacy': { model: 'short-profile-model' }, 'Team.Legacy.model': { effort: 'low' } };
+  const original = JSON.stringify({ profiles });
+  const { configFile } = paths();
+  await writeFile(configFile, original);
+  const key = 'profiles.Team.Legacy.model';
+  expect(payload(await get(key, true))).toEqual(profiles['Team.Legacy.model']);
+  expect((await get(key)).stdout).toBe(key + '.effort  low *\n\n* changed from the default\n');
+  for (const mutation of [() => set(key, '{}'), () => unset(key)]) {
+    await expect(mutation()).rejects.toMatchObject({ code: 'USAGE',
+      message: 'Ambiguous config key: ' + key + ' matches more than one profile. Use kai config edit.' });
+    expect(await readFile(configFile, 'utf8')).toBe(original);
+  }
+  expect(payload(await get('profiles.Team.Legacy', true))).toEqual(profiles['Team.Legacy']);
+});
+
 test('the default config overview matches the displayed text and effective JSON', async () => {
   expect((await run({ action: 'overview' })).stdout).toBe([
     'Config: ' + paths().configFile, '', 'Defaults', '  model       gpt-6-1-sol', '  effort      medium',
@@ -230,6 +246,25 @@ test('list, get and keys render aligned human rows or raw JSON, and get names mi
   expect(help.stdout).toContain(configHelp());
 });
 
+test('object gets show all stored fields and empty profiles in human output', async () => {
+  await writeFile(paths().configFile, JSON.stringify({
+    profiles: { reviewer: { maxCost: 20, legacy: true }, 'Team.Legacy': { extras: { maxCost: 25 } },
+      'Team.Legacy.extras': {}, empty: {} },
+    defaults: { maxCost: 30, extra: ['kept'] }, extra: { maxCost: 40 },
+  }));
+  const profiles = await get('profiles');
+  expect(profiles.stdout).toMatch(/^profiles\.empty +inherits the defaults$/m);
+  expect(profiles.stdout).toMatch(/^profiles\.Team\.Legacy\.extras +\{"maxCost":25\}$/m);
+  expect(profiles.stdout).toMatch(/^profiles\.Team\.Legacy\.extras +inherits the defaults$/m);
+  expect(profiles.stdout).toMatch(/^profiles\.reviewer\.legacy +on$/m);
+  expect(profiles.stdout).toMatch(/^profiles\.reviewer\.maxCost +20% \*$/m);
+  expect(profiles.stdout).toMatch(/\n\n\* changed from the default\n$/);
+  expect((await get('profiles.empty')).stdout).toBe('profiles.empty  inherits the defaults\n');
+  expect((await get('defaults')).stdout).toMatch(/^defaults\.extra +\["kept"\]$/m);
+  expect((await get('extra')).stdout).toBe('extra.maxCost  40\n');
+  expect(payload(await get('profiles', true))).toEqual((await read()).profiles);
+});
+
 test('unset restores defaults and built-ins, inherits profile fields and removes custom profiles', async () => {
   await set('defaults.effort', 'high');
   await set('chat.autopull', 'on');
@@ -239,7 +274,9 @@ test('unset restores defaults and built-ins, inherits profile fields and removes
   expect((await unset('defaults.effort')).stdout).toBe('defaults.effort: high → medium (default)\n');
   expect(payload(await unset('chat.autopull', true))).toEqual({ ok: true, key: 'chat.autopull', old: true, new: false });
   expect((await unset('auth.username')).stdout).toBe('auth.username: fixture-user → none (default)\n');
-  expect((await unset('profiles.coder.maxCost')).stdout).toBe('profiles.coder.maxCost: none → inherit (default)\n');
+  expect((await unset('profiles.coder.maxCost')).stdout).toBe('profiles.coder.maxCost: none → inherit\n');
+  expect((await unset('profiles.cheap.effort')).stdout).toBe('profiles.cheap.effort: low → inherit\n');
+  expect((await unset('profiles.cheap')).stdout).toMatch(/profiles\.cheap: .+ \(default\)\n$/);
   expect(payload(await unset('profiles.reviewer', true))).toEqual({
     ok: true, key: 'profiles.reviewer', old: { web: true }, new: defaults().profiles.reviewer,
   });
@@ -304,7 +341,7 @@ test('edit addresses legacy profile names literally and distinguishes none from 
   menus('Profiles', 'Old.Team', /^max cost /, 'Enter a value…', /^max cost /, 'Inherit', 'Back', 'Back', 'Done');
   vi.mocked(input).mockResolvedValueOnce('');
   const result = await run({ action: 'edit' });
-  expect(result.stdout).toBe('profiles.Old.Team.maxCost: 20% → none\nprofiles.Old.Team.maxCost: none → inherit (default)\n');
+  expect(result.stdout).toBe('profiles.Old.Team.maxCost: 20% → none\nprofiles.Old.Team.maxCost: none → inherit\n');
   expect((await read()).profiles['Old.Team']).toEqual({});
   expect((await read()).profiles['Old.Team.maxCost']).toEqual({ model: 'another' });
 });

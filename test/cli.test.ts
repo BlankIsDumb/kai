@@ -75,6 +75,18 @@ test.each([
   expect(JSON.parse(run.stdout).error).toEqual({ code: 'USAGE', message: expect.stringContaining(message) });
 });
 
+test('built kai review help shows no default for --max-tokens', async () => {
+  const help = kai(await tmp(), ['review', '--help']);
+  expect(help.status).toBe(0);
+  const lines = help.stdout.split('\n');
+  const option = lines.findIndex(line => line.startsWith('  --max-tokens <n>'));
+  expect(option).toBeGreaterThan(-1);
+  const [line, ...after] = lines.slice(option);
+  const next = after.findIndex(line => /^ {2}\S/.test(line));
+  expect(next).toBeGreaterThanOrEqual(0);
+  expect([line, ...after.slice(0, next)].join(' ')).not.toContain('(default:');
+});
+
 test.each([
   ['global zero', ['--lock-wait', '0', 'review']],
   ['local zero overrides global wait', ['--lock-wait', '600', 'review', '--lock-wait', '0']],
@@ -242,6 +254,29 @@ test.each(['files', 'pull'])('%s never submits a password even when credentials 
   expect(result.stderr).not.toContain('Unexpected password form POST');
   expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code: 'AUTH_REQUIRED' } });
 });
+
+test.each([false, true])('built config redacts secrets in action and parse errors (JSON: %s)', async json => {
+  const home = await tmp();
+  const password = 'synthetic-config-secret';
+  const cookie = 'synthetic-session-secret';
+  const session = new SessionStore(join(home, 'session.json'));
+  await session.jar.setCookie('session=' + cookie + '; Secure; Path=/', SITE);
+  await session.save();
+  for (const [args, secret, message] of [
+    [['config', 'get', password], password, 'Unknown config key: [redacted]. Run kai config keys for the list.'],
+    [['config', 'set', '--' + cookie], cookie, "unknown option '--[redacted]'"],
+    [['--lock-wait', password, 'config', 'list'], password, "option '--lock-wait <sec>' argument '[redacted]' is invalid. " +
+      'Lock wait must be a number between 0 and 9007199254740991.'],
+    [['--lock-wait', 'review', 'config', 'list'], 'review', "option '--lock-wait <sec>' argument '[redacted]' is invalid. " +
+      'Lock wait must be a number between 0 and 9007199254740991.'],
+  ] as const) {
+    const run = kai(home, [...args, ...(json ? ['--json'] : [])], secret === cookie ? password : secret);
+    expect(run.status).toBe(1);
+    expect(run.stdout + run.stderr).not.toContain(secret);
+    expect(run.stderr).toBe('kai: ' + message + '\n');
+    if (json) expect(JSON.parse(run.stdout)).toEqual({ ok: false, error: { code: 'USAGE', message } });
+  }
+}, 15_000);
 
 test('config get and set support the validated chat.autopull preference', async () => {
   const home = await tmp();

@@ -4,7 +4,7 @@ import { input, password } from '@inquirer/prompts';
 import { SiteData } from '../api/data.js';
 import { Discovery, getCachedEndpoints } from '../api/discovery.js';
 import { availableBrowserChannels, clearBrowserCookies } from '../auth/login-browser.js';
-import { keychain, rejectedCredentials, rejectionTime } from '../auth/creds.js';
+import { keychain, rejectedCredentials, rejectionTime, savedCredentialNote } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
 import { defaults, loadConfig, updateConfig } from '../config.js';
 import { allSettledOrThrow, KaiError } from '../errors.js';
@@ -59,6 +59,7 @@ export async function manageCommand(
       }
     }
     const session = await auth.login(creds, !!options.browser, !!options.headed);
+    let credentialNote: string | undefined;
     if (options.save) {
       let saved = false;
       try {
@@ -67,10 +68,16 @@ export async function manageCommand(
       } catch { warn('The OS keychain is unavailable. Credentials were not saved.'); }
       if (saved) {
         const { username } = creds;
-        await updateConfig(storage.configFile, current => { current.auth.username = username; });
+        const oldUsername = await updateConfig(storage.configFile, current => {
+          const previous = current.auth.username;
+          current.auth.username = username;
+          return previous;
+        });
+        credentialNote = await savedCredentialNote(oldUsername, username, keychain);
+        if (credentialNote) process.stderr.write(credentialNote + '\n');
       }
     }
-    if (options.json) json({ signedIn: true, ...session });
+    if (options.json) json({ signedIn: true, ...session, ...(credentialNote ? { warnings: [credentialNote] } : {}) });
     else {
       console.log(session.name ? 'Signed in as ' + session.name : 'Signed in');
       console.log('Session expires ' + localTime(session.expiresAt));

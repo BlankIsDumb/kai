@@ -49,8 +49,8 @@ export async function readReviewThreadTokens(data: string, threadId: string) {
   return newest?.promptTokens ?? null;
 }
 
-export function reviewSidecar(result: RequestResult, redact: (text: string) => string, warnings: string[]) {
-  const { review, verdict, model, threadId, usage } = result;
+export function reviewSidecar(result: RequestResult, redact: (text: string) => string) {
+  const { review, verdict, model, threadId, usage, warnings } = result;
   return JSON.stringify({ ...review, verdict, model, threadId, usage, ...(warnings.length ? { warnings } : {}) },
     (_key, value: unknown) => typeof value === 'string' ? redact(value) : value, 2) + '\n';
 }

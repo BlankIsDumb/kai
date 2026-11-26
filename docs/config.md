@@ -26,7 +26,21 @@ Set `KAI_HOME` to use one directory for both config and data. `kai status` shows
 
 Boolean values also accept `true`, `false`, `yes` and `no`. Boolean and effort words are case-insensitive.
 Cost caps must be finite. `none` and `null` clear a nullable setting. For a string, quote the JSON value
-to store those words literally, as in `'"none"'`. `config set` accepts model IDs offline.
+to store those words literally. In Windows PowerShell 5.1, write each inner `"` as `\"`.
+
+macOS/Linux
+
+```sh
+kai config set auth.username '"none"'
+```
+
+Windows PowerShell 5.1
+
+```powershell
+kai config set auth.username '\"none\"'
+```
+
+`config set` accepts model IDs offline.
 Use `kai models` for a list from the site.
 
 ## Profiles
@@ -44,8 +58,21 @@ New profile names can use 1–24 lowercase ASCII letters, digits or hyphens. Exi
 
 ```sh
 kai config set profiles.coder.model gpt-6-1-sol
-kai config set profiles.coder '{"model":"gpt-6-1-sol","effort":"high"}'
 kai ask --profile coder "Review this explanation"
+```
+
+To set a whole profile, use the form for your shell.
+
+macOS/Linux
+
+```sh
+kai config set profiles.coder '{"model":"gpt-6-1-sol","effort":"high"}'
+```
+
+Windows PowerShell 5.1
+
+```powershell
+kai config set profiles.coder '{\"model\":\"gpt-6-1-sol\",\"effort\":\"high\"}'
 ```
 
 ## Commands
@@ -57,7 +84,6 @@ kai config keys
 kai config get profiles.reviewer
 kai config set defaults.effort high
 kai config set defaults.maxCost 20
-kai config set chat '{"autopull":true}'
 kai config unset defaults.effort
 kai config unset profiles.coder.maxCost
 kai config unset profiles.coder
@@ -71,6 +97,25 @@ The overview and `list` mark changed values with `*`. `keys` and `set --help` sh
 Setting a whole section or profile replaces its registered fields. It preserves existing extra fields.
 An unknown key in a new write is an error.
 
+Setting the whole `profiles` section replaces all profiles' registered settings. An omitted custom profile
+is removed unless it has legacy fields to preserve. An omitted built-in profile becomes empty apart from
+any legacy fields and inherits the defaults. Omitting `reviewer` makes `kai review` use `defaults.effort`.
+Run `kai config unset profiles.reviewer` to restore it.
+
+macOS/Linux
+
+```sh
+kai config set chat '{"autopull":true}'
+kai config set profiles '{"coder":{"effort":"high"}}'
+```
+
+Windows PowerShell 5.1
+
+```powershell
+kai config set chat '{\"autopull\":true}'
+kai config set profiles '{\"coder\":{\"effort\":\"high\"}}'
+```
+
 `unset` restores a default or chat setting and clears `auth.username`. Unsetting a profile field makes it
 inherit. Unsetting a whole custom profile removes it. Unsetting `reviewer` or `cheap` restores that built-in profile.
 
@@ -79,8 +124,9 @@ saves immediately. Ctrl-C exits with code 130 and preserves changes that already
 kai uses the saved session if available. You can type a model ID if the list is unavailable or you want a different ID.
 Choose `Inherit` in a profile picker to remove that override.
 
-Changing or clearing `auth.username` can leave the old password in the keychain. If a saved password exists,
-kai prints this note on stderr and includes it in JSON `warnings` when requested.
+Changing or clearing `auth.username` can leave the old password in the keychain. This includes replacing it
+with `kai login --save`. If a saved password exists, kai prints this note on stderr and includes it in JSON
+`warnings` when requested.
 
 ```text
 The saved password stays in the keychain. Run kai logout --forget first to remove it.

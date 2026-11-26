@@ -2,9 +2,9 @@ import { confirm, input, select } from '@inquirer/prompts';
 import { resolve } from 'node:path';
 import { SiteData } from '../api/data.js';
 import { Discovery } from '../api/discovery.js';
-import { keychain } from '../auth/creds.js';
+import { keychain, savedCredentialNote } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
-import { checkProfileName, configFields, configKeyField, configKeys, configValues, defaults, efforts, findConfigKey, getConfig,
+import { checkProfileName, configFields, configKeyField, configKeys, configPath, configValues, defaults, efforts, findConfigKey, getConfig,
   loadConfig, parseConfigValue, setConfig, unsetConfig, updateConfig, type Config, type ConfigKey, type ConfigSection } from '../config.js';
 import { KaiError, readObject } from '../errors.js';
 import { json } from '../output.js';
@@ -12,7 +12,6 @@ import { paths, type Paths } from '../paths.js';
 
 const fallback = defaults();
 const footnote = '* changed from the default';
-const credentialNote = 'The saved password stays in the keychain. Run kai logout --forget first to remove it.';
 const write = (line: string) => process.stdout.write(line + '\n');
 const oneLine = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
 
@@ -49,7 +48,7 @@ function fields(config: Config, section: ConfigSection, name?: string) {
   });
 }
 
-const mark = (changed: boolean) => changed ? ' *' : '';
+const mark = (changed = false) => changed ? ' *' : '';
 
 function overview(config: Config, path: string) {
   let changed = false;
@@ -75,18 +74,35 @@ function overview(config: Config, path: string) {
     'Change a setting: kai config set <key> <value> · all keys: kai config keys · step by step: kai config edit'].join('\n\n');
 }
 
-function list(config: Config, key?: string, object?: Record<string, unknown>) {
-  const entries = sections.flatMap(({ name }) => name === 'profiles'
-    ? Object.keys(config.profiles).flatMap(profile => fields(config, name, profile)) : fields(config, name));
-  // An explicit get shows the object's actual fields, including retained legacy fields.
-  const selected = key && object && key !== 'profiles' ? Object.entries(object).map(([field, value]) => {
-    const full = key + '.' + field;
-    const registered = entries.find(item => item.key === full);
-    return { key: full, value, entry: registered?.entry, changed: registered?.changed ?? false };
-  }) : entries.filter(field => field.value !== undefined && (key === undefined || field.key.startsWith(key + '.')));
-  const rows = selected.sort((a, b) => a.key.localeCompare(b.key));
+type ConfigRow = { key: string; value: unknown; entry?: ConfigKey; changed?: boolean };
+
+function listRows(rows: ConfigRow[]) {
+  rows.sort((a, b) => a.key.localeCompare(b.key));
   return table(rows.map(({ key, value, entry, changed }) => [oneLine(key), display(value, entry) + mark(changed)])) +
     (rows.some(row => row.changed) ? '\n\n' + footnote : '');
+}
+
+function list(config: Config) {
+  const entries = sections.flatMap(({ name }) => name === 'profiles'
+    ? Object.keys(config.profiles).flatMap(profile => fields(config, name, profile)) : fields(config, name));
+  return listRows(entries.filter(field => field.value !== undefined));
+}
+
+function listObject(config: Config, key: string, object: Record<string, unknown>) {
+  const parts = configPath(config, key);
+  const section = sections.find(({ name }) => name === parts[0])?.name;
+  const entries = (prefix: string, value: Record<string, unknown>, profile?: string): ConfigRow[] => {
+    // Match by field within the resolved object. A dotted profile name can collide with another profile's field.
+    const registered = section && (profile !== undefined || parts.length === 1) ? fields(config, section, profile) : [];
+    const stored = Object.entries(value);
+    if (profile !== undefined && stored.length === 0) return [{ key: prefix, value: 'inherits the defaults' }];
+    return stored.map(([field, value]) => {
+      const match = registered.find(({ entry }) => configKeyField(entry) === field);
+      return { key: prefix + '.' + field, value, entry: match?.entry, changed: match?.changed };
+    });
+  };
+  return listRows(key === 'profiles' ? Object.entries(config.profiles).flatMap(([name, profile]) =>
+    entries('profiles.' + name, profile, name)) : entries(key, object, section === 'profiles' && parts.length === 2 ? parts[1] : undefined));
 }
 
 export function configHelp() {
@@ -110,14 +126,11 @@ async function save(
     return { result: change(config), oldUsername, username: config.auth.username ?? null };
   });
   const { key, entry, old, value, removed } = result;
-  const warnings: string[] = [];
-  if (oldUsername && oldUsername !== username && (await keychain.get(oldUsername).catch(() => null)) != null) {
-    process.stderr.write(credentialNote + '\n');
-    warnings.push(credentialNote);
-  }
-  if (asJson) json({ ok: true, key, old: old ?? null, new: value ?? null, ...(warnings.length ? { warnings } : {}) });
+  const note = await savedCredentialNote(oldUsername, username, keychain);
+  if (note) process.stderr.write(note + '\n');
+  if (asJson) json({ ok: true, key, old: old ?? null, new: value ?? null, ...(note ? { warnings: [note] } : {}) });
   else write(oneLine(key) + (removed ? ': removed' : ': ' + display(old, entry) + ' → ' + display(value, entry) +
-    (reset ? ' (default)' : '')));
+    (reset && entry?.default !== 'inherit' ? ' (default)' : '')));
   signal.throwIfAborted();
 }
 
@@ -269,7 +282,7 @@ export async function configCommand(options: ConfigAction, asJson: boolean, sign
       const value = getConfig(config, options.key);
       const object = readObject(value);
       if (asJson) json(value);
-      else if (object) write(list(config, options.key, object));
+      else if (object) write(listObject(config, options.key, object));
       else write(display(value, findConfigKey(config, options.key)));
     } else if (asJson) json(config);
     else write(options.action === 'list' ? list(config) : overview(config, resolve(storage.configFile)));

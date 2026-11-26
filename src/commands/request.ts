@@ -197,14 +197,13 @@ function reviewAttachments(
 
 async function saveReview(
   options: ReviewOptions, result: RequestResult, chars: number, scope: string, markdown: string, redact: (text: string) => string,
-  warnings: string[],
 ) {
   if (!options.out) return;
   const path = resolve(options.out);
   const extension = extname(path);
   const jsonOnly = extension.toLowerCase() === '.json';
   if (jsonOnly) {
-    await writeAtomic(path, reviewSidecar(result, redact, warnings));
+    await writeAtomic(path, reviewSidecar(result, redact));
     result.out = options.out;
     return;
   }
@@ -212,17 +211,18 @@ async function saveReview(
   const requested = result.review?.requestedFiles.map(({ path, sent, reason }) => path + ' (' + (sent ? 'sent' : reason) + ')');
   const fields = {
     Date: new Date().toISOString(), Model: result.model, 'Model used': result.modelUsed, Effort: result.effort,
-    Base: result.base, Files: result.files?.length, 'Prompt size': chars, Cost: cost,
+    ...(scope.startsWith('--base ') ? { Base: result.base } : {}),
+    Files: result.files?.length, 'Prompt size': chars, Cost: cost,
     Round: result.review?.round, Guide: options.guide ?? 'none', Scope: scope,
     'Requested files': requested?.join(', ') || 'none',
     Thread: result.threadId, Verdict: result.verdict, Truncated: result.truncated,
   };
   const header = Object.entries(fields).map(([name, value]) =>
     '- ' + name + ': ' + redact(String(value ?? 'n/a')).replace(/[\r\n]/g, ' ')).join('\n');
-  const warningSection = warnings.length ? '## Warnings\n\n' +
-    warnings.map(message => '- ' + message.replace(/[\r\n]/g, ' ')).join('\n') + '\n\n' : '';
+  const warningSection = result.warnings.length ? '## Warnings\n\n' +
+    result.warnings.map(message => '- ' + message.replace(/[\r\n]/g, ' ')).join('\n') + '\n\n' : '';
   await writeAtomic(path, '# kai review\n\n' + warningSection + header + '\n\n' + markdown + (markdown.endsWith('\n') ? '' : '\n'));
-  await writeAtomic(path.slice(0, path.length - extension.length) + '.json', reviewSidecar(result, redact, warnings));
+  await writeAtomic(path.slice(0, path.length - extension.length) + '.json', reviewSidecar(result, redact));
   result.out = options.out;
 }
 
@@ -266,9 +266,10 @@ export async function runRequest(
   type ReviewAnswer = { stream: ChatStream; parsed: ReturnType<typeof parseReview> };
   let answer: ReviewAnswer | undefined;
   let lastValidAnswer: ReviewAnswer | undefined;
+  let lastCompleteAnswer: ReviewAnswer | undefined;
+  let guardRefused = false;
   let firstTurnCompleted = false;
   let report = '';
-  const reviewWarnings: string[] = [];
   let settleReviewQuota: (() => Promise<void>) | undefined;
   const requestedFiles: RequestedFile[] = [];
   let requestError: KaiError | undefined;
@@ -280,11 +281,6 @@ export async function runRequest(
     reviewProgress?.stopSpinner();
     if (prefix) output.event({ type: 'warning', message });
     else output.note(message);
-  };
-  // Keep the review decisions in saved reports alongside the requests they affected.
-  const warnReviewLimit = (message: string) => {
-    reviewWarnings.push(redact(message));
-    warn(message);
   };
   const newStream = () => new ChatStream(event => {
     if (event.type === 'thread' && isDifferentStagedThread(event.threadId)) throw differentStagedChat;
@@ -306,7 +302,10 @@ export async function runRequest(
     const parsed = parseReview(stream.text, review?.maxFindings, result.review!.round);
     if (!parsed.requestOnly) {
       answer = { stream, parsed };
-      if (parsed.jsonVerdict && stream.finishReason !== 'length') lastValidAnswer = answer;
+      if (parsed.jsonVerdict) {
+        lastValidAnswer = answer;
+        if (stream.finishReason !== 'length') lastCompleteAnswer = answer;
+      }
     }
     for (const message of parsed.warnings) warn(message);
     return parsed;
@@ -430,7 +429,7 @@ export async function runRequest(
       const materialChars = breakdown.reduce((total, [, size]) => total + size, 0);
       initialEstimate = guardReviewSize(materialChars, undefined, contextTokens);
       const big = initialEstimate >= bigReviewTokens;
-      if (big) warnReviewLimit(bigReviewWarning(initialEstimate, breakdown, contextTokens));
+      if (big) warn(bigReviewWarning(initialEstimate, breakdown, contextTokens));
       if (review.maxTokens !== undefined && initialEstimate > review.maxTokens) {
         guardReviewSize(materialChars, review.maxTokens, contextTokens, breakdown);
       }
@@ -679,7 +678,8 @@ export async function runRequest(
           if (!(error instanceof ReviewSizeError || error instanceof PreflightBudgetError)) throw error;
           const reason = error instanceof ReviewSizeError ? '--max-tokens limit' : 'budget guard';
           for (const { request } of batch) request.reason = reason;
-          answer = lastValidAnswer;
+          guardRefused = true;
+          answer = lastCompleteAnswer;
           if (!answer) {
             const cost = usages.every(usage => usage?.usdMicros != null) && result.usage?.usd != null
               ? String(result.usage.usd) + ' USD' : 'unknown';
@@ -687,7 +687,7 @@ export async function runRequest(
           }
           copyStream(answer.stream);
           const count = batch.length;
-          warnReviewLimit(count ? 'The reviewer asked for ' + count + (count === 1 ? ' file' : ' files') +
+          warn(count ? 'The reviewer asked for ' + count + (count === 1 ? ' file' : ' files') +
             '; not sent (' + reason + '). Add them with --include.' :
             (extra === undefined ? 'The final report request' : 'The follow-up review request') + ' was not sent (' + reason + ').');
           return;
@@ -784,8 +784,7 @@ export async function runRequest(
       // A stream can disconnect after delivering a complete fenced review.
       const parsed = parseReview(stream.text, review.maxFindings, result.review!.round);
       if (parsed.jsonVerdict) {
-        answer = { stream, parsed };
-        if (stream.finishReason !== 'length') lastValidAnswer = answer;
+        answer = lastValidAnswer = { stream, parsed };
         for (const message of parsed.warnings) warn(message);
       }
     }
@@ -809,7 +808,7 @@ export async function runRequest(
           report = parsed.review.json === 'ok' ? redact(renderReview(parsed)) : result.text;
           if (result.verdict === 'UNKNOWN') warn('The review did not contain a parseable verdict.');
           try {
-            await saveReview(review, result, chars, assembled.scope, report, redact, reviewWarnings);
+            await saveReview(review, result, chars, assembled.scope, report, redact);
           } catch {
             const error = new KaiError('USAGE', 'Could not write the review output file.');
             if (requestError) warn(error.message);
@@ -826,13 +825,15 @@ export async function runRequest(
         }
       }
       if (sent && result.model && result.effort) {
-        if (stateKey && result.threadId && lastValidAnswer) {
+        // Publish the same complete verdict kept by a local guard refusal.
+        const stateAnswer = guardRefused ? lastCompleteAnswer : lastValidAnswer;
+        if (stateKey && result.threadId && stateAnswer) {
           try {
-            const { parsed } = lastValidAnswer;
+            const { parsed } = stateAnswer;
             const saved = { ...result, verdict: parsed.verdict, review: { ...parsed.review, requestedFiles } };
             await saveReviewEntry(storage.data, stateKey, {
               threadId: result.threadId, round: parsed.review.round, model: redact(result.model), promptTokens: lastPromptTokens,
-            }, reviewSidecar(saved, redact, reviewWarnings));
+            }, reviewSidecar(saved, redact));
           } catch {
             warn('Could not save the review session.');
           }

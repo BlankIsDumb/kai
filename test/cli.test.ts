@@ -245,8 +245,19 @@ test.each(['files', 'pull'])('%s never submits a password even when credentials 
 
 test('config get and set support the validated chat.autopull preference', async () => {
   const home = await tmp();
-  expect(kai(home, ['config', 'get', 'chat.autopull']).stdout.trim()).toBe('false');
-  expect(kai(home, ['config', 'set', 'chat.autopull', 'true']).status).toBe(0);
+  expect(kai(home, ['config', 'get', 'chat.autopull']).stdout).toBe('off\n');
+  const change = kai(home, ['config', 'set', 'chat.autopull', 'true']);
+  expect(change.status).toBe(0);
+  expect(change.stdout).toBe('chat.autopull: off → on\n');
   expect(kai(home, ['config', 'get', 'chat.autopull', '--json']).stdout.trim()).toBe('true');
-  expect(kai(home, ['config', 'set', 'chat.autopull', '1']).stderr).toContain('Chat autopull must be true or false.');
+  expect(kai(home, ['config', 'set', 'chat.autopull', '1']).stderr).toBe('kai: chat.autopull must be on or off.\n');
 }, 15_000);
+
+test.each(['--version', '-V'])('built kai %s reads the package version from outside the checkout cwd', async flag => {
+  const home = await tmp();
+  const { version } = JSON.parse(await readFile('package.json', 'utf8'));
+  const result = workspaceKai(home, [flag], 'globalThis.fetch = async () => { throw new Error("Unexpected request"); };');
+  expect(result.status).toBe(0);
+  expect(result.stdout).toBe(version + '\n');
+  expect(result.stderr).toBe('');
+});

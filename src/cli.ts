@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import { Command, CommanderError, Help, InvalidArgumentError, Option } from 'commander';
 import { Http } from './api/http.js';
 import { SessionStore } from './auth/cookies.js';
 import { chatCommand } from './commands/chat.js';
-import { configCommand, manageCommand } from './commands/manage.js';
+import { configCommand, configHelp } from './commands/config.js';
+import { manageCommand } from './commands/manage.js';
 import { runRequest, type AskOptions, type ReviewOptions, type SharedOptions } from './commands/request.js';
 import { listCommand, showCommand } from './commands/threads.js';
 import { filesCommand, pullCommand } from './commands/workspace.js';
@@ -24,6 +26,7 @@ function numeric(label: string, min: number, max = Number.MAX_SAFE_INTEGER, inte
 }
 
 const collect = (value: string, previous: string[] = []) => [...previous, value];
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
 const run = new AbortController();
 const interrupt = () => {
   if (run.signal.aborted) process.exit(130);
@@ -33,6 +36,7 @@ process.on('SIGINT', interrupt);
 
 const program = new Command()
   .name('kai')
+  .version(version)
   .description('Unofficial command-line client for KMITL AI chat')
   .showHelpAfterError(false)
   .exitOverride()
@@ -113,7 +117,7 @@ requestOptions(program.command('review').description('Check a patch against a br
   .option('--include <path>', 'include another working-tree file (repeatable, relative to --repo or the current folder)', collect)
   .option('--diff-only', 'omit full changed files')
   .option('--max-findings <n>', 'maximum number of findings', numeric('Maximum findings', 1, 50, true), 10)
-  .option('--max-tokens <n>', 'maximum estimated review context tokens', numeric('Maximum tokens', 1000, 2_000_000, true), 150_000)
+  .option('--max-tokens <n>', 'maximum estimated review context tokens', numeric('Maximum tokens', 1000, 2_000_000, true))
   .option('--fresh', 'start a new review chat')
   .option('--thread <chat>', 'continue a chat by id or list number')
   .option('--previous <file>', 'attach an earlier .md or .json review')
@@ -126,7 +130,7 @@ requestOptions(program.command('review').description('Check a patch against a br
     const shared = sharedOptions(command);
     if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
     options.baseExplicit = command.getOptionValueSource('base') === 'cli';
-    shared.maxInput ??= Number.MAX_SAFE_INTEGER; // Reviews use the token guard by default.
+    shared.maxInput ??= Number.MAX_SAFE_INTEGER;
     process.exitCode = await runRequest(shared, options, [], run.signal, options);
   });
 
@@ -209,18 +213,29 @@ manage(program.command('models').description('List model costs')
 manage(program.command('doctor').description('Check local setup and site compatibility')
   .option('--rediscover', 'force rediscovery of server functions'));
 
-const config = program.command('config').description('Get, set or list user preferences')
+const config = program.command('config').description('View or change user preferences')
   .enablePositionalOptions(false)
   .hook('preAction', (_config, command) => {
     if (command.optsWithGlobals().streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
   });
 const configJson = () => config.optsWithGlobals<{ json?: boolean }>().json === true;
+const runConfig = async (options: Parameters<typeof configCommand>[0]) => {
+  process.exitCode = await configCommand(options, configJson(), run.signal);
+};
+config.action(() => runConfig({ action: 'overview' }));
 config.command('get <key>').description('Read a dot-path value')
-  .action(async (key: string) => { process.exitCode = await configCommand('get', configJson(), key); });
+  .action((key: string) => runConfig({ action: 'get', key }));
 config.command('set <key> <value>').description('Set a dot-path value, accepting JSON or a string')
-  .action(async (key: string, value: string) => { process.exitCode = await configCommand('set', configJson(), key, value); });
+  .addHelpText('after', () => '\n' + configHelp())
+  .action((key: string, value: string) => runConfig({ action: 'set', key, value }));
 config.command('list').description('Print the effective config')
-  .action(async () => { process.exitCode = await configCommand('list', configJson()); });
+  .action(() => runConfig({ action: 'list' }));
+config.command('keys').description('Show supported keys, values and defaults')
+  .action(() => runConfig({ action: 'keys' }));
+config.command('unset <key>').description('Reset a setting or remove a profile')
+  .action((key: string) => runConfig({ action: 'unset', key }));
+config.command('edit').description('Change preferences in an interactive menu')
+  .action(() => runConfig({ action: 'edit' }));
 
 // Positional parsing leaves options after the verb to that command. Keep output flags
 // available there too, with their help coming from the global options only.

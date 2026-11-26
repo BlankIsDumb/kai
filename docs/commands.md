@@ -1,0 +1,290 @@
+# Commands
+
+Use `-h` or `--help` on any command. Use `-V` or `--version` at the top level to print kai’s version.
+`--json` prints machine-readable output wherever supported. `--quiet` suppresses normal stderr diagnostics.
+`--stream-json` is only for `ask`. Choose either `--json` or `--stream-json`.
+
+## Help
+
+### `help`
+
+Show the command list or help for one command. For a config subcommand, add `--help` after its name.
+
+```sh
+kai --version
+kai help review
+kai config set --help
+```
+
+## Account
+
+### `login`
+
+Sign in with your university account. `--save` prompts in a terminal and stores the verified credentials in the OS keychain.
+Use `--browser` if browserless sign-in fails. `--headed` shows the browser and requires `--browser`.
+The fallback needs Chrome, Edge or Playwright Chromium. Sign in through the university username and password form.
+
+```sh
+kai login --save
+kai login --browser --headed --save
+```
+
+### `logout`
+
+Clear local session and browser cookies. `--forget` also removes the saved credential.
+`--lock-wait <sec>` controls how long to wait for the request lock. The default is 600 seconds.
+
+```sh
+kai logout --forget
+```
+
+### `status`
+
+Check sign-in, session and token expiry, saved credential availability and local paths.
+
+```sh
+kai status --json
+```
+
+### `doctor`
+
+Check the local setup and site compatibility. `--rediscover` forces a refresh of the site's server-function cache.
+
+```sh
+kai doctor
+kai doctor --rediscover
+```
+
+## Usage
+
+### `quota`
+
+Show the daily, site-bar and weekly quota, reset times and Economy Mode. [Limits](limits.md)
+
+```sh
+kai quota
+```
+
+### `models`
+
+List model IDs, estimated costs and multipliers from past requests. `--sort name` is the default.
+Use `--sort cost` to sort by estimated weekly cost per message.
+
+```sh
+kai models --sort cost
+```
+
+## Chats
+
+### `chat`
+
+Start a new interactive chat or open an existing one with `--select <chat>`. Interactive chat uses terminal output.
+
+```sh
+kai chat
+kai chat --model claude-opus-5-5 --effort high
+kai chat --profile cheap --web
+kai chat --select 2
+kai chat --select CHAT_ID --history 4 --full
+```
+
+| Flag | What it does |
+|---|---|
+| `--select <chat>` | Open a chat by ID or last-list number. |
+| `--history <n>` | Show the last n messages on open. The default is 10 and the range is 1–500. Requires `--select`. |
+| `--all` | Show all messages on open. Requires `--select`. Choose this or `--history`. |
+| `--full` | Show the full text on open. Requires `--select`. |
+| `-m, --model <id>` | Select the starting model by ID or unique substring. |
+| `-e, --effort <level>` | Set `low`, `medium` or `high` reasoning effort. |
+| `-p, --profile <name>` | Use a config profile. |
+| `--web` / `--no-web` | Enable or disable web search. |
+| `--max-cost <pct>` | Cap the estimated percentage of daily budget per message. |
+| `--allow-swap` | Permit an Economy Mode model swap. |
+| `--force` | Skip the budget guard and cost confirmation. Site limits still apply. |
+| `--lock-wait <sec>` | Set the request lock wait. The default is 600 seconds. |
+| `--timeout <sec>` | Set the stream timeout per message. The default is 900 seconds. |
+
+#### Inside the chat
+
+| Command | What it does |
+|---|---|
+| `/help [command]` | Show commands and keys or get details for one command. |
+| `/attach [paths…]` | Stage local files or Git-tracked folders for the next send, or list what’s staged. |
+| `/detach <path>` or `/detach --all` | Remove a staged path or clear the staging list. |
+| `/files` | List workspace files. |
+| `/pull [--to <dir>] [paths…]` | Save the last answer’s files or the latest versions of named paths. |
+| `/autopull [on\|off]` | Show or save the automatic download setting. |
+| `/model [id]` | Show model estimates or select a model by ID or unique substring. |
+| `/effort [low\|medium\|high]` | Show or change reasoning effort. |
+| `/web [on\|off]` | Toggle or set web search. |
+| `/quota` | Refresh quota and show Economy Mode. |
+| `/cost` | Show session spending and refresh the remaining daily budget. |
+| `/history [n]` | Show the last n messages. The default is 10 and the range is 1–500. |
+| `/list`, `/list --more`, `/list --search <text>` | List, page through or search chats. |
+| `/select <chat>` | Switch chats by ID or recent list number. |
+| `/new` | Start a new chat in the same session. |
+| `/exit` or `/quit` | Leave chat and print session totals. |
+
+```text
+/help pull
+/attach "project notes.md" src
+/pull --to output report.md
+/autopull on
+Explain @src/cli.ts and @"notes with spaces.md"
+```
+
+Enter sends. End a line with one backslash to continue on the next line. Ctrl-C stops an answer or clears the input.
+Ctrl-D or two Ctrl-C presses at an empty prompt exit. Up and Down recall input from this session.
+Tab completes slash commands, model IDs and paths after `@`, `/attach` or `/detach`.
+Use `//` to send a literal leading slash. A folder attachment expands to at most 10 Git-tracked files.
+
+Multi-line pastes appear as `[Pasted text #k …]` and expand on send. Model, effort and web settings apply to this session.
+The request lock is taken per message, so agents can run `kai ask` between messages.
+
+### `ask`
+
+Send a prompt and stream the answer. A pipe supplies stdin when the prompt is omitted or `-`.
+Use `--thread` to continue a chat.
+
+```sh
+kai ask "Explain this file" -f src/cli.ts --max-cost 2
+kai ask --thread THREAD_ID --pull output "Update the notes"
+kai ask --thread 2 "And now in Thai?"
+echo "Explain how recursion works" | kai ask -
+```
+
+| Flag | What it does |
+|---|---|
+| `-f, --file <path>` | Upload a local attachment. Repeat for more files. |
+| `--inline` | Paste text attachments into the prompt. |
+| `--thread <chat>` | Continue a chat by ID or last-list number. |
+| `--web` / `--no-web` | Enable or disable web search. |
+| `--pull <dir>` | Download files written by workspace tools. |
+| `-m, --model <id>` | Set the requested model ID. |
+| `-e, --effort <level>` | Set `low`, `medium` or `high` reasoning effort. |
+| `-p, --profile <name>` | Use a config profile. |
+| `--max-cost <pct>` | Cap the estimated percentage of daily budget. |
+| `--allow-swap` | Permit an Economy Mode model swap. |
+| `--force` | Skip kai’s estimated cost guard and local quota check. Site limits still apply. |
+| `--max-input <chars>` | Cap the assembled prompt. The default is 600,000 characters. |
+| `--lock-wait <sec>` | Set the request lock wait. The default is 600 seconds. |
+| `--no-lock` | Skip the request lock. |
+| `--timeout <sec>` | Set the stream timeout. The default is 900 seconds. |
+| `--stream-json` | Emit NDJSON events and finish with a result event. |
+
+### `list`
+
+List recent chats. Use `--limit <n>` for 1–100 results per page (default 20), `--more` for the next page
+or `--search <text>` to search titles. Chat numbers refer to the last list and expire after 24 hours.
+
+```sh
+kai list
+kai list --more
+kai list --search physics
+```
+
+### `show`
+
+Print a chat’s history. Use `--history <n>` for 1–500 recent messages (default 10) or `--all` for the whole chat.
+Use `--full` to show full text and `--reasoning` to include available reasoning.
+
+```sh
+kai show 2
+kai show 2 --history 4 --full
+```
+
+## Files
+
+### `files`
+
+List workspace paths, versions, sizes and update times for a chat.
+
+```sh
+kai files 2 --json
+```
+
+### `pull`
+
+Save files from the last answer by default. Supply paths to get their latest versions or use `--all`
+to download every latest workspace file. Files go to `./kai-files/<chat>/` unless you use `--to <dir>`.
+Pulls preserve workspace paths. Existing files are kept. New copies get names like `file (2).ext` and `file (3).ext`.
+
+```sh
+kai pull 2
+kai pull 2 notes/report.md
+kai pull 2 --all --to output
+```
+
+#### Attachments
+
+Uploads go into the chat’s workspace. Attached text is available to the model in the message.
+Text filenames with unsupported extensions get a `.txt` suffix. You can also attach common images, PDFs, DOCX and XLSX.
+Use `ask --inline` to paste text into the prompt. `/autopull on` saves the download preference for future interactive chats.
+Use `ask --pull <dir>` for automatic downloads from a one-off prompt. [Upload limits](limits.md#site-upload-limits)
+
+## Preferences
+
+### `config`
+
+Show the config overview or use a subcommand to change settings. See the full key table and examples on the config page. [Config](config.md)
+
+#### `config get`
+
+Read a setting, section or profile.
+
+#### `config set`
+
+Write a setting or replace the registered fields in a section or profile.
+
+#### `config list`
+
+Print the effective settings.
+
+#### `config keys`
+
+Show the supported keys, values and defaults.
+
+#### `config unset`
+
+Reset a setting or remove a custom profile.
+
+#### `config edit`
+
+Change settings in a terminal menu.
+
+```sh
+kai config
+kai config get defaults.model
+kai config set defaults.effort high
+kai config list --json
+kai config keys
+kai config unset defaults.effort
+kai config edit
+```
+
+## Code review
+
+### `review`
+
+Review a Git change or supplied patch against a brief, using the reviewer profile by default.
+See the review page for every flag, automatic follow-ups and saved reports. [Reviews](reviews.md)
+
+```sh
+kai review --brief docs/briefs/phase-1.md --base HEAD --out review.md
+```
+
+## Exit codes
+
+| Exit | Meaning |
+|---|---|
+| 0 | The command succeeded. |
+| 1 | Usage, API or internal error. |
+| 2 | Sign-in or authentication failed. |
+| 3 | The local budget guard blocked the request. |
+| 4 | The site reported that the quota was exhausted. |
+| 5 | The request encountered a model swap. |
+| 6 | The model response was truncated. |
+| 7 | The site no longer matches the expected protocol. |
+| 8 | A network error stopped the request. |
+| 10 | The review verdict matched `--fail-on`. |
+| 130 | The command was interrupted with Ctrl-C. |

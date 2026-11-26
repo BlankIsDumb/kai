@@ -341,7 +341,10 @@ export function renderReview({ verdict, review }: Pick<ReturnType<typeof parseRe
   ].join('\n\n');
 }
 
-function instructions(maxFindings: number) {
+export const bigReviewTokens = 150_000;
+export const bigReviewNeedFiles = 'Give the complete review now. List any missing repository paths in needFiles. If kai sends them, give an updated review.';
+
+function instructions(maxFindings: number, big: boolean) {
   return `You are a strict code reviewer validating a change against its brief. You cannot run code or browse the
 repository: you see only the material listed below. Use the full files to check context before claiming a bug
 (a symbol defined outside the diff hunk is not missing).
@@ -372,7 +375,7 @@ Output: reply with exactly one fenced json block and nothing else:
  "needFiles": [],
  "nits": ["<short>"]}
 Leave "previous" empty unless this is a follow-up round that asks you to fill it.
-If you need files that are not attached, do not write the review yet: reply with only {"needFiles": ["<repository path>", ...]} in the json block, and you will receive them.`;
+${big ? bigReviewNeedFiles : 'If you need files that are not attached, do not write the review yet: reply with only {"needFiles": ["<repository path>", ...]} in the json block, and you will receive them.'}`;
 }
 
 export function followUpReview(round: number, hasPrevious: boolean) {
@@ -611,47 +614,69 @@ export function reviewChars({ brief, guide, diff, previous, files }: ReviewMater
     (previous?.bytes.toString('utf8').length ?? 0) + files.reduce((total, file) => total + file.bytes.toString('utf8').length, 0);
 }
 
-// The parts are labelled character counts. A refusal lists them, so the caller can see what makes the review big.
-export function guardReviewSize(chars: number, maxTokens: number, priorTokens = 0, parts?: [string, number][]) {
+type ReviewParts = [string, number][];
+const roundedTokens = (tokens: number) => tokens < 100 ? '<0.1k' : Number((tokens / 1000).toFixed(1)) + 'k';
+
+export function reviewSizeBreakdown(parts: ReviewParts, priorTokens: number) {
+  return [
+    ...parts.filter(([, size]) => size > 0).map(([label, size]) => label + ' ' + roundedTokens(Math.ceil(size / 4))),
+    ...(priorTokens ? ['chat so far ' + roundedTokens(priorTokens)] : []), 'fixed overhead 8k',
+  ].join(', ');
+}
+
+export function bigReviewWarning(tokens: number, parts: ReviewParts, priorTokens: number) {
+  return 'warning: big review: about ' + roundedTokens(tokens) + ' tokens (' + reviewSizeBreakdown(parts, priorTokens) + ').';
+}
+
+export class ReviewSizeError extends KaiError {
+  constructor(message: string) { super('USAGE', message); }
+}
+
+// The same labelled character counts explain both an explicit cap refusal and the large-review warning.
+export function guardReviewSize(chars: number, maxTokens?: number, priorTokens = 0, parts?: ReviewParts) {
   const estimate = Math.ceil(chars / 4) + 8000 + priorTokens;
-  if (estimate > maxTokens) {
+  if (maxTokens !== undefined && estimate > maxTokens) {
     const thousands = (tokens: number) => Number((tokens / 1000).toFixed(3)) + 'k';
-    const rounded = (tokens: number) => tokens < 100 ? '<0.1k' : Number((tokens / 1000).toFixed(1)) + 'k';
-    const breakdown = parts ? ': ' + [
-      ...parts.filter(([, size]) => size > 0).map(([label, size]) => label + ' ' + rounded(Math.ceil(size / 4))),
-      ...(priorTokens ? ['chat so far ' + rounded(priorTokens)] : []), 'fixed overhead 8k',
-    ].join(', ') : '';
-    throw new KaiError('USAGE', 'This review would send about ' + thousands(estimate) + ' tokens (limit ' +
-      thousands(maxTokens) + ')' + breakdown + '. Narrow it with --path, --diff-only or fewer --include, or raise --max-tokens.');
+    const breakdown = parts ? ': ' + reviewSizeBreakdown(parts, priorTokens) : '';
+    throw new ReviewSizeError('This review would send about ' + thousands(estimate) + ' tokens (limit ' +
+      thousands(maxTokens) + ')' + breakdown + '. Raise or drop --max-tokens to send it.');
   }
   return estimate;
 }
 
 // The labelled sizes of the first review message, for guardReviewSize.
-export function reviewParts({ brief, guide, diff, previous, files, inDiff }: ReviewMaterial): [string, number][] {
+export function reviewParts(
+  { brief, guide, diff, previous, files, inDiff }: ReviewMaterial,
+  workspace?: { files: { chars: number }[]; fixedCount: number },
+): ReviewParts {
   const text = (bytes?: Buffer) => bytes?.toString('utf8').length ?? 0;
-  const fileChars = files.reduce((total, file) => total + text(file.bytes), 0);
+  // Prepared workspace attachments have already excluded oversized files and counted supported binaries.
+  // Files staged into earlier messages remain part of the reviewer's context.
+  const fullFiles = workspace?.files.slice(workspace.fixedCount) ?? files.map(file => ({ chars: text(file.bytes) }));
+  const diffIndex = guide ? 2 : 1;
   return [
-    ['diff' + (inDiff.length ? ' (with ' + inDiff.length + ' new ' + (inDiff.length === 1 ? 'file' : 'files') + ')' : ''), diff.length],
-    [files.length + (files.length === 1 ? ' full file' : ' full files'), fileChars],
-    [guide ? 'brief and guide' : 'brief', text(brief.bytes) + text(guide?.bytes)],
-    ['previous review', text(previous?.bytes)],
+    ['diff' + (inDiff.length ? ' (with ' + inDiff.length + ' new ' + (inDiff.length === 1 ? 'file' : 'files') + ')' : ''),
+      workspace?.files[diffIndex]?.chars ?? diff.length],
+    [fullFiles.length + (fullFiles.length === 1 ? ' full file' : ' full files'), fullFiles.reduce((sum, file) => sum + file.chars, 0)],
+    [guide ? 'brief and guide' : 'brief', workspace ? workspace.files.slice(0, diffIndex).reduce((sum, file) => sum + file.chars, 0)
+      : text(brief.bytes) + text(guide?.bytes)],
+    ['previous review', previous ? workspace?.files[diffIndex + 1]?.chars ?? text(previous.bytes) : 0],
   ];
 }
 
 const newFilesLine = (inDiff: string[], where: string) => 'New files, complete in ' + where +
   ' and not repeated as full files: ' + inDiff.join(', ') + '. Read each from its diff section: line 1 is its first + line.';
 
-function reviewInstructions(maxFindings: number, round: number, hasPrevious: boolean) {
-  return instructions(maxFindings) + (round === 1 ? '' : '\n\n' + followUpReview(round, hasPrevious));
+function reviewInstructions(maxFindings: number, round: number, hasPrevious: boolean, big: boolean) {
+  return instructions(maxFindings, big) + (round === 1 ? '' : '\n\n' + followUpReview(round, hasPrevious));
 }
 
 export function inlineReview(
   { brief, guide, diff, previous, files, inDiff = [], scopeLine }: Omit<ReviewMaterial, 'inDiff'> & { inDiff?: string[] },
-  maxFindings = 10, round = 1,
+  maxFindings = 10, round = 1, big = false,
 ) {
   const full = files.map(({ label, bytes }) => fileBlock(label, bytes.toString('utf8')));
-  return reviewInstructions(maxFindings, round, !!previous) + '\n\n# BRIEF\n' + brief.bytes.toString('utf8') +
+  return reviewInstructions(maxFindings, round, !!previous, big) + '\n\n# BRIEF\n' + brief.bytes.toString('utf8') +
     (guide ? '\n\n# REVIEW GUIDE\n' + guide.bytes.toString('utf8') : '') + '\n\n# DIFF\n' + diff +
     (previous ? '\n\n# PREVIOUS REVIEW\n' + previous.bytes.toString('utf8') : '') +
     '\n\n' + scopeLine + '\n\n# FULL FILES\n' + (inDiff.length ? newFilesLine(inDiff, 'the diff above') + '\n\n' : '') +
@@ -660,9 +685,9 @@ export function inlineReview(
 
 export function workspaceReview(
   paths: string[], scopeLine: string, maxFindings: number, round: number, guide: boolean, previous?: string, stagedCount = 0,
-  inDiff: string[] = [],
+  inDiff: string[] = [], big = false,
 ) {
-  return [reviewInstructions(maxFindings, round, !!previous), '', 'The review material is in your workspace:',
+  return [reviewInstructions(maxFindings, round, !!previous, big), '', 'The review material is in your workspace:',
     '- brief.md: the requirements (read it first)', ...(guide ? ['- review-guide.md: the reviewer guide'] : []),
     '- changes.diff.txt: the patch under review', ...(previous ? ['- ' + previous + ': the previous review'] : []),
     scopeLine,

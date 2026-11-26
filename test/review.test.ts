@@ -122,7 +122,7 @@ test('a refused review lists what makes it big, including the chat so far', () =
   expect(() => guardReviewSize(400_000, 150_000, 60_000,
     [['diff (with 2 new files)', 160_000], ['5 full files', 200_000], ['brief and guide', 40_000], ['previous review', 0]]))
     .toThrow('This review would send about 168k tokens (limit 150k): diff (with 2 new files) 40k, 5 full files 50k, ' +
-      'brief and guide 10k, chat so far 60k, fixed overhead 8k. Narrow it with');
+      'brief and guide 10k, chat so far 60k, fixed overhead 8k. Raise or drop --max-tokens to send it.');
   expect(guardReviewSize(4000, 150_000)).toBe(9000);
 });
 

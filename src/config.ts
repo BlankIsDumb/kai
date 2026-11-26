@@ -14,15 +14,42 @@ export type Config = {
   chat: { autopull: boolean };
 };
 
+export type ConfigSection = keyof Config;
+type KeyType = 'model' | 'effort' | 'boolean' | 'percent-or-none' | 'string-or-none';
+export type ConfigKey = { key: string; type: KeyType; default: string | number | boolean | null; description: string; example: string };
+
+export const configKeys: readonly ConfigKey[] = [
+  { key: 'defaults.model', type: 'model', default: 'gpt-6-1-sol', description: 'Model for chat and ask.', example: 'gpt-6-1-sol' },
+  { key: 'defaults.effort', type: 'effort', default: 'medium', description: 'Reasoning effort: low, medium or high.', example: 'high' },
+  { key: 'defaults.maxCost', type: 'percent-or-none', default: null,
+    description: 'Refuse a request whose estimate is above this % of the daily budget.', example: '20' },
+  { key: 'defaults.web', type: 'boolean', default: false, description: 'Let the model use web search.', example: 'on' },
+  { key: 'profiles.<name>.model', type: 'model', default: 'inherit', description: 'Model for this profile.', example: 'gpt-6-1-sol' },
+  { key: 'profiles.<name>.effort', type: 'effort', default: 'inherit', description: 'Effort for this profile.', example: 'high' },
+  { key: 'profiles.<name>.maxCost', type: 'percent-or-none', default: 'inherit', description: 'Cost cap for this profile.', example: '20' },
+  { key: 'profiles.<name>.web', type: 'boolean', default: 'inherit', description: 'Web search for this profile.', example: 'on' },
+  { key: 'chat.autopull', type: 'boolean', default: false,
+    description: 'Download the files of each new answer in kai chat automatically.', example: 'on' },
+  { key: 'auth.username', type: 'string-or-none', default: null,
+    description: 'Saved sign-in username. kai login --save sets it.', example: 'student@example.edu' },
+];
+
+export const configKeyField = ({ key }: ConfigKey) => key.slice(key.lastIndexOf('.') + 1);
+export const configFields = (section: ConfigSection) => configKeys.filter(entry => entry.key.startsWith(section + '.'));
+const sections = [...new Set(configKeys.map(entry => entry.key.split('.')[0] as ConfigSection))];
+const sectionDefaults = <S extends Exclude<ConfigSection, 'profiles'>>(section: S) =>
+  Object.fromEntries(configFields(section).map(entry => [configKeyField(entry), entry.default])) as Config[S];
+
 export function defaults(): Config {
+  const base = sectionDefaults('defaults');
   return {
-    defaults: { model: 'gpt-6-1-sol', effort: 'medium', maxCost: null, web: false },
+    defaults: base,
     profiles: {
-      reviewer: { model: 'gpt-6-1-sol', effort: 'high' },
+      reviewer: { model: base.model, effort: 'high' },
       cheap: { model: 'gpt-6-luna', effort: 'low' },
     },
-    auth: { username: null },
-    chat: { autopull: false },
+    auth: sectionDefaults('auth'),
+    chat: sectionDefaults('chat'),
   };
 }
 
@@ -31,32 +58,34 @@ export function validateEffort(value: unknown): Effort {
   throw new KaiError('USAGE', 'Effort must be low, medium or high.');
 }
 
-function validatePrefs(value: unknown, partial: boolean): void {
-  const prefs = readObject(value);
-  if (!prefs) throw new KaiError('USAGE', 'Preferences must be an object.');
-  if (!partial || Object.hasOwn(prefs, 'effort')) validateEffort(prefs.effort);
-  if (Object.hasOwn(prefs, 'model') && (typeof prefs.model !== 'string' || !prefs.model.trim())) {
-    throw new KaiError('USAGE', 'Model must be a nonempty string.');
-  }
-  if (Object.hasOwn(prefs, 'web') && typeof prefs.web !== 'boolean') {
-    throw new KaiError('USAGE', 'Web must be true or false.');
-  }
-  if (Object.hasOwn(prefs, 'maxCost') && prefs.maxCost !== null &&
-      (typeof prefs.maxCost !== 'number' || !Number.isFinite(prefs.maxCost) || prefs.maxCost < 0)) {
-    throw new KaiError('USAGE', 'Max cost must be null or a nonnegative number.');
-  }
+export const configValues: Record<KeyType, string> = {
+  model: 'a nonempty string', effort: 'low, medium or high', boolean: 'on or off',
+  'percent-or-none': 'a number of 0 or more, or none', 'string-or-none': 'a string or none',
+};
+
+function validateValue(entry: ConfigKey, key: string, value: unknown) {
+  const valid = {
+    model: typeof value === 'string' && !!value.trim(),
+    effort: efforts.some(effort => effort === value),
+    boolean: typeof value === 'boolean',
+    'percent-or-none': value === null || typeof value === 'number' && Number.isFinite(value) && value >= 0,
+    'string-or-none': value === null || typeof value === 'string',
+  };
+  if (!valid[entry.type]) throw new KaiError('USAGE', key + ' must be ' + configValues[entry.type] + '.');
 }
 
 function validate(config: Config): void {
   checkKeys(config);
-  validatePrefs(config.defaults, false);
-  if (!readObject(config.profiles)) throw new KaiError('USAGE', 'Profiles must be an object.');
-  for (const profile of Object.values(config.profiles)) validatePrefs(profile, true);
-  if (!readObject(config.auth) || (config.auth.username !== null && typeof config.auth.username !== 'string')) {
-    throw new KaiError('USAGE', 'Auth username must be null or a string.');
-  }
-  if (!readObject(config.chat) || typeof config.chat.autopull !== 'boolean') {
-    throw new KaiError('USAGE', 'Chat autopull must be true or false.');
+  for (const section of sections) {
+    const object = requireObject(section, config[section]);
+    const objects = section === 'profiles' ? Object.entries(object) : [[undefined, object]] as const;
+    for (const [name, item] of objects) {
+      const values = requireObject(name === undefined ? section : section + '.' + name, item);
+      for (const entry of configFields(section)) {
+        const field = configKeyField(entry);
+        if (Object.hasOwn(values, field)) validateValue(entry, entry.key.replace('<name>', () => name!), values[field]);
+      }
+    }
   }
 }
 
@@ -92,16 +121,17 @@ export async function saveConfig(path: string, config: Config) {
   await writeAtomic(path, JSON.stringify(config, null, 2) + '\n');
 }
 
-export async function updateConfig(path: string, update: (config: Config) => void) {
+export async function updateConfig<T>(path: string, update: (config: Config) => T) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  // Both chat and config set hold this short lock across the read and atomic replacement.
+  // All config writers hold this short lock across the read and atomic replacement.
   const release = await lockfile.lock(path, {
     realpath: false, retries: { retries: 30, minTimeout: 20, maxTimeout: 100 },
   });
   try {
     const config = await loadConfig(path);
-    update(config);
+    const result = update(config);
     await saveConfig(path, config);
+    return result;
   } finally {
     await release();
   }
@@ -126,29 +156,195 @@ function checkKeys(item: unknown): void {
   }
 }
 
-export function getConfig(config: Config, key: string): unknown {
-  let value: unknown = config;
-  for (const part of segments(key)) {
+function ownValue(value: unknown, parts: string[]) {
+  for (const part of parts) {
     const obj = readObject(value);
-    if (!obj || !Object.hasOwn(obj, part)) throw new KaiError('USAGE', 'Unknown config key.');
+    if (!obj || !Object.hasOwn(obj, part)) return undefined;
     value = obj[part];
   }
   return value;
 }
 
-export function setConfig(config: Config, key: string, input: string): void {
-  const keys = segments(key);
-  let value: unknown = input;
-  try { value = JSON.parse(input); } catch { /* Bare strings are valid. */ }
-  let parent = config as unknown as Record<string, unknown>;
-  for (const part of keys.slice(0, -1)) {
-    if (!Object.hasOwn(parent, part)) parent[part] = {};
-    const child = readObject(parent[part]);
-    if (!child) throw new KaiError('USAGE', 'Config path crosses a value.');
-    parent = child;
+function editDistance(a: string, b: string) {
+  if (Math.abs(a.length - b.length) > 2) return Infinity;
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 0; i < a.length; i++) {
+    const next = [i + 1];
+    for (let j = 0; j < b.length; j++) {
+      next.push(Math.min(row[j + 1]! + 1, next[j]! + 1, row[j]! + Number(a[i] !== b[j])));
+    }
+    row = next;
   }
-  parent[keys[keys.length - 1]!] = value;
-  validate(config);
+  return row[b.length]!;
+}
+
+function unknownKey(key: string, name?: string) {
+  const parts = key.split('.');
+  name ??= parts.length >= 3 && editDistance(parts[0]!, 'profiles') <= 2 ? parts.slice(1, -1).join('.') : undefined;
+  let closest: string | undefined;
+  let distance = 3;
+  for (const entry of configKeys) {
+    if (name === undefined && entry.key.includes('<name>')) continue;
+    const candidate = entry.key.replace('<name>', () => name!);
+    const next = editDistance(key, candidate);
+    if (next > 0 && next < distance) { closest = candidate; distance = next; }
+  }
+  return new KaiError('USAGE', 'Unknown config key: ' + key + '.' +
+    (closest ? ' Did you mean ' + closest + '?' : '') + ' Run kai config keys for the list.');
+}
+
+// A legacy profile can contain dots. Longest existing name wins, and edit can pass an exact name.
+function configPath(config: Config, key: string, literalName?: string): string[] {
+  const parts = segments(key);
+  if (parts[0] !== 'profiles' || parts.length < 2) return parts;
+  if (literalName !== undefined) {
+    const prefix = 'profiles.' + literalName;
+    return key === prefix ? ['profiles', literalName] : ['profiles', literalName, key.slice(prefix.length + 1)];
+  }
+  for (let end = parts.length; end >= 2; end--) {
+    const name = parts.slice(1, end).join('.');
+    if (Object.hasOwn(config.profiles, name)) return ['profiles', name, ...parts.slice(end)];
+  }
+  return parts;
+}
+
+export function getConfig(config: Config, key: string): unknown {
+  const parts = configPath(config, key);
+  const value = ownValue(config, parts);
+  if (value === undefined) throw unknownKey(key, parts[0] === 'profiles' ? parts[1] : undefined);
+  return value;
+}
+
+export function findConfigKey(config: Config, key: string) {
+  const parts = configPath(config, key);
+  const registryPath = parts[0] === 'profiles' && parts.length === 3
+    ? ['profiles', '<name>', parts[2]].join('.') : parts.join('.');
+  return configKeys.find(entry => entry.key === registryPath);
+}
+
+function requireObject(key: string, value: unknown) {
+  const object = readObject(value);
+  if (!object) throw new KaiError('USAGE', key + ' must be an object.');
+  return object;
+}
+
+export function checkProfileName(config: Config, name: string, mustBeNew = false) {
+  if (Object.hasOwn(config.profiles, name)) {
+    if (mustBeNew) throw new KaiError('USAGE', 'Profile already exists: ' + name + '.');
+    return;
+  }
+  segments(name);
+  if (!/^[a-z0-9-]{1,24}$/.test(name)) {
+    throw new KaiError('USAGE', 'Profile names must be 1–24 lowercase letters, digits or hyphens.');
+  }
+}
+
+function normalizeValue(entry: ConfigKey, key: string, value: unknown, bare = false) {
+  if (typeof value === 'string') {
+    const lower = value.toLowerCase();
+    if (entry.type === 'effort') value = lower;
+    else if (entry.type === 'boolean') {
+      if (['on', 'true', 'yes'].includes(lower)) value = true;
+      else if (['off', 'false', 'no'].includes(lower)) value = false;
+    } else if (entry.type === 'percent-or-none') {
+      if (lower === 'none' || lower === 'null') value = null;
+      else if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) value = Number(value);
+    } else if (entry.type === 'string-or-none' && bare && (lower === 'none' || lower === 'null')) value = null;
+  }
+  validateValue(entry, key, value);
+  return value;
+}
+
+export function parseConfigValue(entry: ConfigKey, key: string, input: string) {
+  // Model ids and usernames are strings even when their bare spelling happens to be valid JSON.
+  if ((entry.type === 'model' || entry.type === 'string-or-none') && !input.trimStart().startsWith('"')) {
+    return normalizeValue(entry, key, input, true);
+  }
+  let value: unknown = input;
+  try { value = JSON.parse(input); } catch { /* Bare words are also accepted. */ }
+  return normalizeValue(entry, key, value);
+}
+
+function replaceFields(section: ConfigSection, key: string, old: unknown, value: unknown, name?: string) {
+  const fields = configFields(section);
+  const replacement = Object.fromEntries(Object.entries(readObject(old) ?? {}).filter(([field]) =>
+    !fields.some(entry => configKeyField(entry) === field)));
+  for (const [field, input] of Object.entries(requireObject(key, value))) {
+    segments(field);
+    const full = key + '.' + field;
+    const entry = fields.find(entry => configKeyField(entry) === field);
+    if (!entry) throw unknownKey(full, name);
+    replacement[field] = normalizeValue(entry, full, input);
+  }
+  return replacement;
+}
+
+function setTarget(config: Config, key: string, literalName?: string) {
+  const parts = configPath(config, key, literalName);
+  const section = parts[0] as ConfigSection;
+  const name = section === 'profiles' ? parts[1] : undefined;
+  const objectLength = name === undefined ? 1 : 2;
+  const entry = parts.length === objectLength + 1
+    ? configFields(section).find(entry => configKeyField(entry) === parts.at(-1)) : undefined;
+  if (!sections.includes(section) || (parts.length !== objectLength && !entry)) throw unknownKey(key, name);
+  return { parts, section, name, entry };
+}
+
+export function setConfig(config: Config, key: string, input: string, literalName?: string) {
+  const { parts, section, name, entry } = setTarget(config, key, literalName);
+  if (name !== undefined) checkProfileName(config, name);
+  const old = ownValue(config, parts);
+  let value: unknown;
+  if (entry) {
+    value = parseConfigValue(entry, key, input);
+    const parent = name === undefined ? config[section] : (config.profiles[name] ??= {});
+    Object.assign(parent, { [configKeyField(entry)]: value });
+  } else {
+    let object: unknown;
+    try { object = JSON.parse(input); } catch { /* The same object error covers invalid JSON and scalars. */ }
+    checkKeys(object);
+    if (section === 'profiles' && name === undefined) {
+      const incoming = requireObject(key, object);
+      const replacement: Config['profiles'] = {};
+      for (const [profile, stored] of Object.entries(config.profiles)) {
+        if (Object.hasOwn(incoming, profile)) continue;
+        // An omitted profile loses its registered fields. Keep any older, unregistered data.
+        const extras = replaceFields(section, key + '.' + profile, stored, {}, profile);
+        if (Object.keys(extras).length) replacement[profile] = extras;
+        else if (Object.hasOwn(defaults().profiles, profile)) replacement[profile] = {};
+      }
+      for (const [profile, fields] of Object.entries(incoming)) {
+        checkProfileName(config, profile);
+        replacement[profile] = replaceFields(section, key + '.' + profile, config.profiles[profile], fields, profile);
+      }
+      config.profiles = replacement;
+      value = replacement;
+    } else {
+      value = replaceFields(section, key, old, object, name);
+      Object.assign(name === undefined ? config : config.profiles, { [name ?? section]: value });
+    }
+  }
+  return { key, entry, old, value };
+}
+
+export function unsetConfig(config: Config, key: string, literalName?: string) {
+  const { parts, name, entry } = setTarget(config, key, literalName);
+  const old = ownValue(config, parts);
+  if (name !== undefined) {
+    if (!Object.hasOwn(config.profiles, name)) throw unknownKey(key, name);
+    if (entry) {
+      delete (config.profiles[name] as Record<string, unknown>)[configKeyField(entry)];
+      return { key, entry, old, value: undefined };
+    }
+    const builtIn = ownValue(defaults().profiles, [name]);
+    if (builtIn === undefined) delete config.profiles[name];
+    else config.profiles[name] = { ...replaceFields('profiles', key, old, builtIn, name) };
+    return { key, entry, old, value: ownValue(config.profiles, [name]), removed: builtIn === undefined };
+  }
+  if (!entry) throw unknownKey(key);
+  const parent = ownValue(config, parts.slice(0, -1)) as Record<string, unknown>;
+  parent[configKeyField(entry)] = entry.default;
+  return { key, entry, old, value: entry.default };
 }
 
 export function preferences(config: Config, profile: string | undefined, flags: Partial<Preferences>) {

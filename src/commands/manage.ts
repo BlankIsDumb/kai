@@ -6,28 +6,13 @@ import { Discovery, getCachedEndpoints } from '../api/discovery.js';
 import { availableBrowserChannels, clearBrowserCookies } from '../auth/login-browser.js';
 import { keychain, rejectedCredentials, rejectionTime } from '../auth/creds.js';
 import { Auth } from '../auth/session.js';
-import { defaults, getConfig, loadConfig, setConfig, updateConfig } from '../config.js';
+import { defaults, loadConfig, updateConfig } from '../config.js';
 import { allSettledOrThrow, KaiError } from '../errors.js';
 import { json, Output, type OutputOptions } from '../output.js';
 import { isMissing, paths } from '../paths.js';
 import { localTime, quotaLines } from '../render/quota.js';
 import { modelMultiplier, readHistory, round } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
-
-export async function configCommand(action: 'get' | 'set' | 'list', asJson: boolean, key?: string, value?: string) {
-  const { configFile } = paths();
-  if (action === 'set') {
-    await updateConfig(configFile, config => setConfig(config, key!, value!));
-    if (asJson) json({ ok: true });
-    return 0;
-  }
-  const config = await loadConfig(configFile);
-  const result = action === 'get' ? getConfig(config, key!) : config;
-  if (!asJson && action === 'list') process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-  else if (!asJson && typeof result === 'string') process.stdout.write(result + '\n');
-  else json(result);
-  return 0;
-}
 
 export async function manageCommand(
   name: string,

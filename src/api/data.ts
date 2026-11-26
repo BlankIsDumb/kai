@@ -40,8 +40,8 @@ export class SiteData {
     return { daily: bucket(result?.daily), weekly: bucket(result?.weekly), combined: bucket(result?.combined) };
   }
 
-  async estimates(): Promise<Estimates> {
-    const result = readObject(readObject(await this.get('estimates'))?.estimates);
+  async estimates(signal?: AbortSignal): Promise<Estimates> {
+    const result = readObject(readObject(await this.get('estimates', false, signal))?.estimates);
     if (!result) throw new KaiError('SITE_CHANGED', 'Missing model estimates.');
     return Object.fromEntries(Object.entries(result).map(([id, value]) => {
       const model = readObject(value);

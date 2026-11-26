@@ -283,7 +283,8 @@ test('the public config commands emit JSON and reject streaming mode', async () 
     });
   }
   try {
-    expect(await cli('--json', 'config', 'set', 'defaults.model', 'fixture-model')).toEqual({ exit: 0, text: '{"ok":true}\n' });
+    expect(await cli('--json', 'config', 'set', 'defaults.model', 'fixture-model')).toEqual({ exit: 0,
+      text: '{"ok":true,"key":"defaults.model","old":"gpt-6-1-sol","new":"fixture-model"}\n' });
     expect(await cli('config', 'get', 'defaults.model', '--json')).toEqual({ exit: 0, text: '"fixture-model"\n' });
     const list = await cli('config', 'list', '--json');
     expect(list.exit).toBe(0);

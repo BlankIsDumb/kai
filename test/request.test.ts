@@ -1280,7 +1280,7 @@ test('refuses oversized initial and continued contexts before uploading even wit
   expect(initial.exit).toBe(1);
   expect(initial.events[0].error).toEqual({ code: 'USAGE',
     message: 'This review would send about 8.009k tokens (limit 8k): diff <0.1k, brief <0.1k, fixed overhead 8k. ' +
-      'Narrow it with --path, --diff-only or fewer --include, or raise --max-tokens.' });
+      'Raise or drop --max-tokens to send it.' });
   expect(uploads).toEqual([]);
   expect((await run({ maxTokens: 9000 })).exit).toBe(0);
   const continued = await run({ maxTokens: 9000 });
@@ -1297,15 +1297,17 @@ test('checks the size again before uploading files for the reviewer', async () =
   const { repo, run, uploads, chats } = await reviewFixture([reviewAnswer({ needFiles: ['tracked.txt'] })]);
   await trackReviewFiles(repo, { 'tracked.txt': 'Requested context' });
   const result = await run({ maxTokens: 9000 }, { force: true });
-  expect(result.exit).toBe(1);
-  expect(result.events[0].error).toMatchObject({ code: 'USAGE', message: expect.stringContaining('limit 9k') });
-  expect(result.events[0].review.requestedFiles).toEqual([{ path: 'tracked.txt', sent: false, reason: 'not sent' }]);
+  const warning = 'The reviewer asked for 1 file; not sent (--max-tokens limit). Add them with --include.';
+  expect(result.exit).toBe(0);
+  expect(result.events[0]).toMatchObject({ error: null, verdict: 'PASS', warnings: expect.arrayContaining([warning]),
+    review: { requestedFiles: [{ path: 'tracked.txt', sent: false, reason: '--max-tokens limit' }] } });
   expect(uploads).toHaveLength(2);
   expect(chats).toHaveLength(1);
 });
 
 test('rechecks the quota before an extra message and retains the initial review when the quota blocks it', async () => {
-  const { repo, run, uploads, chats, fetcher } = await reviewFixture([reviewAnswer({ needFiles: ['tracked.txt'] })]);
+  const initial = { verdict: 'FAIL', needFiles: ['tracked.txt', '.env'] };
+  const { repo, run, uploads, chats, fetcher, storage } = await reviewFixture([reviewAnswer(initial)]);
   await trackReviewFiles(repo, { 'tracked.txt': 'Requested context' });
   const quota = JSON.parse(await fixture('serverfn-quota.json'));
   quota.p.v[0].p.v[0].p.v[0].s = 100;
@@ -1317,11 +1319,21 @@ test('rechecks the quota before an extra message and retains the initial review 
     }
     return transport(url, init);
   });
-  const result = await run();
-  expect(result.exit).toBe(3);
-  expect(result.events[0]).toMatchObject({ text: reviewReport({ needFiles: ['tracked.txt'] }), verdict: 'PASS',
-    error: { code: 'BUDGET' }, quota: { before: { daily: { remainingPercent: expect.any(Number) } },
+  const result = await run({ out: 'review.md' });
+  const warning = 'The reviewer asked for 1 file; not sent (budget guard). Add them with --include.';
+  expect(result.exit).toBe(10);
+  expect(result.events[0]).toMatchObject({ text: reviewReport(initial), verdict: 'FAIL',
+    error: { code: 'REVIEW_FAIL' }, quota: { before: { daily: { remainingPercent: expect.any(Number) } },
       after: { daily: { remainingPercent: 0 } } } });
+  expect(result.events[0].warnings.filter((item: string) => item.includes('budget guard'))).toEqual([warning]);
+  const { requestedFiles } = result.events[0].review;
+  expect(requestedFiles).toEqual([{ path: 'tracked.txt', sent: false, reason: 'budget guard' },
+    { path: '.env', sent: false, reason: 'looks like a secret' }]);
+  expect(result.events[0].usage).toMatchObject({ usdMicros: 2134 });
+  const row = JSON.parse(await readFile(storage.history, 'utf8'));
+  expect(result.events[0].estimate.combinedPct).toBeCloseTo(row.estimatedCombinedPctRaw * 5);
+  expect(JSON.parse(await readFile(join(repo, 'review.json'), 'utf8'))).toMatchObject({ warnings: [warning], requestedFiles });
+  expect(await readFile(join(repo, 'review.md'), 'utf8')).toContain(warning);
   expect(result.events[0].quota.before.daily.remainingPercent).toBeGreaterThan(0);
   expect(uploads).toHaveLength(2);
   expect(chats).toHaveLength(1);
@@ -1591,4 +1603,194 @@ test.each(['registry', 'history'] as const)('guards an explicit thread with a st
   } finally {
     setTerminalCheck(() => process.stdin.isTTY === true);
   }
+});
+
+
+const bigReviewLine = 'Give the complete review now. List any missing repository paths in needFiles. If kai sends them, give an updated review.';
+
+test.each([false, true])('sends an uncapped 200k-token inline review and warns once (JSON: %s)', async json => {
+  const { repo, run, chats, uploads, prompt } = await reviewFixture([reviewAnswer()]);
+  await writeFile(join(repo, 'change.patch'), 'x'.repeat(767_980));
+  const blocked = await run({ inline: true, maxTokens: 199_999 }, { force: true, maxInput: Number.MAX_SAFE_INTEGER });
+  expect(blocked.events[0].error).toEqual({ code: 'USAGE',
+    message: 'This review would send about 200k tokens (limit 199.999k): diff 192k, brief <0.1k, fixed overhead 8k. ' +
+      'Raise or drop --max-tokens to send it.' });
+  expect(blocked.exit).toBe(1);
+  expect(chats).toEqual([]);
+  const result = await run({ inline: true }, { json, force: true, maxInput: Number.MAX_SAFE_INTEGER });
+  const warning = 'warning: big review: about 200k tokens (diff 192k, brief <0.1k, fixed overhead 8k).';
+  expect(result.exit).toBe(0);
+  expect(chats).toHaveLength(1);
+  expect(uploads).toEqual([]);
+  expect(result.stderr.filter(line => line.includes(warning))).toHaveLength(1);
+  if (json) expect(result.events[0].warnings.filter((item: string) => item.includes('big review:'))).toEqual([warning]);
+  else expect(result.stdout).toContain('VERDICT: PASS');
+  expect(prompt(0)).toContain(bigReviewLine);
+  expect(prompt(0)).not.toContain('do not write the review yet');
+});
+
+test('warns before any workspace upload or staging and counts all prepared attachments', async () => {
+  const { repo, run, chats, fetcher, prompt } = await reviewFixture([reviewAnswer({}, { raw: 'OK' }), reviewAnswer()]);
+  const names = Array.from({ length: 9 }, (_, i) => 'file-' + i + '.txt');
+  await Promise.all(names.map(name => writeFile(join(repo, name), 'x'.repeat(64_000))));
+  await writeFile(join(repo, 'too-large.txt'), Buffer.alloc(5 * 1024 * 1024 + 1));
+  const transport = fetcher.getMockImplementation()!;
+  const order: string[] = [];
+  const event = Output.prototype.event;
+  vi.spyOn(Output.prototype, 'event').mockImplementation(function (this: Output, value) {
+    if (value.type === 'warning' && value.message.includes('big review:')) order.push('warning');
+    event.call(this, value);
+  });
+  fetcher.mockImplementation((url, init) => {
+    if (new URL(String(url)).pathname === '/api/files/upload') order.push('upload');
+    return transport(url, init);
+  });
+  const result = await withStderrTty(true, () => run({ include: [...names, 'too-large.txt'] }, { json: false, force: true }));
+  expect(result.exit).toBe(0);
+  const warning = 'warning: big review: about 152k tokens (diff <0.1k, 9 full files 144k, brief <0.1k, fixed overhead 8k).';
+  const diagnostics = result.stderr.join('');
+  expect(diagnostics).toContain(warning);
+  expect(diagnostics.indexOf(warning)).toBeLessThan(diagnostics.indexOf('sending the review material'));
+  expect(order).toEqual(['warning', ...Array(11).fill('upload')]);
+  expect(chats).toHaveLength(2);
+  expect(prompt(1)).toContain(bigReviewLine);
+});
+
+test.each(['explicit thread', 'automatic continuation'] as const)('the big-review threshold includes history from %s', async mode => {
+  const { run, fetcher, chats, prompt, entries } = await reviewFixture([reviewAnswer(), reviewAnswer()]);
+  if (mode === 'automatic continuation') {
+    const small = await run();
+    expect(small.events[0].warnings).not.toContainEqual(expect.stringContaining('big review:'));
+    expect(prompt(0)).toContain('do not write the review yet');
+    expect(prompt(0)).not.toContain(bigReviewLine);
+    const saved = JSON.parse(await readFile(entries, 'utf8'));
+    const key = Object.keys(saved)[0]!;
+    saved[key].promptTokens = null;
+    await writeFile(entries, JSON.stringify(saved));
+  }
+  const transport = fetcher.getMockImplementation()!;
+  const previous: Message = { id: 'prior', messageId: 'prior', role: 'assistant', parts: [], createdAt: 1,
+    metadata: { promptTokens: 140_000, completionTokens: 2000 } };
+  fetcher.mockImplementation((url, init) => new URL(String(url)).pathname === '/_serverFn/' + messagesId
+    ? Promise.resolve(Response.json(toJSON({ result: [previous] }).t)) : transport(url, init));
+  const result = await run(mode === 'explicit thread' ? { thread: fixtureThread } : {}, { force: true });
+  expect(result.exit).toBe(0);
+  expect(result.events[0]).toMatchObject({ threadId: fixtureThread, review: { round: 2 } });
+  expect(result.events[0].warnings).toContain(
+    'warning: big review: about 150k tokens (diff <0.1k, brief <0.1k, chat so far 142k, fixed overhead 8k).');
+  expect(prompt(chats.length - 1)).toContain(bigReviewLine);
+});
+
+async function exhaustFollowUpQuota(api: Awaited<ReturnType<typeof reviewFixture>>, after = 1, onFirst?: () => Response) {
+  const quota = JSON.parse(await fixture('serverfn-quota.json'));
+  quota.p.v[0].p.v[0].p.v[0].s = 100;
+  quota.p.v[0].p.v[0].p.v[1].s = 0;
+  const transport = api.fetcher.getMockImplementation()!;
+  let attempted = false;
+  api.fetcher.mockImplementation((url, init) => {
+    if (api.chats.length === after && new URL(String(url)).pathname === '/_serverFn/' + 'a'.repeat(64)) {
+      if (!attempted && onFirst) {
+        attempted = true;
+        return Promise.resolve(onFirst());
+      }
+      return Promise.resolve(Response.json(quota));
+    }
+    return transport(url, init);
+  });
+}
+
+test.each(['size', 'budget', 'missing usage'] as const)('a %s refusal after a request-only review explains the cost', async refusal => {
+  const api = await reviewFixture([refusal === 'missing usage'
+    ? reviewAnswer({}, { id: 'unrecorded', raw: jsonBlock({ needFiles: ['tracked.txt'] }) })
+    : requestAnswer(['tracked.txt'])]);
+  await trackReviewFiles(api.repo, { 'tracked.txt': 'Requested context' });
+  if (refusal === 'budget') await exhaustFollowUpQuota(api);
+  const result = await api.run(refusal === 'budget' ? {} : { maxTokens: 9000 });
+  expect(result.exit).toBe(refusal === 'budget' ? 3 : 1);
+  expect(result.events[0]).toMatchObject({
+    text: '', verdict: 'UNKNOWN',
+    error: { code: refusal === 'budget' ? 'BUDGET' : 'USAGE', message: expect.stringContaining(
+      'The review was already sent; cost so far ' + (refusal === 'missing usage' ? 'unknown.' : '0.002134 USD.')) },
+    review: { requestedFiles: [{ path: 'tracked.txt', sent: false, reason: refusal === 'budget' ? 'budget guard' : '--max-tokens limit' }] },
+    quota: { before: expect.any(Object), after: expect.any(Object) },
+  });
+  expect(api.chats).toHaveLength(1);
+  expect(api.uploads).toHaveLength(2);
+});
+
+test('keeps the latest complete verdict when a truncated verdict requests another file and the guard refuses it', async () => {
+  const initial = { nits: ['Complete first verdict'], needFiles: ['first.txt'] };
+  const api = await reviewFixture([
+    reviewAnswer(initial),
+    reviewAnswer({ verdict: 'FAIL', nits: ['Truncated second verdict'], needFiles: ['missing.txt'] }, { id: 'second' })
+      .replace('"finishReason":"stop"', '"finishReason":"length"'),
+  ]);
+  await trackReviewFiles(api.repo, { 'first.txt': 'First context' });
+  const result = await api.run({ maxTokens: 20_000 }, { force: true });
+  expect(result.exit).toBe(0);
+  const warning = 'The follow-up review request was not sent (--max-tokens limit).';
+  expect(result.events[0]).toMatchObject({ verdict: 'PASS', text: reviewReport(initial), truncated: false,
+    warnings: expect.arrayContaining(['The response was truncated (finish reason: length).', warning]),
+    review: { requestedFiles: [
+      { path: 'first.txt', sent: true, reason: null }, { path: 'missing.txt', sent: false, reason: 'not tracked' },
+    ] },
+  });
+  expect(api.chats).toHaveLength(2);
+});
+
+test.each([false, true])('a refused report-only retry preserves a complete review or reports unknown partial cost (%s)', async kept => {
+  const initial = { nits: ['Complete first verdict'], needFiles: ['one.txt'] };
+  const request = (id: string, path: string) => reviewAnswer({}, { id, raw: jsonBlock({ needFiles: [path] }) });
+  const api = await reviewFixture([
+    kept ? reviewAnswer(initial) : requestAnswer(['one.txt']),
+    request('followup-one', 'two.txt'), request('followup-two', 'three.txt'),
+  ]);
+  const result = await api.run({ maxTokens: 25_000 }, { force: true });
+  expect(api.chats).toHaveLength(3);
+  const body = result.events[0];
+  expect(body.review.requestedFiles).toEqual(['one.txt', 'two.txt', 'three.txt'].map((path, index) => ({
+    path, sent: false, reason: index === 2 ? 'extra round limit reached' : 'not tracked',
+  })));
+  if (kept) {
+    expect(result.exit).toBe(0);
+    expect(body.text).toBe(reviewReport(initial));
+    expect(body.warnings.filter((warning: string) => warning.includes('not sent'))).toEqual([
+      'The final report request was not sent (--max-tokens limit).',
+    ]);
+  } else {
+    expect(result.exit).toBe(1);
+    expect(body.error).toMatchObject({ code: 'USAGE', message: expect.stringContaining('cost so far unknown.') });
+  }
+  expect(body.usage).toMatchObject({ usdMicros: 2134 });
+});
+
+test('an auth epoch change during a budget refusal still fails the review', async () => {
+  const api = await reviewFixture([reviewAnswer({ needFiles: ['tracked.txt'] })]);
+  await trackReviewFiles(api.repo, { 'tracked.txt': 'Requested context' });
+  const recover = vi.spyOn(Http.prototype, 'recoverSession').mockImplementation(async function (this: Http) {
+    await this.session.saveAfterRelogin();
+  });
+  await exhaustFollowUpQuota(api, 1, () => new Response(null, { status: 401 }));
+  const result = await api.run();
+  expect(result.exit).toBe(2);
+  expect(recover).toHaveBeenCalledOnce();
+  expect(result.events[0]).toMatchObject({
+    error: { code: 'AUTH_REQUIRED', message: 'The sign-in changed during the review. Run the request again.' },
+    review: { requestedFiles: [{ path: 'tracked.txt', sent: false, reason: 'not sent' }] },
+  });
+  expect(result.events[0].warnings).not.toContainEqual(expect.stringContaining('budget guard'));
+  expect(api.chats).toHaveLength(1);
+  expect(api.uploads).toHaveLength(2);
+});
+
+test('a site quota rejection after a complete review keeps the site error and existing send-failure reason', async () => {
+  const initial = { needFiles: ['tracked.txt'] };
+  const api = await reviewFixture([reviewAnswer(initial),
+    Response.json({ code: 'rate_limit:chat', message: 'Out of quota' }, { status: 429 })]);
+  await trackReviewFiles(api.repo, { 'tracked.txt': 'Requested context' });
+  const result = await api.run();
+  expect(result.exit).toBe(4);
+  expect(result.events[0]).toMatchObject({ text: reviewReport(initial), error: { code: 'QUOTA' },
+    review: { requestedFiles: [{ path: 'tracked.txt', sent: false, reason: 'send failed' }] } });
+  expect(api.chats).toHaveLength(2);
 });

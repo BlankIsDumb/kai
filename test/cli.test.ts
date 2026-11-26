@@ -278,6 +278,19 @@ test.each([false, true])('built config redacts secrets in action and parse error
   }
 }, 15_000);
 
+test.each([false, true])('any command redacts a secret option value, also before -- (JSON: %s)', async json => {
+  const home = await tmp();
+  const password = 'synthetic-config-secret';
+  const message = "option '--lock-wait <sec>' argument '[redacted]' is invalid. " +
+    'Lock wait must be a number between 0 and 9007199254740991.';
+  for (const rest of [['--', 'config', 'list'], ['ask', 'hi'], ['--', 'ask', 'hi']]) {
+    const run = kai(home, [...(json ? ['--json'] : []), '--lock-wait', password, ...rest], password);
+    expect(run.status).toBe(1);
+    expect(run.stdout + run.stderr).not.toContain(password);
+    expect(run.stdout + run.stderr).toContain(message);
+  }
+}, 15_000);
+
 test('config get and set support the validated chat.autopull preference', async () => {
   const home = await tmp();
   expect(kai(home, ['config', 'get', 'chat.autopull']).stdout).toBe('off\n');

@@ -267,9 +267,9 @@ try {
     let error = cause instanceof CommanderError ? new KaiError('USAGE', cause.message.replace(/^error: /, ''))
       : failure(cause, run.signal);
     const command = program.args[0] ?? commandBeforeParseError(flags);
-    // An unknown option can echo user input before the command creates its HTTP client.
-    if (command === 'config' || cause instanceof CommanderError && command &&
-        ['list', 'show', 'chat', 'files', 'pull', 'review'].includes(command)) {
+    // Any error can echo user input (an option value, a key, an operand), sometimes before a command creates its
+    // HTTP client. Redact every one against the known secrets, whichever command was meant.
+    {
       const session = new SessionStore(paths().session);
       await session.load(false).catch(() => {});
       error = new KaiError(error.code, new Http(session, run.signal).redact(error.message));

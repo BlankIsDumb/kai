@@ -126,10 +126,11 @@ requestOptions(program.command('review').description('Check a patch against a br
   .option('--out <file>', 'save Markdown and a JSON sidecar, or only JSON for a .json path')
   .addOption(new Option('--fail-on <level>', 'which verdicts set exit code 10').choices(['fail', 'issues', 'never']).default('fail'))
   .addHelpText('after', '\n--brief, --guide, --diff, --previous and --out paths are relative to the current folder.')
-  .action(async (options: ReviewOptions, command: Command) => {
+  .action(async (options: ReviewOptions & { autoFiles?: boolean }, command: Command) => {
     const shared = sharedOptions(command);
     if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
     options.baseExplicit = command.getOptionValueSource('base') === 'cli';
+    options.noAutoFiles = options.autoFiles === false;
     shared.maxInput ??= Number.MAX_SAFE_INTEGER;
     process.exitCode = await runRequest(shared, options, [], run.signal, options);
   });

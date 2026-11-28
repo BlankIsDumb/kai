@@ -14,7 +14,8 @@ export type MessageMetadata = {
   [key: string]: unknown;
 };
 export type Message = {
-  id: string; messageId: string; role: 'user' | 'assistant'; parts: MessagePart[]; createdAt: number;
+  id: string; messageId: string; role: 'user' | 'assistant' | 'system'; parts: MessagePart[]; createdAt: number;
+  updatedAt?: number;
   modelId?: string | null; metadata?: MessageMetadata | null;
   [key: string]: unknown;
 };
@@ -57,8 +58,8 @@ function isMetadata(value: unknown) {
 function isMessage(value: unknown): value is Message {
   const data = readObject(value);
   return typeof data?.id === 'string' && typeof data.messageId === 'string' &&
-    (data.role === 'user' || data.role === 'assistant') && isTimestamp(data.createdAt) &&
-    optional(data.modelId, 'string') && isMetadata(data.metadata) && Array.isArray(data.parts) &&
+    (data.role === 'user' || data.role === 'assistant' || data.role === 'system') && isTimestamp(data.createdAt) &&
+    optional(data.modelId, 'string') && (data.role === 'system' || isMetadata(data.metadata)) && Array.isArray(data.parts) &&
     data.parts.every(value => {
       const part = readObject(value);
       if (typeof part?.type !== 'string') return false;

@@ -469,6 +469,113 @@ async function capture(fn: () => Promise<number>) {
   finally { out.mockRestore(); err.mockRestore(); }
 }
 
+test('getMessages accepts arbitrary system metadata and updatedAt but still validates conversational metadata', async () => {
+  const { discovery, fileChat, fetcher } = await fakeSite();
+  const saved = (role: string, id: string, createdAt: number) => ({
+    id, role, messageId: id, threadId: fileChat.id, type: 'chat', createdAt, updatedAt: createdAt + 100,
+    parts: [{ type: 'text', text: 'Placeholder' }],
+  });
+  const badMetadata = { promptTokens: 'bad' };
+  const compacted = [saved('user', 'u1', 1_000), saved('assistant', 'a1', 2_000), {
+    ...saved('system', 's1', 6_000), metadata: {
+      ...badMetadata, compactionModelId: 'fixture-model', compactedThroughMessageId: 'a1',
+      compactedThroughCreatedAt: 2_000.5, compactionSourceMessageIds: ['u1', 'a1'], compactionSourceMessageCount: 2,
+    },
+  }, saved('user', 'u2', 4_000), { ...saved('assistant', 'a2', 5_000), updatedAt: 'invalid time' }];
+  let messages: unknown[] = compacted;
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => new URL(String(input)).pathname.endsWith(ids.messages)
+    ? response(messages) : transport(input, init));
+  const threads = new Threads(discovery());
+  await expect(threads.getMessages(fileChat.id)).resolves.toEqual(compacted);
+  messages = [{ ...saved('system', 's2', 7_000), metadata: 'opaque site metadata' }];
+  await expect(threads.getMessages(fileChat.id)).resolves.toEqual(messages);
+  for (const role of ['user', 'assistant']) {
+    messages = [{ ...saved(role, 'bad', 1_000), metadata: badMetadata }];
+    await expect(threads.getMessages(fileChat.id)).rejects.toMatchObject({ code: 'SITE_CHANGED' });
+  }
+});
+
+test.each([
+  [{ compactedThroughMessageId: 'a1', compactionSourceMessageCount: 7, compactionSourceMessageIds: ['u1', 'a1'] },
+    '(summary of 7 earlier messages)'],
+  [{ compactionSourceMessageCount: 1.5, compactionSourceMessageIds: ['u1', 'a1'] }, '(summary of 2 earlier messages)'],
+  [{ compactionSourceMessageIds: ['u1', 1] }, '(summary of earlier messages)'],
+  [{ compactionModelId: 'model-without-compaction-marker' }, '(site message)'],
+] as const)('show uses list order and one system line with metadata %j', async (metadata, line) => {
+  const { fetcher, fileChat } = await fakeSite();
+  const message = (role: Message['role'], id: string, createdAt: number, text: string): Message => ({
+    id, role, messageId: id, threadId: fileChat.id, type: 'chat', createdAt, updatedAt: createdAt + 100,
+    parts: [{ type: 'text', text }],
+  });
+  const messages = [message('user', 'u1', 1_000, 'First prompt'), message('assistant', 'a1', 2_000, 'First answer'), {
+    ...message('system', 's1', 6_000, 'Summary placeholder\nSecond summary line'),
+    metadata: { ...metadata, compactedThroughCreatedAt: 2_000.5 },
+  }, message('user', 'u2', 4_000, 'Second prompt'), message('assistant', 'a2', 5_000, 'Second answer')];
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => new URL(String(input)).pathname.endsWith(ids.messages)
+    ? response(messages) : transport(input, init));
+  vi.stubGlobal('fetch', fetcher);
+  vi.stubEnv('NO_COLOR', '1');
+
+  const full = await capture(() => showCommand(fileChat.id, { history: 3, full: true }, signal()));
+  expect(full.exit).toBe(0);
+  const lines = full.stdout.trimEnd().split('\n');
+  expect(lines[0]).toContain(' · 4 messages · ');
+  expect(lines[1]).toBe('… 1 earlier message hidden (use --history or --all)');
+  expect(lines.slice(3)).toEqual(['First answer', line, expect.stringMatching(/^── you · /),
+    'Second prompt', expect.stringMatching(/^── assistant · /), 'Second answer']);
+  const recent = await capture(() => showCommand(fileChat.id, { history: 2 }, signal()));
+  expect(recent.stdout).toContain('2 earlier messages hidden');
+  expect(recent.stdout).not.toContain(line);
+  const all = await capture(() => showCommand(fileChat.id, { history: 2, all: true }, signal()));
+  expect(all.stdout.split('\n')).toContain(line);
+  expect(all.stdout).toContain('First prompt');
+  expect(all.stdout).not.toMatch(/hidden|Summary placeholder/);
+  expect(renderMessages([messages[2]!], { style: { bold: text => text, dim: text => '_' + text } })).toEqual(['_' + line]);
+});
+
+test('show JSON includes system text and summary fields with conversational counts', async () => {
+  const { fetcher, fileChat } = await fakeSite();
+  const message = (role: Message['role'], id: string, createdAt: number, text: string): Message => ({
+    id, role, messageId: id, threadId: fileChat.id, type: 'chat', createdAt, updatedAt: createdAt + 1,
+    parts: [{ type: 'text', text }],
+  });
+  const summary = message('system', 's1', 6_000, 'Placeholder summary');
+  summary.modelId = 'top-level-model';
+  summary.metadata = { compactionModelId: 'fixture-model', compactedThroughMessageId: 'a1', compactedThroughCreatedAt: 2_000.5,
+    compactionSourceMessageIds: ['u1', 'a1'], modelId: 'metadata-model', usdMicros: 123,
+    promptTokens: 4, completionTokens: 2, reasoningTokens: 1, totalTokens: 6, incomplete: true };
+  summary.parts.push({ type: 'tool-test' }, { type: 'reasoning', text: 'Internal placeholder' });
+  const messages = [message('system', 'leading', 0, 'Leading site note'), message('user', 'u1', 1_000, 'Prompt one'),
+    message('assistant', 'a1', 2_000, 'Answer one'), summary, message('user', 'u2', 4_000, 'Prompt two'),
+    message('system', 's2', 7_000, 'Site note'), message('assistant', 'a2', 5_000, 'Answer two')];
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => new URL(String(input)).pathname.endsWith(ids.messages)
+    ? response(messages) : transport(input, init));
+  vi.stubGlobal('fetch', fetcher);
+  const show = async (history: number, all?: boolean) => {
+    const result = await capture(() => showCommand(fileChat.id, { history, all, json: true }, signal()));
+    expect(result.exit).toBe(0);
+    return JSON.parse(result.stdout);
+  };
+  const entry = (id: string, role: Message['role'], createdAt: number, text: string) => ({
+    id, role, createdAt: new Date(createdAt).toISOString(), text, model: null, usd: null,
+    tokens: { prompt: null, completion: null, reasoning: null, total: null }, incomplete: false, tools: [],
+  });
+  expect(await show(3)).toEqual({ thread: fileChat, total: 4, shown: 3, messages: [
+    entry('a1', 'assistant', 2_000, 'Answer one'),
+    { ...entry('s1', 'system', 6_000, 'Placeholder summary'), summary: true, summarizes: 2 },
+    entry('u2', 'user', 4_000, 'Prompt two'),
+    { ...entry('s2', 'system', 7_000, 'Site note'), summary: false, summarizes: null },
+    entry('a2', 'assistant', 5_000, 'Answer two'),
+  ] });
+  expect((await show(10)).messages.map(({ id }: { id: string }) => id)).toEqual(['u1', 'a1', 's1', 'u2', 's2', 'a2']);
+  expect((await show(10, true)).messages.map(({ id }: { id: string }) => id)).toEqual(['leading', 'u1', 'a1', 's1', 'u2', 's2', 'a2']);
+  expect(historyJson(fileChat, [summary], 10)).toEqual({ thread: fileChat, total: 0, shown: 0, messages: [] });
+  expect(historyJson(fileChat, [summary], undefined, true).messages[0]).toMatchObject({ reasoning: '', summarizes: 2 });
+});
+
 test('list and show commands share the numbered search cache and write no request history', async () => {
   const { storage, fetcher, search, recent } = await fakeSite();
   vi.stubGlobal('fetch', fetcher);

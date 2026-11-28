@@ -14,7 +14,7 @@ import { abortable } from '../util/abortable.js';
 import type { ChatReferences } from '../util/chatref.js';
 import { inputGuard } from '../util/files.js';
 import { uploadAttachments, type LocalAttachment } from '../util/attachments.js';
-import { appendHistory, exactUsage, readHistory, round, type Usage } from '../util/history.js';
+import { appendHistory, exactUsage, historyTurn, readHistory, round, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 import { savedLine, saveWorkspace, titleForPull, writtenFiles, writtenLine } from '../util/workspace.js';
 import { resolveMessageAttachments } from './attachments.js';
@@ -279,6 +279,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
       estimatedCombinedPctRaw: checked.estimated.raw, estimatedCombinedPct: checked.estimated.combinedPct,
       cost: null, usage: usage && { ...usage, modelId: safe(usage.modelId) }, durationSec,
       finishReason: safe(stream.finishReason), swapped: checked.swapped || actualSwap, ok: !requestError,
+      sends: 1, turns: [historyTurn(messages ?? [], ids, render.redact)],
       ...(requestError ? { errorCode: requestError.code } : {}),
     });
   } catch {

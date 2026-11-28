@@ -20,7 +20,7 @@ import { looksSecret, prepareAttachment, readAttachment, reviewRequestedAttachme
   type Attachment } from '../util/attachments.js';
 import { ChatReferences, parseChatRef } from '../util/chatref.js';
 import { fileBlock, inlineFiles, inputGuard, portablePath, readStdin } from '../util/files.js';
-import { appendHistory, estimateCost, exactUsage, readHistory, round, totalUsage, type Usage } from '../util/history.js';
+import { appendHistory, estimateCost, exactUsage, historyTurn, readHistory, round, totalUsage, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 import { readReviewEntry, readReviewThreadTokens, reviewKey, reviewSidecar, saveReviewEntry } from '../util/review-state.js';
 import { assembleReview, bigReviewTokens, bigReviewWarning, guardReviewSize, inlineReview, outside, parseReview, renderReview,
@@ -252,7 +252,8 @@ export async function runRequest(
   const signal = AbortSignal.any([runSignal, lockLost.signal]);
   let release: (() => Promise<void>) | undefined;
   let releaseReview: (() => Promise<void>) | undefined;
-  let sent = false;
+  const sentIds: [string | null, string | null][] = [];
+  let lastMessageRead: { messages: Message[]; sends: number } | undefined;
   let swapped = false;
   let chars = 0;
   let raw: number | null = null;
@@ -485,7 +486,6 @@ export async function runRequest(
     ) => {
       signal.throwIfAborted();
       beforeSend?.();
-      sent = true;
       chars += text.length;
       if (checked) {
         raw = (raw ?? 0) + checked.raw;
@@ -507,6 +507,8 @@ export async function runRequest(
           thread: result.threadId ?? undefined, web: !review && selected.web, files, signal, beforeSend,
         }, options.timeout);
       } finally {
+        // sendChat may set either ID before throwing. Keep one record for the whole send, including HTTP retries.
+        sentIds.push([turnStream.messageId, turnStream.proposedId]);
         reviewProgress?.stopSpinner();
       }
       if (stageLabel) {
@@ -532,7 +534,10 @@ export async function runRequest(
     const readUsageMessages = async () => {
       if (!result.threadId) return [];
       try {
-        return await threads.getMessages(result.threadId, signal);
+        const messages = await threads.getMessages(result.threadId, signal);
+        // Sends are serial. This snapshot supersedes earlier reads only for sends that already happened.
+        lastMessageRead = { messages, sends: sentIds.length };
+        return messages;
       } catch (error) {
         warn('Could not read the exact cost: ' + failure(error).message);
         return [];
@@ -824,7 +829,7 @@ export async function runRequest(
           if (!requestError && stream.accepted) warn('The review did not contain a parseable verdict.');
         }
       }
-      if (sent && result.model && result.effort) {
+      if (sentIds.length && result.model && result.effort) {
         // Publish the same complete verdict kept by a local guard refusal.
         const stateAnswer = guardRefused ? lastCompleteAnswer : lastValidAnswer;
         if (stateKey && result.threadId && stateAnswer) {
@@ -838,12 +843,16 @@ export async function runRequest(
             warn('Could not save the review session.');
           }
         }
+        const turns = sentIds.map((ids, index) => historyTurn(
+          lastMessageRead && index < lastMessageRead.sends ? lastMessageRead.messages : [], ids, redact,
+        ));
         await appendHistory(storage.history, {
           ts: new Date().toISOString(), cmd: review ? 'review' : 'ask', model: result.model, effort: result.effort,
           modelUsed: result.modelUsed, threadId: result.threadId, promptChars: chars, estimatedCombinedPctRaw: raw,
           estimatedTokens: Math.round(estimatedTokens),
           estimatedCombinedPct: result.estimate.combinedPct, cost: result.cost, usage: result.usage, durationSec: result.durationSec,
           finishReason: result.finishReason, swapped, ok: !requestError,
+          sends: turns.length, turns,
           ...(requestError ? { errorCode: requestError.code } : {}),
         });
       }

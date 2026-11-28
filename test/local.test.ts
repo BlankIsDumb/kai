@@ -1,11 +1,12 @@
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import type { Message } from '../src/api/threads.js';
 import { getConfig, loadConfig, preferences, saveConfig, setConfig } from '../src/config.js';
 import { KaiError, type ErrorCode } from '../src/errors.js';
 import { paths, writeAtomic } from '../src/paths.js';
 import { inlineFiles, portablePath, pullPath } from '../src/util/files.js';
-import { estimateCost, modelMultiplier } from '../src/util/history.js';
+import { estimateCost, historyTurn, modelMultiplier } from '../src/util/history.js';
 import { assembleReview, diffPaths, inlineReview, runGit, verdict } from '../src/util/review.js';
 import { takeLock } from '../src/util/lock.js';
 
@@ -145,6 +146,54 @@ test('takes the last ten qualifying samples and prefers stored token estimates',
   expect(modelMultiplier(history, 'm', 10)).toBe(5.5);
   expect(modelMultiplier([sample(2)], 'm', 0)).toBe(2);
   expect(modelMultiplier(tiny, 'm', 1)).toBeUndefined();
+});
+
+test('multiplier training skips multi-send rows but counts legacy rows inside the ten-sample window', () => {
+  const row = (combinedPct: number) => ({
+    cmd: 'review', model: 'm', ok: true, estimatedTokens: 20_000, estimatedCombinedPctRaw: 1,
+    cost: { combinedPct, dailyPct: combinedPct * 7 },
+  });
+  const single = Array.from({ length: 9 }, (_, i) => ({ ...row(i + 2), sends: 1 }));
+  const multi = { ...row(100), sends: 2, usage: null, cost: { combinedPct: 100, dailyPct: 800 } };
+  const history = [row(50), row(1), ...single.flatMap(sample => [multi, sample]), multi];
+  expect(modelMultiplier(history, 'm')).toBe(5.5);
+  expect(modelMultiplier([multi], 'm')).toBeUndefined();
+  expect(estimateCost(400_000, 2, [multi], 'm')).toEqual({ raw: 2, tokens: 100_000, combinedPct: 10, dailyPct: 80 });
+});
+
+test('recorded turns match the proposed ID and treat malformed or missing usage fields as null', () => {
+  const malformed = { modelId: 5, usdMicros: '55', promptTokens: NaN, completionTokens: Infinity, reasoningTokens: 0 };
+  const assistant: Message = {
+    id: 'saved', messageId: 'proposed', role: 'assistant', parts: [], createdAt: 1,
+    metadata: malformed as unknown as Message['metadata'],
+  };
+  const ids = ['unavailable-stream-id', 'proposed'];
+  expect(historyTurn([assistant], ids, text => text)).toEqual({
+    matched: true, messageId: 'proposed', modelId: null, usdMicros: null, promptTokens: null, completionTokens: null,
+    reasoningTokens: 0, noCacheTokens: null, cacheReadTokens: null, secondsSincePreviousAnswer: null,
+  });
+  const metadata = { rawUsage: { aiSdk: { inputTokenDetails: { noCacheTokens: '7', cacheReadTokens: Infinity } } } };
+  expect(historyTurn([{ ...assistant, metadata }], ids, text => text)).toMatchObject({ noCacheTokens: null, cacheReadTokens: null });
+  expect(historyTurn([{ ...assistant, metadata: { rawUsage: { aiSdk: [] } } }], ids, text => text))
+    .toMatchObject({ noCacheTokens: null, cacheReadTokens: null });
+});
+
+test('recorded turn gaps use the nearest prior assistant finish in list order', () => {
+  const saved = (role: Message['role'], id: string, createdAt: number, updatedAt?: number): Message =>
+    ({ id, messageId: id, role, parts: [], createdAt, updatedAt });
+  const older = saved('assistant', 'older', 0, 1_000);
+  const previous = saved('assistant', 'first', 2_000, 2_500.5);
+  const user = saved('user', 'ask', 3_000, 3_010);
+  const system = saved('system', 'summary', 10_000, 10_050);
+  const answer = saved('assistant', 'answer', 5_001);
+  const gap = (messages: Message[]) => historyTurn(messages, ['answer'], text => text).secondsSincePreviousAnswer;
+  expect(gap([previous, answer])).toBe(3);
+  expect(gap([older, previous, system, user, answer])).toBe(3);
+  expect(gap([older, { ...previous, updatedAt: undefined }, answer])).toBeNull();
+  expect(gap([older, { ...previous, updatedAt: Infinity }, answer])).toBeNull();
+  expect(gap([{ ...previous, updatedAt: 5_002 }, answer])).toBeNull();
+  expect(gap([previous, { ...answer, createdAt: NaN }])).toBeNull();
+  expect(gap([user, system, answer])).toBeNull();
 });
 
 test('daily to combined ratio ignores rounded costs below 0.05 percent', () => {

@@ -153,15 +153,65 @@ const workspaceThreadId = '6'.repeat(64);
 const workspaceMessagesId = '7'.repeat(64);
 const wire = (result: unknown) => JSON.stringify(toJSON({ result }).t);
 
-function workspaceKai(home: string, args: string[], script: string) {
+function workspaceKai(home: string, args: string[], script: string, timeout = 4000) {
   const importScript = 'data:text/javascript,' + encodeURIComponent(script);
   const result = spawnSync(process.execPath, ['--import', importScript, resolve('dist/cli.js'), ...args], {
     cwd: home, env: { ...process.env, KAI_HOME: home, KAI_USERNAME: 'fixture', KAI_PASSWORD: 'fixture-password' },
-    encoding: 'utf8', timeout: 4000, windowsHide: true,
+    encoding: 'utf8', timeout, windowsHide: true,
   });
   if (result.error) throw result.error;
   return result;
 }
+
+test('built review --no-auto-files passes disabled to the runner and sends one message', async () => {
+  const home = await tmp();
+  const stamp = Date.now();
+  const session = new SessionStore(join(home, 'session.json'));
+  await session.jar.setCookie('session=synthetic; Secure; Path=/', SITE);
+  session.setToken('header.' + Buffer.from(JSON.stringify({ exp: stamp / 1000 + 10_000 })).toString('base64url') + '.signature');
+  await session.save();
+  await writeFile(join(home, 'brief.md'), 'Fixture brief');
+  await writeFile(join(home, 'change.patch'), 'Fixture patch');
+  const fns = { quota: '1'.repeat(64), estimates: '2'.repeat(64), economy: '3'.repeat(64), messages: '4'.repeat(64) };
+  await writeFile(join(home, 'endpoints.json'), JSON.stringify({
+    bundle: 'index-fixture.js', discoveredAt: stamp, checkedAt: stamp, candidates: [], fns,
+  }));
+  const quota = (used: number) => {
+    const bucket = (usedPercent: number) => ({ usedPercent, remainingPercent: 100 - usedPercent, resetAt: stamp, status: 'available' });
+    return wire({ daily: bucket(used), weekly: bucket(0), combined: bucket(used / 6) });
+  };
+  const events = [
+    { type: 'start', messageId: 'fixture-assistant' }, { type: 'data-threadid', data: fileThread },
+    { type: 'text-delta', id: 'text', delta: '```json\n{"verdict":"PASS","needFiles":["context.txt"]}\n```' },
+    { type: 'finish', finishReason: 'stop' },
+  ].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n';
+  const responses = {
+    ['/_serverFn/' + fns.estimates]: wire({ estimates: { 'gpt-6-1-sol': { weeklyPercent: 1, weeklyPercentPer100kTokens: 2 } } }),
+    ['/_serverFn/' + fns.economy]: await readFile(join('docs', 'fixtures', 'serverfn-economy.json'), 'utf8'),
+    ['/_serverFn/' + fns.messages]: wire([]),
+  };
+  const script = `
+    const responses = ${JSON.stringify(responses)};
+    let chats = 0;
+    globalThis.fetch = async request => {
+      const { pathname } = new URL(request);
+      if (pathname === '/api/chat') {
+        if (++chats !== 1) throw new Error('Unexpected follow-up request');
+        return new Response(${JSON.stringify(events)}, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (pathname === '/_serverFn/${fns.quota}') return new Response(chats ? ${JSON.stringify(quota(6))} : ${JSON.stringify(quota(0))});
+      if (Object.hasOwn(responses, pathname)) return new Response(responses[pathname]);
+      throw new Error('Unexpected request');
+    };
+  `;
+  const review = workspaceKai(home, ['review', '--brief', 'brief.md', '--diff', 'change.patch', '--diff-only',
+    '--inline', '--no-auto-files', '--json'], script, 12_000);
+  expect(review.status, review.stdout + review.stderr).toBe(0);
+  expect(JSON.parse(review.stdout)).toMatchObject({ verdict: 'PASS', review: {
+    requestedFiles: [{ path: 'context.txt', sent: false, reason: 'automatic file requests disabled' }],
+  } });
+  expect(JSON.parse(await readFile(join(home, 'history.jsonl'), 'utf8'))).toMatchObject({ sends: 1 });
+}, 15_000);
 
 test('files and pull parse real CLI arguments, resolve list numbers, and share download behavior in human and JSON modes', async () => {
   const home = await tmp();

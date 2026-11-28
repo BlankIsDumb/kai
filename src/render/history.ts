@@ -23,6 +23,30 @@ function messageCount(count: number) {
   return count === 1 ? 'message' : 'messages';
 }
 
+function summaryInfo(message: Message) {
+  const metadata = readObject(message.metadata);
+  const count = metadata?.compactionSourceMessageCount;
+  const ids = metadata?.compactionSourceMessageIds;
+  const summary = typeof metadata?.compactedThroughMessageId === 'string' ||
+    typeof count === 'number' || Array.isArray(ids);
+  const summarizes = typeof count === 'number' && Number.isInteger(count) && count > 0 ? count
+    : Array.isArray(ids) && ids.every(id => typeof id === 'string') ? ids.length : null;
+  return { summary, summarizes };
+}
+
+function historyWindow(messages: Message[], limit: number | undefined) {
+  let total = 0;
+  let first = messages.length;
+  // Compaction messages can have later timestamps than the answers after them in the list.
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === 'system') continue;
+    total++;
+    if (limit !== undefined && total <= limit) first = i;
+  }
+  return limit === undefined ? { total, shown: total, visible: messages }
+    : { total, shown: Math.min(total, limit), visible: messages.slice(first) };
+}
+
 export function relativeTime(timestamp: number, now = new Date()): string {
   const minutes = Math.floor((now.getTime() - timestamp) / 60_000);
   if (minutes < 1) return 'just now';
@@ -63,6 +87,12 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
   const { bold, dim } = options.style ?? plain;
   const lines: string[] = [];
   for (const message of messages) {
+    if (message.role === 'system') {
+      const { summary, summarizes } = summaryInfo(message);
+      const count = summarizes === null ? '' : summarizes + ' ';
+      lines.push(dim(summary ? '(summary of ' + count + 'earlier messages)' : '(site message)'));
+      continue;
+    }
     const date = new Date(message.createdAt);
     const time = (localDate(date) === localDate(now) ? '' : localDate(date) + ' ') + localClock(date);
     const user = message.role === 'user';
@@ -90,32 +120,37 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
 
 export function renderHistory(thread: Thread, messages: Message[], options: RenderOptions & { limit?: number } = {}) {
   const { bold, dim } = options.style ?? plain;
-  const shown = options.limit === undefined ? messages : messages.slice(-options.limit);
+  const { total, shown, visible } = historyWindow(messages, options.limit);
   const title = oneLine(cleanContent(thread.title, options.redact));
   const id = oneLine(cleanContent(thread.id, options.redact));
-  const lines = [bold(title + ' · ' + id + ' · ' + messages.length + ' ' + messageCount(messages.length) +
+  const lines = [bold(title + ' · ' + id + ' · ' + total + ' ' + messageCount(total) +
     ' · updated ' + relativeTime(thread.updatedAt, options.now))];
-  const hidden = messages.length - shown.length;
+  const hidden = total - shown;
   if (hidden) lines.push(dim('… ' + hidden + ' earlier ' + messageCount(hidden) + ' hidden (use --history or --all)'));
-  return lines.concat(renderMessages(shown, options));
+  return lines.concat(renderMessages(visible, options));
 }
 
 export function historyJson(thread: Thread, messages: Message[], limit?: number, reasoning = false) {
-  const shown = limit === undefined ? messages : messages.slice(-limit);
+  const { total, shown, visible } = historyWindow(messages, limit);
   return {
-    thread, total: messages.length, shown: shown.length,
-    messages: shown.map(message => ({
-      id: message.id, role: message.role, createdAt: new Date(message.createdAt).toISOString(),
-      model: model(message), usd: usd(message),
-      tokens: {
-        prompt: message.metadata?.promptTokens ?? null, completion: message.metadata?.completionTokens ?? null,
-        reasoning: message.metadata?.reasoningTokens ?? null, total: message.metadata?.totalTokens ?? null,
-      },
-      incomplete: message.metadata?.incomplete === true, text: partText(message.parts, 'text'),
-      tools: message.parts.filter(part => part.type.startsWith('tool-')).map(part => ({
-        name: part.type.slice('tool-'.length), input: part.input ?? null, state: part.state ?? null,
-      })),
-      ...(reasoning ? { reasoning: partText(message.parts, 'reasoning') } : {}),
-    })),
+    thread, total, shown,
+    messages: visible.map(message => {
+      const system = message.role === 'system';
+      const metadata = system ? undefined : message.metadata;
+      return {
+        id: message.id, role: message.role, createdAt: new Date(message.createdAt).toISOString(),
+        model: system ? null : model(message), usd: system ? null : usd(message),
+        tokens: {
+          prompt: metadata?.promptTokens ?? null, completion: metadata?.completionTokens ?? null,
+          reasoning: metadata?.reasoningTokens ?? null, total: metadata?.totalTokens ?? null,
+        },
+        incomplete: metadata?.incomplete === true, text: partText(message.parts, 'text'),
+        tools: system ? [] : message.parts.filter(part => part.type.startsWith('tool-')).map(part => ({
+          name: part.type.slice('tool-'.length), input: part.input ?? null, state: part.state ?? null,
+        })),
+        ...(reasoning ? { reasoning: system ? '' : partText(message.parts, 'reasoning') } : {}),
+        ...(system ? summaryInfo(message) : {}),
+      };
+    }),
   };
 }

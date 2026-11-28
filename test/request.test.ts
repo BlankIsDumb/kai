@@ -149,6 +149,12 @@ const signal = () => new AbortController().signal;
 const sse = (...events: unknown[]) => events.map(value =>
   'data: ' + (value === '[DONE]' ? value : JSON.stringify(value)) + '\n\n').join('');
 
+const savedMessages = (messages: Message[]) => Response.json(toJSON({ result: messages }).t);
+const unmatchedTurn = {
+  matched: false, messageId: null, modelId: null, usdMicros: null, promptTokens: null, completionTokens: null,
+  reasoningTokens: null, noCacheTokens: null, cacheReadTokens: null, secondsSincePreviousAnswer: null,
+};
+
 async function reviewRepo(home: string) {
   const repo = join(home, 'repo');
   await mkdir(repo);
@@ -343,6 +349,47 @@ test('ask reads exact usage through the proposed assistant ID without a stream m
   const response = await capture(() => runRequest(shared, ask, ['input'], signal()));
   expect(response.exit).toBe(0);
   expect(response.events[0]).toMatchObject({ ok: true, usage: { usdMicros: 2134 } });
+});
+
+test('ask records the stream-matched turn with cache fields and redacted IDs', async () => {
+  const secret = 'synthetic-ask-turn-secret';
+  const messageId = 'answer-' + secret;
+  const { storage, chats, fetcher } = await setup(sse({ type: 'start', messageId },
+    { type: 'data-threadid', data: fixtureThread }, { type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  vi.stubEnv('KAI_PASSWORD', secret);
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => {
+    if (new URL(String(input)).pathname !== '/_serverFn/' + messagesId) return transport(input, init);
+    const { proposedNewAssistantId } = chats[0] as { proposedNewAssistantId: string };
+    return savedMessages([
+      { id: 'stream', messageId, role: 'assistant', parts: [], createdAt: 1_000,
+        metadata: { modelId: 'model-' + secret, usdMicros: 2100, promptTokens: 9900, completionTokens: 100, reasoningTokens: 25,
+          rawUsage: { aiSdk: { inputTokenDetails: { noCacheTokens: 100, cacheReadTokens: 9800 } } } } },
+      { id: 'proposed', messageId: proposedNewAssistantId, role: 'assistant', parts: [], createdAt: 2_000 },
+    ]);
+  });
+  const result = await capture(() => runRequest(shared, ask, ['input'], signal()));
+  expect(result.exit).toBe(0);
+  expect(result.events[0].usage).toMatchObject({ usdMicros: 2100, modelId: 'model-[redacted]' });
+  expect(result.events[0]).not.toHaveProperty('turns');
+  expect(result.events[0]).not.toHaveProperty('sends');
+  const jsonl = await readFile(storage.history, 'utf8');
+  expect(JSON.parse(jsonl)).toMatchObject({ sends: 1 });
+  expect(JSON.parse(jsonl).turns).toEqual([{
+    matched: true, messageId: 'answer-[redacted]', modelId: 'model-[redacted]', usdMicros: 2100,
+    promptTokens: 9900, completionTokens: 100, reasoningTokens: 25, noCacheTokens: 100, cacheReadTokens: 9800,
+    secondsSincePreviousAnswer: null,
+  }]);
+  expect(jsonl).not.toContain(secret);
+});
+
+test('a throwing send records an unmatched turn without a message read', async () => {
+  const { storage, chats, fetcher } = await setup([new Response(null, { status: 500 })]);
+  const result = await capture(() => runRequest(shared, ask, ['input'], signal()));
+  expect(result.events[0]).toMatchObject({ ok: false, error: { code: 'API_ERROR' } });
+  expect(chats).toHaveLength(1);
+  expect(fetcher.mock.calls.some(([input]) => new URL(String(input)).pathname.endsWith(messagesId))).toBe(false);
+  expect(JSON.parse(await readFile(storage.history, 'utf8'))).toMatchObject({ sends: 1, turns: [unmatchedTurn] });
 });
 
 test('ask --thread keeps one password submission when logout clears the verified session during lock wait', async () => {
@@ -912,6 +959,72 @@ async function trackReviewFiles(repo: string, files: Record<string, string | Uin
   for (const [file, content] of Object.entries(files)) await writeFile(join(repo, file), content);
   await runGit(repo, ['add', '-f', '--', ...Object.keys(files)]);
 }
+
+test.each([true, false])('records all review sends from the last successful read (file round read succeeds: %s)', async succeeds => {
+  const ids = ['stage-answer', 'review-answer', 'files-answer', 'more-files-answer', 'report-answer'];
+  const api = await reviewFixture([
+    reviewAnswer({}, { raw: 'OK', id: ids[0] }),
+    reviewAnswer({ needFiles: ['context.txt'] }, { id: ids[1] }),
+    reviewAnswer({}, { raw: jsonBlock({ needFiles: ['more.txt'] }), id: ids[2] }),
+    reviewAnswer({}, { raw: jsonBlock({ needFiles: ['leftover.txt'] }), id: ids[3] }),
+    reviewAnswer({}, { id: ids[4] }),
+  ]);
+  const include = Array.from({ length: 9 }, (_, i) => `file-${i}.txt`);
+  await Promise.all(include.map(path => writeFile(join(api.repo, path), 'Fixture file')));
+  await trackReviewFiles(api.repo, { 'context.txt': 'Fixture context' });
+  const transport = api.fetcher.getMockImplementation()!;
+  const reads: number[] = [];
+  api.fetcher.mockImplementation(async (input, init) => {
+    if (new URL(String(input)).pathname !== '/_serverFn/' + messagesId) return transport(input, init);
+    const sends = api.chats.length;
+    reads.push(sends);
+    const answer = (id: string, index: number, cost: number): Message => ({
+      id, messageId: id, role: 'assistant', parts: [], createdAt: 1_000 + index * 2_000,
+      updatedAt: 1_500 + index * 2_000, metadata: { usdMicros: cost, promptTokens: 9000 },
+    });
+    if (sends === 1) return savedMessages([answer(ids[0]!, 0, 11)]);
+    if (sends === 3 && succeeds) return savedMessages(ids.slice(0, 3).map((id, index) => answer(id, index, 21 + index)));
+    return new Response(null, { status: 500 });
+  });
+  const result = await api.run({ include }, { lock: false });
+  expect(result.exit).toBe(0);
+  expect(api.chats).toHaveLength(5);
+  expect(api.prompt(4)).toMatch(/leftover\.txt \(extra round limit reached\).*Do not request more files\.$/);
+  expect(reads).toEqual([1, 2, 3, 4, 5]);
+  expect(result.events[0]).toMatchObject({ usage: { usdMicros: succeeds ? 34 : 11 }, cost: { dailyPct: 1.2, combinedPct: 0.2 } });
+  const row = JSON.parse(await readFile(api.storage.history, 'utf8'));
+  expect(row.sends).toBe(row.turns.length);
+  expect(row.sends).toBe(5);
+  expect(row.turns.slice(0, 3)).toMatchObject(succeeds ? [
+    { matched: true, messageId: ids[0], usdMicros: 21, secondsSincePreviousAnswer: null },
+    { matched: true, messageId: ids[1], usdMicros: 22, secondsSincePreviousAnswer: 2 },
+    { matched: true, messageId: ids[2], usdMicros: 23, secondsSincePreviousAnswer: 2 },
+  ] : [{ matched: true, messageId: ids[0], usdMicros: 11 }, unmatchedTurn, unmatchedTurn]);
+  expect(row.turns.slice(3)).toEqual([unmatchedTurn, unmatchedTurn]);
+});
+
+test('a non-staged review still uses the timestamp fallback for usage but not for its recorded turn', async () => {
+  const api = await reviewFixture([reviewAnswer({}, { id: 'stream-review-answer' })]);
+  const transport = api.fetcher.getMockImplementation()!;
+  api.fetcher.mockImplementation(async (input, init) => {
+    if (new URL(String(input)).pathname !== '/_serverFn/' + messagesId) return transport(input, init);
+    const nonAssistant = (role: 'user' | 'system'): Message => ({
+      id: role, messageId: 'stream-review-answer', role, parts: [], createdAt: Date.now(),
+    });
+    return savedMessages([nonAssistant('user'), nonAssistant('system'), {
+      id: 'saved-answer', messageId: 'different-answer-id', role: 'assistant', parts: [], createdAt: Date.now(),
+      metadata: { usdMicros: 123, promptTokens: 9000 },
+    }]);
+  });
+  const result = await api.run({ inline: true });
+  expect(result.exit).toBe(0);
+  expect(api.chats).toHaveLength(1);
+  expect(result.events[0].warnings).not.toContainEqual(expect.stringContaining('Could not read the exact cost'));
+  expect(result.events[0].usage).toMatchObject({ usdMicros: 123 });
+  expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({
+    sends: 1, turns: [unmatchedTurn], usage: { usdMicros: 123 },
+  });
+});
 
 test('a workspace review with exactly ten files sends one message with the original prompt', async () => {
   const { run, repo, chats, uploads, prompt, filesFor } = await reviewFixture([reviewAnswer()]);

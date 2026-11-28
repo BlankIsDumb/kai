@@ -187,6 +187,7 @@ kai list --search physics
 
 Print a chat’s history. Use `--history <n>` for 1–500 recent messages (default 10) or `--all` for the whole chat.
 Use `--full` to show full text and `--reasoning` to include available reasoning.
+When the site has summarized earlier messages of a long chat, the summary appears as one line, and `--json` includes its text.
 
 ```sh
 kai show 2

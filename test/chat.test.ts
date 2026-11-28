@@ -287,6 +287,101 @@ test('select renders show history, maps the last model and feeds assistant token
   await tty.quit();
 });
 
+test('chat --select shows a compacted chat and resumes from its last assistant', async () => {
+  const api = await setup();
+  const saved = (role: Message['role'], id: string, createdAt: number, text: string): Message => ({
+    id, messageId: id, threadId, type: 'chat', role, parts: [{ type: 'text', text }], createdAt, updatedAt: createdAt + 100,
+  });
+  api.messages.splice(0, api.messages.length, saved('user', 'u1', 1_000, 'Earlier prompt'),
+    saved('assistant', 'a1', 2_000, 'Earlier answer'), {
+      ...saved('system', 's1', 6_000, 'Summary placeholder'), metadata: {
+        compactionModelId: 'fixture-model', compactedThroughMessageId: 'a1', compactedThroughCreatedAt: 2_000.5,
+        compactionSourceMessageIds: ['u1', 'a1'], compactionSourceMessageCount: 2,
+      },
+    }, saved('user', 'u2', 4_000, 'Recent prompt'), {
+      ...saved('assistant', 'a2', 5_000, 'Recent answer'),
+      metadata: { modelId: 'google/gemini-3.1-flash-lite', promptTokens: 4000, completionTokens: 20 },
+    });
+  const preflight = vi.spyOn(request, 'preflight');
+  const tty = await api.open({ select: threadId, history: 3 });
+  expect(tty.log.stdout).toContain(' · 4 messages · ');
+  expect(tty.log.stdout).toContain('1 earlier message hidden');
+  expect(tty.log.stdout).toContain('Earlier answer\n(summary of 2 earlier messages)\n');
+  expect(tty.log.stdout).toContain('kai chat · gemini-3.1-flash-lite');
+  expect(tty.log.stdout).not.toMatch(/Earlier prompt|Summary placeholder/);
+  await tty.send('test');
+  expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ chars: 4 + 4 * (4000 + 20) }));
+  await tty.quit();
+});
+
+test('chat /history counts conversational messages and keeps summaries inside the selected window', async () => {
+  const api = await setup();
+  const saved = (role: Message['role'], id: string, createdAt: number, text: string): Message => ({
+    id, messageId: id, threadId, type: 'chat', role, parts: [{ type: 'text', text }], createdAt, updatedAt: createdAt + 100,
+  });
+  api.messages.splice(0, api.messages.length, saved('user', 'u1', 1_000, 'Prompt one'),
+    saved('assistant', 'a1', 2_000, 'Answer one'), {
+      ...saved('system', 's1', 6_000, 'Placeholder summary text'), metadata: {
+        compactionModelId: 'fixture-model', compactedThroughMessageId: 'a1', compactedThroughCreatedAt: 2_000.5,
+        compactionSourceMessageIds: ['u1', 'a1'],
+      },
+    }, saved('user', 'u2', 4_000, 'Prompt two'), saved('assistant', 'a2', 5_000, 'Answer two'));
+  const tty = await api.open({ select: threadId, history: 1 });
+  let from = tty.log.stdout.length;
+  await tty.send('/history 2');
+  expect(tty.log.stdout.slice(from)).toContain('2 earlier messages hidden');
+  expect(tty.log.stdout.slice(from)).not.toContain('(summary of');
+  from = tty.log.stdout.length;
+  await tty.send('/history 3');
+  const history = tty.log.stdout.slice(from);
+  expect(history).toContain(' · 4 messages · ');
+  expect(history).toContain('1 earlier message hidden');
+  expect(history).toContain('Answer one\n(summary of 2 earlier messages)\n');
+  expect(history).toContain('Answer two');
+  expect(history).not.toMatch(/Prompt one|Placeholder summary text/);
+  await tty.quit();
+});
+
+test('chat records one matched turn and redacts saved assistant IDs', async () => {
+  const api = await setup();
+  const secret = 'synthetic-turn-secret';
+  vi.stubEnv('KAI_PASSWORD', secret);
+  const assistant = api.messages[1]!;
+  assistant.messageId = 'answer-' + secret;
+  assistant.metadata = { ...assistant.metadata, modelId: 'model-' + secret,
+    rawUsage: { aiSdk: { inputTokenDetails: { noCacheTokens: 99, cacheReadTokens: 7896 } } } };
+  api.options.events = api.textEvents.replace(api.messageId, assistant.messageId);
+  const tty = await api.open();
+  await tty.send('test');
+  const [row] = await readHistory(api.storage.history);
+  expect(row?.sends).toBe(1);
+  expect(row?.turns).toEqual([{
+    matched: true, messageId: 'answer-[redacted]', modelId: 'model-[redacted]', usdMicros: 2134,
+    promptTokens: 7995, completionTokens: 90, reasoningTokens: 0, noCacheTokens: 99, cacheReadTokens: 7896,
+    secondsSincePreviousAnswer: null,
+  }]);
+  expect(await readFile(api.storage.history, 'utf8')).not.toContain(secret);
+  await tty.quit();
+});
+
+test('a later chat usage lookup leaves the recorded turn as it was at write time', async () => {
+  const api = await setup();
+  let messageReads = 0;
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat') return unfinishedAnswer(api.textEvents, init.signal!);
+    if (url.pathname === '/_serverFn/' + fns.messages) return serverFn(++messageReads === 1 ? [] : api.messages);
+  };
+  const tty = await api.open();
+  await stopAnswer(tty);
+  const history = await readFile(api.storage.history, 'utf8');
+  expect(JSON.parse(history)).toMatchObject({ sends: 1, turns: [{ matched: false }], usage: null });
+  await tty.send('/cost');
+  expect(tty.log.stdout).toContain('This session: 1 message · $0.0021');
+  expect(messageReads).toBe(2);
+  expect(await readFile(api.storage.history, 'utf8')).toBe(history);
+  await tty.quit();
+});
+
 test('select falls back for an unavailable model and honors starting flag and profile precedence', async () => {
   const api = await setup();
   api.messages[1]!.metadata!.modelId = 'provider/removed-model';

@@ -287,7 +287,7 @@ test('select renders show history, maps the last model and feeds assistant token
   await tty.quit();
 });
 
-test('chat --select shows a compacted chat and resumes from its last assistant', async () => {
+test('chat --select shows a compacted chat ending in a system message and resumes from its last assistant', async () => {
   const api = await setup();
   const saved = (role: Message['role'], id: string, createdAt: number, text: string): Message => ({
     id, messageId: id, threadId, type: 'chat', role, parts: [{ type: 'text', text }], createdAt, updatedAt: createdAt + 100,
@@ -301,14 +301,15 @@ test('chat --select shows a compacted chat and resumes from its last assistant',
     }, saved('user', 'u2', 4_000, 'Recent prompt'), {
       ...saved('assistant', 'a2', 5_000, 'Recent answer'),
       metadata: { modelId: 'google/gemini-3.1-flash-lite', promptTokens: 4000, completionTokens: 20 },
-    });
+    }, saved('system', 's2', 7_000, 'Trailing system placeholder'));
   const preflight = vi.spyOn(request, 'preflight');
   const tty = await api.open({ select: threadId, history: 3 });
   expect(tty.log.stdout).toContain(' · 4 messages · ');
   expect(tty.log.stdout).toContain('1 earlier message hidden');
   expect(tty.log.stdout).toContain('Earlier answer\n(summary of 2 earlier messages)\n');
   expect(tty.log.stdout).toContain('kai chat · gemini-3.1-flash-lite');
-  expect(tty.log.stdout).not.toMatch(/Earlier prompt|Summary placeholder/);
+  expect(tty.log.stdout).toContain('Recent answer\n(site message)\n');
+  expect(tty.log.stdout).not.toMatch(/Earlier prompt|Summary placeholder|Trailing system placeholder/);
   await tty.send('test');
   expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ chars: 4 + 4 * (4000 + 20) }));
   await tty.quit();

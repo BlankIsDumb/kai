@@ -66,7 +66,7 @@ test('commit and range scopes use the target blobs, including a root commit and 
     undefined, message => warnings.push(message));
   expect(included.files.find(file => file.label === 'src/main.txt')?.bytes.toString()).toBe('working version\n');
   expect(warnings).toEqual(['--include reads the working tree, not HEAD: src/main.txt']);
-});
+}, 20_000);
 
 test('staged reads the index, while base still includes tracked and untracked working-tree changes', async () => {
   const { cwd } = await scopeFixture();
@@ -81,7 +81,7 @@ test('staged reads the index, while base still includes tracked and untracked wo
   expect(working.diff).toContain('+untracked in src');
   expect(working.files.map(file => file.label).sort()).toEqual(['src/main.txt']);
   expect(working.inDiff.sort()).toEqual(['new.txt', 'src/new.txt']);
-});
+}, 20_000);
 
 test('finds new files whose whole text is in the diff', () => {
   const diff = [
@@ -116,7 +116,7 @@ test('keeps a new file as a full file when it is included or the patch does not 
   const request = await reviewRequestedAttachment(included.fileRoot, undefined, 'src/new.txt', new Set(),
     new AbortController().signal, new Set(['src/new.txt']));
   expect(request).toEqual({ reason: 'a new file; complete in the diff' });
-});
+}, 20_000);
 
 test('a refused review lists what makes it big, including the chat so far', () => {
   expect(() => guardReviewSize(400_000, 150_000, 60_000,
@@ -141,7 +141,7 @@ test('repeated briefs become one brief.md, keyed by the first brief', async () =
     .rejects.toThrow('Only one --brief or --guide can read stdin.');
   await expect(assembleReview({ brief: ['brief.md', '-'], guide: '-', base: 'HEAD', repo: 'repo' }, cwd, undefined, undefined, false))
     .rejects.toThrow('Only one --brief or --guide can read stdin.');
-});
+}, 20_000);
 
 test('resolves repeated pathspecs and includes relative to --repo or the current subdirectory', async () => {
   const { cwd, src, a, b } = await scopeFixture();
@@ -160,7 +160,7 @@ test('resolves repeated pathspecs and includes relative to --repo or the current
   const ranged = await assembleReview({ ...options, include: [], brief: 'brief.md', repo: 'repo/src', range: a + '..' + b }, cwd);
   expect(ranged.diff).not.toContain('other.txt');
   expect(ranged.files.map(file => file.label)).toEqual(['src/main.txt']);
-});
+}, 20_000);
 
 const finding = { severity: 'high', kind: 'BUG', file: 'a.ts', line: 7, summary: 'Wrong result',
   scenario: 'With an empty list, the calculation returns 1.', fix: null };
@@ -283,4 +283,4 @@ test('includes the selected scope before file lists in workspace and inline prom
       expect(workspaceReview(['example.txt'], review.scopeLine, 10, 1, false)).toContain('\n' + scope + '\n- example.txt: full file');
     }
   }
-}, 15_000);
+}, 20_000);

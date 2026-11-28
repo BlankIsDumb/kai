@@ -20,7 +20,7 @@ import { looksSecret, prepareAttachment, readAttachment, reviewRequestedAttachme
   type Attachment } from '../util/attachments.js';
 import { ChatReferences, parseChatRef } from '../util/chatref.js';
 import { fileBlock, inlineFiles, inputGuard, portablePath, readStdin } from '../util/files.js';
-import { appendHistory, estimateCost, exactUsage, historyTurn, readHistory, round, totalUsage, type Usage } from '../util/history.js';
+import { appendHistory, estimateCost, exactUsage, historyTurn, readHistory, round, totalUsage, type Turn, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 import { readReviewEntry, readReviewThreadTokens, reviewKey, reviewSidecar, saveReviewEntry } from '../util/review-state.js';
 import { assembleReview, bigReviewTokens, bigReviewWarning, guardReviewSize, inlineReview, outside, parseReview, renderReview,
@@ -252,8 +252,7 @@ export async function runRequest(
   const signal = AbortSignal.any([runSignal, lockLost.signal]);
   let release: (() => Promise<void>) | undefined;
   let releaseReview: (() => Promise<void>) | undefined;
-  const sentIds: [string | null, string | null][] = [];
-  let lastMessageRead: { messages: Message[]; sends: number } | undefined;
+  const sentMessages: { ids: [string | null, string | null]; match?: Turn }[] = [];
   let swapped = false;
   let chars = 0;
   let raw: number | null = null;
@@ -508,7 +507,7 @@ export async function runRequest(
         }, options.timeout);
       } finally {
         // sendChat may set either ID before throwing. Keep one record for the whole send, including HTTP retries.
-        sentIds.push([turnStream.messageId, turnStream.proposedId]);
+        sentMessages.push({ ids: [turnStream.messageId, turnStream.proposedId] });
         reviewProgress?.stopSpinner();
       }
       if (stageLabel) {
@@ -535,8 +534,11 @@ export async function runRequest(
       if (!result.threadId) return [];
       try {
         const messages = await threads.getMessages(result.threadId, signal);
-        // Sends are serial. This snapshot supersedes earlier reads only for sends that already happened.
-        lastMessageRead = { messages, sends: sentIds.length };
+        // Sends and reads are serial. Only an answer found in this read can replace an earlier match.
+        for (const sent of sentMessages) {
+          const turn = historyTurn(messages, sent.ids, text => text);
+          if (turn.matched) sent.match = turn;
+        }
         return messages;
       } catch (error) {
         warn('Could not read the exact cost: ' + failure(error).message);
@@ -829,7 +831,7 @@ export async function runRequest(
           if (!requestError && stream.accepted) warn('The review did not contain a parseable verdict.');
         }
       }
-      if (sentIds.length && result.model && result.effort) {
+      if (sentMessages.length && result.model && result.effort) {
         // Publish the same complete verdict kept by a local guard refusal.
         const stateAnswer = guardRefused ? lastCompleteAnswer : lastValidAnswer;
         if (stateKey && result.threadId && stateAnswer) {
@@ -843,11 +845,13 @@ export async function runRequest(
             warn('Could not save the review session.');
           }
         }
-        const turns = sentIds.map((ids, index) => historyTurn(
-          lastMessageRead && index < lastMessageRead.sends ? lastMessageRead.messages : [], ids, redact,
-        ));
+        // Later requests can discover new secrets, so redact the retained IDs just before writing.
+        const turns = sentMessages.map(({ match }) => match ? {
+          ...match, messageId: match.messageId === null ? null : redact(match.messageId),
+          modelId: match.modelId === null ? null : redact(match.modelId),
+        } : historyTurn([], [], redact));
         await appendHistory(storage.history, {
-          ts: new Date().toISOString(), cmd: review ? 'review' : 'ask', model: result.model, effort: result.effort,
+          ts: new Date().toISOString(), cmd: review ? 'review' : 'ask', model: redact(result.model), effort: result.effort,
           modelUsed: result.modelUsed, threadId: result.threadId, promptChars: chars, estimatedCombinedPctRaw: raw,
           estimatedTokens: Math.round(estimatedTokens),
           estimatedCombinedPct: result.estimate.combinedPct, cost: result.cost, usage: result.usage, durationSec: result.durationSec,

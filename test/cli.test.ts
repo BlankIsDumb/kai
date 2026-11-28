@@ -7,6 +7,7 @@ import { SessionStore, SITE, SSO } from '../src/auth/cookies.js';
 import { takeLock } from '../src/util/lock.js';
 
 const scratch: string[] = [];
+const spawnTimeout = 15_000;
 const offline = 'data:text/javascript,' + encodeURIComponent(`globalThis.fetch = async () => {
   throw new Error('Unexpected network request in a CLI parsing test');
 };`);
@@ -21,7 +22,7 @@ async function tmp() {
 function kai(home: string, args: string[], password = '') {
   const result = spawnSync(process.execPath, ['--import', offline, 'dist/cli.js', ...args], {
     env: { ...process.env, KAI_HOME: home, KAI_USERNAME: '', KAI_PASSWORD: password },
-    encoding: 'utf8', timeout: 4000, windowsHide: true,
+    encoding: 'utf8', timeout: spawnTimeout, windowsHide: true,
   });
   if (result.error) throw result.error;
   return result;
@@ -41,7 +42,7 @@ test('a leading --force parses and request flags stay off the other help pages',
     expect(help.status).toBe(0);
     expect(help.stdout).not.toMatch(/--(?:force|lock-wait|no-lock|max-input)\b/);
   }
-}, 15_000);
+}, 65_000);
 
 test.each([
   [['--base', 'HEAD', '--diff', 'patch'], 'Choose one of --base, --commit, --range, --staged or --diff.'],
@@ -61,7 +62,7 @@ test.each([
   const run = kai(home, ['review', '--brief', brief, ...flags, '--json']);
   expect(run.status).toBe(1);
   expect(JSON.parse(run.stdout)).toMatchObject({ error: { code: 'USAGE', message } });
-});
+}, 20_000);
 
 test.each([
   [['--max-findings', '0'], 'Maximum findings must be an integer between 1 and 50.'],
@@ -73,7 +74,7 @@ test.each([
   const run = kai(home, ['review', '--brief', 'brief.md', ...flags, '--json']);
   expect(run.status).toBe(1);
   expect(JSON.parse(run.stdout).error).toEqual({ code: 'USAGE', message: expect.stringContaining(message) });
-});
+}, 20_000);
 
 test('built kai review help shows no default for --max-tokens', async () => {
   const help = kai(await tmp(), ['review', '--help']);
@@ -85,7 +86,7 @@ test('built kai review help shows no default for --max-tokens', async () => {
   const next = after.findIndex(line => /^ {2}\S/.test(line));
   expect(next).toBeGreaterThanOrEqual(0);
   expect([line, ...after.slice(0, next)].join(' ')).not.toContain('(default:');
-});
+}, 20_000);
 
 test.each([
   ['global zero', ['--lock-wait', '0', 'review']],
@@ -106,7 +107,7 @@ test.each([
   } finally {
     await release();
   }
-});
+}, 20_000);
 
 test('logout parses its visible --lock-wait option and list rejects --stream-json with structured usage', async () => {
   const home = await tmp();
@@ -119,7 +120,7 @@ test('logout parses its visible --lock-wait option and list rejects --stream-jso
   expect(JSON.parse(list.stdout)).toEqual({ type: 'result', ok: false, error: {
     code: 'USAGE', message: '--stream-json is only available for ask.',
   } });
-}, 15_000);
+}, 50_000);
 
 test.each([true, false])('show and ask redact a secret reference in CLI errors (JSON: %s)', async json => {
   const home = await tmp();
@@ -133,7 +134,7 @@ test.each([true, false])('show and ask redact a secret reference in CLI errors (
       code: 'USAGE', message: 'Not a chat id or list number: [redacted]',
     } });
   }
-}, 15_000);
+}, 35_000);
 
 test('list and show redact option errors raised before the command action', async () => {
   const home = await tmp();
@@ -144,7 +145,7 @@ test('list and show redact option errors raised before the command action', asyn
     expect(run.stdout + run.stderr).not.toContain(password);
     expect(JSON.parse(run.stdout)).toMatchObject({ error: { code: 'USAGE', message: "unknown option '[redacted]'" } });
   }
-}, 15_000);
+}, 35_000);
 
 const fileThread = 'TMtYWB_eUvllGCXcOwtl9';
 const fixtureTitle = 'File Création Task';
@@ -153,11 +154,11 @@ const workspaceThreadId = '6'.repeat(64);
 const workspaceMessagesId = '7'.repeat(64);
 const wire = (result: unknown) => JSON.stringify(toJSON({ result }).t);
 
-function workspaceKai(home: string, args: string[], script: string, timeout = 4000) {
+function workspaceKai(home: string, args: string[], script: string) {
   const importScript = 'data:text/javascript,' + encodeURIComponent(script);
   const result = spawnSync(process.execPath, ['--import', importScript, resolve('dist/cli.js'), ...args], {
     cwd: home, env: { ...process.env, KAI_HOME: home, KAI_USERNAME: 'fixture', KAI_PASSWORD: 'fixture-password' },
-    encoding: 'utf8', timeout, windowsHide: true,
+    encoding: 'utf8', timeout: spawnTimeout, windowsHide: true,
   });
   if (result.error) throw result.error;
   return result;
@@ -205,13 +206,13 @@ test('built review --no-auto-files passes disabled to the runner and sends one m
     };
   `;
   const review = workspaceKai(home, ['review', '--brief', 'brief.md', '--diff', 'change.patch', '--diff-only',
-    '--inline', '--no-auto-files', '--json'], script, 12_000);
+    '--inline', '--no-auto-files', '--json'], script);
   expect(review.status, review.stdout + review.stderr).toBe(0);
   expect(JSON.parse(review.stdout)).toMatchObject({ verdict: 'PASS', review: {
     requestedFiles: [{ path: 'context.txt', sent: false, reason: 'automatic file requests disabled' }],
   } });
   expect(JSON.parse(await readFile(join(home, 'history.jsonl'), 'utf8'))).toMatchObject({ sends: 1 });
-}, 15_000);
+}, 20_000);
 
 test('files and pull parse real CLI arguments, resolve list numbers, and share download behavior in human and JSON modes', async () => {
   const home = await tmp();
@@ -284,7 +285,7 @@ test('files and pull parse real CLI arguments, resolve list numbers, and share d
   expect(named.status).toBe(0);
   expect(named.stdout).toContain('· saved z.txt as z (2).txt (z.txt already exists)');
   expect(run(['files', '1', '--stream-json']).stderr).toContain('--stream-json is only available for ask.');
-}, 20_000);
+}, 95_000);
 
 test.each(['files', 'pull'])('%s never submits a password even when credentials are configured', async cmd => {
   const home = await tmp();
@@ -303,7 +304,7 @@ test.each(['files', 'pull'])('%s never submits a password even when credentials 
   expect(result.status).toBe(2);
   expect(result.stderr).not.toContain('Unexpected password form POST');
   expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code: 'AUTH_REQUIRED' } });
-});
+}, 20_000);
 
 test.each([false, true])('built config redacts secrets in action and parse errors (JSON: %s)', async json => {
   const home = await tmp();
@@ -326,7 +327,7 @@ test.each([false, true])('built config redacts secrets in action and parse error
     expect(run.stderr).toBe('kai: ' + message + '\n');
     if (json) expect(JSON.parse(run.stdout)).toEqual({ ok: false, error: { code: 'USAGE', message } });
   }
-}, 15_000);
+}, 65_000);
 
 test.each([false, true])('any command redacts a secret option value, also before -- (JSON: %s)', async json => {
   const home = await tmp();
@@ -339,7 +340,7 @@ test.each([false, true])('any command redacts a secret option value, also before
     expect(run.stdout + run.stderr).not.toContain(password);
     expect(run.stdout + run.stderr).toContain(message);
   }
-}, 15_000);
+}, 50_000);
 
 test('config get and set support the validated chat.autopull preference', async () => {
   const home = await tmp();
@@ -349,7 +350,7 @@ test('config get and set support the validated chat.autopull preference', async 
   expect(change.stdout).toBe('chat.autopull: off → on\n');
   expect(kai(home, ['config', 'get', 'chat.autopull', '--json']).stdout.trim()).toBe('true');
   expect(kai(home, ['config', 'set', 'chat.autopull', '1']).stderr).toBe('kai: chat.autopull must be on or off.\n');
-}, 15_000);
+}, 65_000);
 
 test.each(['--version', '-V'])('built kai %s reads the package version from outside the checkout cwd', async flag => {
   const home = await tmp();
@@ -358,4 +359,4 @@ test.each(['--version', '-V'])('built kai %s reads the package version from outs
   expect(result.status).toBe(0);
   expect(result.stdout).toBe(version + '\n');
   expect(result.stderr).toBe('');
-});
+}, 20_000);

@@ -294,6 +294,28 @@ Function ids are as of 2026-11-23, and these server functions **take arguments**
   | Opus 5.5 high review (36k in, 25 600 out, capped) | 693 064 | +69% | +11.5% |
 - A tiny prompt still costs about 8k input tokens: the site's system prompt plus tool definitions.
 - The Opus output stopped at exactly **25 600 completion tokens**, apparently a server-side cap.
+- **Cache split and prices (measured 2026-11-28 on GPT 6.1 Sol).** `rawUsage.aiSdk.inputTokenDetails` has
+  `noCacheTokens` and `cacheReadTokens`; `outputTokenDetails` has `textTokens` and `reasoningTokens`. Present on every
+  Sol message read so far. Sol's prices, which reproduce all 10 Sol messages checked to within 1 µ$:
+  - input $2.00 per million uncached tokens;
+  - cached input $0.10 per million;
+  - output $10.00 per million (reasoning included).
+
+  Example: a file-round message with 15,189 uncached, 123,264 cached and 8,856 output tokens cost 131,264 µ$. A
+  follow-up seconds later read about 114–123k tokens from cache. A message 3 hours later read only 2,304, so that
+  cache had expired.
+- **Compaction (seen 2026-11-27).** The site can replace earlier messages of a long chat with a summary.
+  - **What it looks like:** a message with `role: "system"`, whose `metadata` holds `compactionModelId`
+    (`google/gemini-3.8-flash`), `compactedThroughMessageId`, `compactedThroughCreatedAt`, `compactionSourceMessageIds`
+    and `compactionSourceMessageCount`. Its text is the summary.
+  - **The case:** a review chat of about 138k tokens was compacted about 4 minutes after its second answer.
+    The second answer itself had the full context: 128,122 prompt tokens, 114,304 of them cached.
+  - **The trigger isn't plain size:** a 147k chat wasn't compacted.
+  - **Effects:**
+    - Later turns see the summary instead of the original messages.
+    - kai's message validator (`isMessage` in `src/api/threads.ts`) accepts only `user` and `assistant`, so
+      `kai show` and every message lookup fail on a compacted chat with `SITE_CHANGED: Unexpected result for
+      messages.`
 
 Fixtures: `fixtures/serverfn-thread-search.json` (query "Beat", 2 hits), `fixtures/serverfn-thread-list.json` (one page, 4 items) and `fixtures/serverfn-thread-messages-tools.json`
 (a user prompt plus an assistant reply with two `write_file` calls, a `present_files` call and text).

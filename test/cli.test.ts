@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { toJSON } from 'seroval';
 import { afterEach, expect, test } from 'vitest';
 import { SessionStore, SITE, SSO } from '../src/auth/cookies.js';
+import { runGit } from '../src/util/review.js';
 import { takeLock } from '../src/util/lock.js';
 
 const scratch: string[] = [];
@@ -49,7 +50,6 @@ test.each([
   [['--commit', 'HEAD', '--staged'], 'Choose one of --base, --commit, --range, --staged or --diff.'],
   [['--path', 'src/', '--diff', 'patch'], '--path needs a git mode (--base, --commit, --range or --staged).'],
   [['--guide', '-', '--brief', '-'], 'Only one --brief or --guide can read stdin.'],
-  [['--fresh', '--thread', '1'], 'Choose either --fresh or --thread.'],
   [['--range', 'HEAD'], 'Invalid --range; use <a>..<b>.'],
   [['--range', 'HEAD...HEAD'], 'Invalid --range; use <a>..<b>.'],
   [['--range', 'missing-review-test-ref..HEAD'], 'Invalid --range; use <a>..<b>.'],
@@ -67,8 +67,6 @@ test.each([
 test.each([
   [['--max-findings', '0'], 'Maximum findings must be an integer between 1 and 50.'],
   [['--max-findings', '1.5'], 'Maximum findings must be an integer between 1 and 50.'],
-  [['--max-tokens', '999'], 'Maximum tokens must be an integer between 1000 and 2000000.'],
-  [['--max-tokens', '2000001'], 'Maximum tokens must be an integer between 1000 and 2000000.'],
 ] as const)('review bounds its numeric options (%j)', async (flags, message) => {
   const home = await tmp();
   const run = kai(home, ['review', '--brief', 'brief.md', ...flags, '--json']);
@@ -76,17 +74,26 @@ test.each([
   expect(JSON.parse(run.stdout).error).toEqual({ code: 'USAGE', message: expect.stringContaining(message) });
 }, 20_000);
 
-test('built kai review help shows no default for --max-tokens', async () => {
-  const help = kai(await tmp(), ['review', '--help']);
-  expect(help.status).toBe(0);
-  const lines = help.stdout.split('\n');
-  const option = lines.findIndex(line => line.startsWith('  --max-tokens <n>'));
-  expect(option).toBeGreaterThan(-1);
-  const [line, ...after] = lines.slice(option);
-  const next = after.findIndex(line => /^ {2}\S/.test(line));
-  expect(next).toBeGreaterThanOrEqual(0);
-  expect([line, ...after.slice(0, next)].join(' ')).not.toContain('(default:');
+const fixturePatch = '--- a/changed.txt\n+++ b/changed.txt\n@@ -1 +1 @@\n-before\n+after\n';
+
+test.each(['--inline', '--thread', '--fresh', '--max-tokens'])('review gives a Commander error for removed flag %s', async flag => {
+  const home = await tmp();
+  const run = kai(home, ['review', '--brief', 'brief.md', flag, '--json']);
+  expect(run.status).toBe(1);
+  expect(JSON.parse(run.stdout).error).toEqual({ code: 'USAGE', message: expect.stringContaining("unknown option '" + flag + "'") });
 }, 20_000);
+
+test('built kai review help shows an optional --max-input and ask still parses --inline and --thread', async () => {
+  const home = await tmp();
+  const help = kai(home, ['review', '--help']);
+  expect(help.status).toBe(0);
+  expect(help.stdout).not.toMatch(/--(?:inline|thread|fresh|max-tokens)\b/);
+  expect(help.stdout.split('\n').find(line => line.includes('--max-input'))).toMatch(/maximum assembled prompt size\s*$/);
+  const inline = kai(home, ['ask', '--inline', '--max-input', '1', 'prompt', '--json']);
+  expect(JSON.parse(inline.stdout).error).toEqual({ code: 'USAGE', message: 'Input has 6 characters (limit 1).' });
+  const thread = kai(home, ['ask', '--thread', 'bad chat', 'prompt', '--json']);
+  expect(JSON.parse(thread.stdout).error).toEqual({ code: 'USAGE', message: 'Not a chat id or list number: bad chat' });
+}, 50_000);
 
 test.each([
   ['global zero', ['--lock-wait', '0', 'review']],
@@ -96,10 +103,10 @@ test.each([
   const brief = join(home, 'brief.md');
   const diff = join(home, 'diff.patch');
   await writeFile(brief, 'Fixture brief\n');
-  await writeFile(diff, 'Fixture diff\n');
+  await writeFile(diff, fixturePatch);
   const release = await takeLock(join(home, 'kai.lock'), 0, new AbortController().signal, error => { throw error; });
   try {
-    const run = kai(home, [...args, '--brief', brief, '--diff', diff, '--diff-only', '--inline', '--json']);
+    const run = kai(home, [...args, '--brief', brief, '--diff', diff, '--diff-only', '--json']);
     expect(run.status).toBe(1);
     expect(JSON.parse(run.stdout)).toMatchObject({ error: {
       code: 'USAGE', message: 'Another kai request holds the lock. Increase --lock-wait to queue.',
@@ -164,7 +171,8 @@ function workspaceKai(home: string, args: string[], script: string) {
   return result;
 }
 
-test('built review --no-auto-files passes disabled to the runner and sends one message', async () => {
+test.each(['none', 'updated', 'kept-first'] as const)('built review records its sends and persists a %s fileRound', async fileRound => {
+  const disabled = fileRound === 'none';
   const home = await tmp();
   const stamp = Date.now();
   const session = new SessionStore(join(home, 'session.json'));
@@ -172,7 +180,11 @@ test('built review --no-auto-files passes disabled to the runner and sends one m
   session.setToken('header.' + Buffer.from(JSON.stringify({ exp: stamp / 1000 + 10_000 })).toString('base64url') + '.signature');
   await session.save();
   await writeFile(join(home, 'brief.md'), 'Fixture brief');
-  await writeFile(join(home, 'change.patch'), 'Fixture patch');
+  await writeFile(join(home, 'change.patch'), fixturePatch);
+  await runGit(home, ['init', '-q']);
+  await writeFile(join(home, 'context.txt'), 'Tracked context');
+  await runGit(home, ['add', 'context.txt']);
+
   const fns = { quota: '1'.repeat(64), estimates: '2'.repeat(64), economy: '3'.repeat(64), messages: '4'.repeat(64) };
   await writeFile(join(home, 'endpoints.json'), JSON.stringify({
     bundle: 'index-fixture.js', discoveredAt: stamp, checkedAt: stamp, candidates: [], fns,
@@ -181,37 +193,56 @@ test('built review --no-auto-files passes disabled to the runner and sends one m
     const bucket = (usedPercent: number) => ({ usedPercent, remainingPercent: 100 - usedPercent, resetAt: stamp, status: 'available' });
     return wire({ daily: bucket(used), weekly: bucket(0), combined: bucket(used / 6) });
   };
-  const events = [
-    { type: 'start', messageId: 'fixture-assistant' }, { type: 'data-threadid', data: fileThread },
-    { type: 'text-delta', id: 'text', delta: '```json\n{"verdict":"PASS","needFiles":["context.txt"]}\n```' },
+  const events = ['first', 'round'].map((id, index) => [
+    { type: 'start', messageId: id }, { type: 'data-threadid', data: fileThread },
+    { type: 'text-delta', id: 'text', delta: index === 0
+      ? '~~~json\n{"verdict":"PASS","needFiles":["context.txt"]}\n~~~' : '~~~json\n{"verdict":"PASS","nits":["updated"]}\n~~~' },
     { type: 'finish', finishReason: 'stop' },
-  ].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n';
+  ].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n');
+  const message = (id: string, role: 'user' | 'assistant', createdAt: number, modelId = 'gpt-6-1-sol') => ({
+    id, messageId: id, role, createdAt, parts: [], metadata: { modelId, usdMicros: 5 },
+  });
+  const firstMessages = [message('user', 'user', stamp), message('first', 'assistant', stamp + 1)];
+  const round = message('round', 'assistant', stamp + 2, fileRound === 'kept-first' ? 'different-model' : undefined);
+  const messages = [wire(firstMessages), wire([...firstMessages, round])];
   const responses = {
     ['/_serverFn/' + fns.estimates]: wire({ estimates: { 'gpt-6-1-sol': { weeklyPercent: 1, weeklyPercentPer100kTokens: 2 } } }),
     ['/_serverFn/' + fns.economy]: await readFile(join('docs', 'fixtures', 'serverfn-economy.json'), 'utf8'),
-    ['/_serverFn/' + fns.messages]: wire([]),
   };
   const script = `
     const responses = ${JSON.stringify(responses)};
+    const streams = ${JSON.stringify(events)};
+    const messages = ${JSON.stringify(messages)};
     let chats = 0;
-    globalThis.fetch = async request => {
+    globalThis.fetch = async (request, init) => {
       const { pathname } = new URL(request);
       if (pathname === '/api/chat') {
-        if (++chats !== 1) throw new Error('Unexpected follow-up request');
-        return new Response(${JSON.stringify(events)}, { headers: { 'content-type': 'text/event-stream' } });
+        if (++chats > ${disabled ? 1 : 2}) throw new Error('Unexpected follow-up request');
+        const body = JSON.parse(init.body);
+        if (chats === 1 && body.id !== undefined) throw new Error('Expected a new chat');
+        if (chats === 2 && (body.id !== '${fileThread}' || !body.message.parts[0].text.includes('Tracked context'))) {
+          throw new Error('Expected the file round in the same chat');
+        }
+        return new Response(streams[chats - 1], { headers: { 'content-type': 'text/event-stream' } });
       }
       if (pathname === '/_serverFn/${fns.quota}') return new Response(chats ? ${JSON.stringify(quota(6))} : ${JSON.stringify(quota(0))});
+      if (pathname === '/_serverFn/${fns.messages}') return new Response(messages[chats - 1]);
       if (Object.hasOwn(responses, pathname)) return new Response(responses[pathname]);
       throw new Error('Unexpected request');
     };
   `;
   const review = workspaceKai(home, ['review', '--brief', 'brief.md', '--diff', 'change.patch', '--diff-only',
-    '--inline', '--no-auto-files', '--json'], script);
+    ...(disabled ? ['--no-auto-files'] : []), '--json', '--out', 'review.md'], script);
   expect(review.status, review.stdout + review.stderr).toBe(0);
-  expect(JSON.parse(review.stdout)).toMatchObject({ verdict: 'PASS', review: {
-    requestedFiles: [{ path: 'context.txt', sent: false, reason: 'automatic file requests disabled' }],
+  const nits = fileRound === 'updated' ? ['updated'] : [];
+  expect(JSON.parse(review.stdout)).toMatchObject({ verdict: 'PASS', outFiles: ['review.json', 'review.md'], review: {
+    fileRound, nits,
+    requestedFiles: [{ path: 'context.txt', sent: !disabled, reason: disabled ? 'automatic file requests disabled' : null }],
   } });
-  expect(JSON.parse(await readFile(join(home, 'history.jsonl'), 'utf8'))).toMatchObject({ sends: 1 });
+  expect(JSON.parse(await readFile(join(home, 'review.json'), 'utf8'))).toMatchObject({ fileRound, verdict: 'PASS', nits });
+  expect(JSON.parse(await readFile(join(home, 'history.jsonl'), 'utf8'))).toMatchObject({ sends: disabled ? 1 : 2,
+    turns: (disabled ? ['first'] : ['first', 'round']).map(messageId => ({ matched: true, messageId })),
+  });
 }, 20_000);
 
 test('files and pull parse real CLI arguments, resolve list numbers, and share download behavior in human and JSON modes', async () => {

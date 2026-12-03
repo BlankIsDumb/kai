@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
-import { assembleReview, guardReviewSize, inlineReview, newFilesInDiff, parseReview, renderReview, runGit, workspaceReview }
+import { assembleReview, bigReviewWarning, inlineReview, newFilesInDiff, parseReview, renderReview, runGit }
   from '../src/util/review.js';
 import { reviewRequestedAttachment } from '../src/util/attachments.js';
 
@@ -32,7 +32,7 @@ async function scopeFixture() {
   await runGit(repo, ['add', '--', '.']);
   await commit(repo, 'root');
   const a = (await runGit(repo, ['rev-parse', 'HEAD'])).trim();
-  const committed = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+  const committed = 'café\n';
   await writeFile(file, committed);
   await writeFile(other, 'second other\n');
   await runGit(repo, ['add', '--', '.']);
@@ -46,7 +46,7 @@ async function scopeFixture() {
   return { cwd, repo, src, a, b, committed };
 }
 
-test('commit and range scopes use the target blobs, including a root commit and original bytes', async () => {
+test('commit and range scopes use UTF-8 target blobs, including a root commit', async () => {
   const { cwd, a, b, committed } = await scopeFixture();
   const options = { brief: 'brief.md', base: 'HEAD', repo: 'repo' };
   const root = await assembleReview({ ...options, commit: a }, cwd);
@@ -57,14 +57,14 @@ test('commit and range scopes use the target blobs, including a root commit and 
   for (const selection of [{ commit: b }, { range: 'HEAD^..HEAD' }]) {
     const result = await assembleReview({ ...options, ...selection }, cwd);
     expect(result.diff).toContain('-root version');
-    expect(result.diff).toContain('+caf');
+    expect(result.diff).toContain('+café');
     expect(result.diff).not.toMatch(/staged|working|untracked/);
-    expect(result.files.find(file => file.label === 'src/main.txt')?.bytes).toEqual(committed);
+    expect(result.files.find(file => file.label === 'src/main.txt')?.text).toBe(committed);
   }
   const warnings: string[] = [];
   const included = await assembleReview({ ...options, range: 'HEAD^..HEAD', include: ['src/main.txt'] }, cwd,
     undefined, message => warnings.push(message));
-  expect(included.files.find(file => file.label === 'src/main.txt')?.bytes.toString()).toBe('working version\n');
+  expect(included.files.find(file => file.label === 'src/main.txt')?.text).toBe('working version\n');
   expect(warnings).toEqual(['--include reads the working tree, not HEAD: src/main.txt']);
 }, 20_000);
 
@@ -74,7 +74,7 @@ test('staged reads the index, while base still includes tracked and untracked wo
   const staged = await assembleReview({ ...options, staged: true, path: ['src/'] }, cwd);
   expect(staged.diff).toContain('+staged version');
   expect(staged.diff).not.toMatch(/working|untracked/);
-  expect(staged.files.map(file => [file.label, file.bytes.toString()])).toEqual([['src/main.txt', 'staged version\n']]);
+  expect(staged.files.map(file => [file.label, file.text])).toEqual([['src/main.txt', 'staged version\n']]);
   const working = await assembleReview(options, cwd);
   expect(working.diff).toContain('+working version');
   expect(working.diff).toContain('+untracked at root');
@@ -95,7 +95,10 @@ test('finds new files whose whole text is in the diff', () => {
     'diff --git a/image.png b/image.png', 'new file mode 100644', 'Binary files /dev/null and b/image.png differ',
     'diff --git a/gone.txt b/gone.txt', 'deleted file mode 100644', '--- a/gone.txt', '+++ /dev/null', '@@ -1 +0,0 @@', '-gone',
   ].join('\n') + '\n';
-  expect([...newFilesInDiff(diff)]).toEqual([['added.txt', 2], ['no-newline.txt', 1]]);
+  expect([...newFilesInDiff(diff)]).toEqual([
+    ['added.txt', { lines: ['one', 'diff --git looks like a header but is content'], endsWithNewline: true }],
+    ['no-newline.txt', { lines: ['last'], endsWithNewline: false }],
+  ]);
 });
 
 test('keeps a new file as a full file when it is included or the patch does not hold all of it', async () => {
@@ -110,31 +113,27 @@ test('keeps a new file as a full file when it is included or the patch does not 
   const partial = await assembleReview({ brief: 'brief.md', base: 'HEAD', repo: 'repo', diff: 'partial.diff' }, cwd);
   expect(partial.files.map(file => file.label)).toEqual(['src/partial.txt']);
   expect(partial.inDiff).toEqual([]);
-  expect(workspaceReview([], 'Scope: x.', 10, 1, false, undefined, 0, ['src/new.txt']))
-    .toContain('\nNew files, complete in changes.diff.txt and not repeated as full files: src/new.txt. ');
   // A reviewer request for such a file is answered with where it already is.
   const request = await reviewRequestedAttachment(included.fileRoot, undefined, 'src/new.txt', new Set(),
     new AbortController().signal, new Set(['src/new.txt']));
   expect(request).toEqual({ reason: 'a new file; complete in the diff' });
 }, 20_000);
 
-test('a refused review lists what makes it big, including the chat so far', () => {
-  expect(() => guardReviewSize(400_000, 150_000, 60_000,
-    [['diff (with 2 new files)', 160_000], ['5 full files', 200_000], ['brief and guide', 40_000], ['previous review', 0]]))
-    .toThrow('This review would send about 168k tokens (limit 150k): diff (with 2 new files) 40k, 5 full files 50k, ' +
-      'brief and guide 10k, chat so far 60k, fixed overhead 8k. Raise or drop --max-tokens to send it.');
-  expect(guardReviewSize(4000, 150_000)).toBe(9000);
+test('lists the big-review breakdown at the estimated 150k threshold', () => {
+  expect(bigReviewWarning([['diff', 567_999]])).toBeUndefined();
+  expect(bigReviewWarning([['diff (with 2 new files)', 368_000], ['5 full files', 160_000], ['brief and guide', 40_000]]))
+    .toBe('warning: big review: about 150k tokens (diff (with 2 new files) 92k, 5 full files 40k, brief and guide 10k, fixed overhead 8k).');
 });
 
-test('repeated briefs become one brief.md, keyed by the first brief', async () => {
+test('repeated briefs combine in their original order', async () => {
   const { cwd } = await scopeFixture();
   await writeFile(join(cwd, 'fixes.md'), 'fix R1');
   const one = await assembleReview({ brief: ['brief.md'], base: 'HEAD', repo: 'repo' }, cwd);
-  expect(one.brief.bytes.toString()).toBe('requirements');
-  expect(one.brief.sources).toEqual([one.brief.source]);
+  expect(one.brief.text).toBe('requirements');
+  expect(one.brief.sources).toHaveLength(1);
   const two = await assembleReview({ brief: ['brief.md', 'fixes.md'], base: 'HEAD', repo: 'repo' }, cwd);
-  expect(two.brief.bytes.toString()).toBe('requirements\n\n---\n\n# Brief 2 of 2: fixes.md (it amends the briefs above)\n\nfix R1');
-  expect(two.brief.source).toBe(one.brief.source);
+  expect(two.brief.text).toBe('requirements\n\n---\n\n# Brief 2 of 2: fixes.md (it amends the briefs above)\n\nfix R1');
+  expect(two.brief.sources[0]).toBe(one.brief.sources[0]);
   expect(two.brief.sources).toHaveLength(2);
   expect(two.brief.sources[1]).toMatch(/fixes\.md$/);
   await expect(assembleReview({ brief: ['-', '-'], base: 'HEAD', repo: 'repo' }, cwd, undefined, undefined, false))
@@ -150,11 +149,11 @@ test('resolves repeated pathspecs and includes relative to --repo or the current
   const explicit = await assembleReview({ ...options, brief: 'brief.md', repo: 'repo/src' }, cwd);
   const implicit = await assembleReview({ ...options, brief: '../../brief.md' }, src);
   for (const result of [explicit, implicit]) {
-    expect(result.brief.bytes.toString()).toBe('requirements');
+    expect(result.brief.text).toBe('requirements');
     expect(result.diff).toContain('+++ b/src/main.txt');
     expect(result.diff).toContain('+++ b/src/new.txt');
     expect(result.diff).not.toMatch(/untracked at root|other\.txt|context\.txt/);
-    expect(result.files.map(file => file.label)).toEqual(['src/main.txt', 'src/context.txt']);
+    expect(result.files.map(file => file.label)).toEqual(['src/main.txt', 'context.txt']);
     expect(result.inDiff).toEqual(['src/new.txt']);
   }
   const ranged = await assembleReview({ ...options, include: [], brief: 'brief.md', repo: 'repo/src', range: a + '..' + b }, cwd);
@@ -264,9 +263,9 @@ test('extracts valid file requests without parsing findings or treating the answ
     warnings: ['Dropped 1 malformed entries.'], review: { json: 'ok', findings: null } });
 });
 
-test('includes the selected scope before file lists in workspace and inline prompts', async () => {
+test('includes the selected scope before the inline file list', async () => {
   const { cwd, b } = await scopeFixture();
-  await writeFile(join(cwd, 'patch.diff'), 'supplied change');
+  await writeFile(join(cwd, 'patch.diff'), '--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-old\n+new\n');
   const options = { brief: 'brief.md', base: 'HEAD', repo: 'repo' };
   for (const [selection, description] of [
     [{}, 'the working tree against HEAD'],
@@ -280,7 +279,138 @@ test('includes the selected scope before file lists in workspace and inline prom
       const scope = 'Scope: ' + description + (path ? ', limited to src/, other.txt' : '') +
         '. Files outside this scope are not part of the change.';
       expect(inlineReview(review)).toContain('\n' + scope + '\n\n# FULL FILES\n');
-      expect(workspaceReview(['example.txt'], review.scopeLine, 10, 1, false)).toContain('\n' + scope + '\n- example.txt: full file');
     }
   }
+}, 20_000);
+
+const patch = '--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+current\n';
+const binaryPatch = 'diff --git a/a.png b/a.png\nBinary files a/a.png and b/a.png differ\n';
+
+async function patchFixture() {
+  await mkdir('.tmp-test', { recursive: true });
+  const cwd = await mkdtemp(resolve('.tmp-test', 'review-patch-'));
+  scratch.push(cwd);
+  await runGit(cwd, ['init', '-q']);
+  await writeFile(join(cwd, 'brief.md'), 'requirements');
+  await writeFile(join(cwd, 'change.patch'), patch);
+  const options = { brief: 'brief.md', base: 'HEAD', diff: 'change.patch' };
+  return { cwd, assemble: (extra: Partial<Parameters<typeof assembleReview>[0]> = {}) => assembleReview({ ...options, ...extra }, cwd) };
+}
+
+const notUtf8 = (path: string) => path + " isn't valid UTF-8 text; kai review sends text only.";
+const latin1 = Buffer.from([0xe9]);
+
+test.each([
+  [{ brief: 'missing' }, 'missing', undefined, 'Could not read the brief file.'],
+  [{ brief: 'blank' }, 'blank', ' \t\n', 'The brief is empty.'],
+  [{ brief: 'latin1' }, 'latin1', latin1, notUtf8('latin1')],
+  [{ guide: 'missing' }, 'missing', undefined, 'Could not read the guide file.'],
+  [{ guide: 'blank' }, 'blank', '', 'The guide is empty.'],
+  [{ guide: 'latin1' }, 'latin1', latin1, notUtf8('latin1')],
+  [{ previous: 'missing' }, 'missing', undefined, 'Could not read the previous review file.'],
+  [{ previous: 'blank' }, 'blank', ' \r\n', '--previous blank is empty.'],
+  [{ previous: 'too-big.md' }, 'too-big.md', Buffer.alloc(5 * 1024 * 1024 + 1, 32), 'The previous review is over 5 MB.'],
+  [{ previous: 'latin1.md' }, 'latin1.md', latin1, notUtf8('latin1.md')],
+  [{ previous: 'broken.json' }, 'broken.json', '{', "--previous broken.json isn't valid JSON."],
+  [{ previous: 'array.json' }, 'array.json', '[]', "--previous array.json isn't a JSON object."],
+  [{ previous: 'sidecar.json' }, 'sidecar.json', '{"round":1,"verdict":"UNKNOWN"}', '--previous sidecar.json is a failed kai run with no review.'],
+  [{ previous: 'stdout.json' }, 'stdout.json', '{"review":{"round":1}}', '--previous stdout.json is a failed kai run with no review.'],
+  [{ previous: 'prior.txt' }, 'prior.txt', '{"review":{"round":4},"verdict":"UNKNOWN"}', '--previous prior.txt is a failed kai run with no review.'],
+  [{ diff: 'missing' }, 'missing', undefined, 'Could not read the diff file.'],
+  [{ diff: 'empty' }, 'empty', ' \t\n', 'Nothing to review.'],
+  [{ diff: 'latin1.diff' }, 'latin1.diff', latin1, notUtf8('latin1.diff')],
+  [{ diff: 'headers' }, 'headers', 'diff --git a/a b/a\n--- a/a\n+++ b/a\n', "--diff headers doesn't look like a patch with changes."],
+  [{ diff: 'literal' }, 'literal', 'Fixture patch', "--diff literal doesn't look like a patch with changes."],
+  [{ diff: 'context-only' }, 'context-only', '--- a/a\n+++ b/a\n@@ -1 +1 @@\n context\n', "--diff context-only doesn't look like a patch with changes."],
+  [{ diff: 'binary' }, 'binary', binaryPatch + 'diff --git a/b.bin b/b.bin\nGIT binary patch\n',
+    'The diff has only binary changes; kai review sends text only.'],
+  [{ diff: 'new-binary' }, 'new-binary', 'diff --git a/a.png b/a.png\nnew file mode 100644\nBinary files /dev/null and b/a.png differ\n',
+    'The diff has only binary changes; kai review sends text only.'],
+  [{ include: ['missing'] }, 'missing', undefined, 'Could not read --include missing.'],
+  [{ include: ['folder'] }, 'folder', 'directory', '--include folder is a directory.'],
+  [{ include: ['manual.pdf'] }, 'manual.pdf', '%PDF', '--include manual.pdf is binary; kai review sends text only.'],
+  [{ include: ['nul.txt'] }, 'nul.txt', Buffer.from([0, 7]), '--include nul.txt is binary; kai review sends text only.'],
+  [{ include: ['latin1.txt'] }, 'latin1.txt', latin1, notUtf8('latin1.txt')],
+] as const)('refuses invalid review material before building a prompt (%s, %s)', async (flags, name, content, message) => {
+  const { cwd, assemble } = await patchFixture();
+  if (content === 'directory') await mkdir(join(cwd, name));
+  else if (content !== undefined) await writeFile(join(cwd, name), content);
+  const options = 'include' in flags ? { include: [...flags.include], diffOnly: true } : flags;
+  await expect(assemble(options)).rejects.toMatchObject({ code: 'USAGE', message });
+}, 20_000);
+
+test.each([
+  ['sidecar.json', '{"round":3,"verdict":"FAIL"}', 4],
+  ['stdout.JSON', '{"review":{"round":4},"verdict":"PASS WITH ISSUES"}', 5],
+  ['prior.txt', '{"review":{"round":5},"verdict":"PASS"}', 6],
+  ['manual.md', '# Earlier findings', 2],
+  ['array.txt', '[]', 2],
+  ['other.json', '{"findings":[]}', 2],
+  ['bad-round.json', '{"round":-1,"verdict":"PASS"}', 2],
+  ['fractional.json', '{"round":1.5,"verdict":"PASS"}', 2],
+] as const)('uses the round from the previous report %s when present', async (previous, content, round) => {
+  const { cwd, assemble } = await patchFixture();
+  await writeFile(join(cwd, previous), '\ufeff' + content);
+  const result = await assemble({ previous });
+  expect(result.round).toBe(round);
+  expect(inlineReview(result)).toContain('# PREVIOUS REVIEW\n' + content);
+});
+
+test.each([
+  'similarity index 100%\nrename from old.txt\nrename to notes.txt\n',
+  'similarity index 100%\ncopy from old.txt\ncopy to notes.txt\n',
+  'new file mode 100644\n',
+  'deleted file mode 100644\n',
+  'old mode 100644\nnew mode 100755\n',
+])('accepts Git change metadata alongside a binary diff (%s)', async metadata => {
+  const { cwd, assemble } = await patchFixture();
+  const change = binaryPatch + 'diff --git a/notes.txt b/notes.txt\n' + metadata;
+  await writeFile(join(cwd, 'change.patch'), change);
+  expect((await assemble()).diff).toBe(change);
+});
+
+test.each([
+  'rename from a.png\nrename to b.png\n',
+  'copy from a.png\ncopy to b.png\n',
+  'old mode 100644\nnew mode 100755\n',
+])('accepts a binary-marked section with structural metadata (%s)', async metadata => {
+  const { cwd, assemble } = await patchFixture();
+  const change = 'diff --git a/a.png b/b.png\n' + metadata + 'Binary files a/a.png and b/b.png differ\n';
+  await writeFile(join(cwd, 'change.patch'), change);
+  expect((await assemble()).diff).toBe(change);
+});
+
+test('skips binary and non-UTF-8 full copies and keeps valid BOM-marked text', async () => {
+  const { cwd, assemble } = await patchFixture();
+  await writeFile(join(cwd, 'brief.md'), '\ufeffbrief');
+  const mixed = binaryPatch + 'diff --git a/notes.txt b/notes.txt\n' + patch;
+  await writeFile(join(cwd, 'change.patch'), '\ufeff' + mixed);
+  await writeFile(join(cwd, 'a.png'), Buffer.from([0]));
+  await writeFile(join(cwd, 'notes.txt'), latin1);
+  await writeFile(join(cwd, 'guide.txt'), '\ufeffguide');
+  await writeFile(join(cwd, 'include.txt'), '\ufeffinclude');
+  const result = await assemble({ guide: 'guide.txt', include: ['include.txt'] });
+  expect(result.scopeLine).toBe('Scope: a supplied patch. Files outside this scope are not part of the change.' +
+    ' Not included: a.png (binary), notes.txt (not UTF-8).');
+  expect(result.diff).toBe(mixed);
+  expect(result.files.map(file => file.label)).toEqual(['include.txt']);
+  expect(inlineReview(result)).toContain('# BRIEF\nbrief\n\n# REVIEW GUIDE\nguide');
+  expect(inlineReview(result)).toContain('<file path="include.txt">\ninclude\n</file>');
+});
+
+test('refuses empty Git scopes and lossy Git diff decoding for tracked and untracked text', async () => {
+  const { cwd, assemble } = await patchFixture();
+  await writeFile(join(cwd, 'text.txt'), 'before\n');
+  await runGit(cwd, ['add', '--', 'text.txt']);
+  await commit(cwd, 'base');
+  await expect(assemble({ staged: true, diff: undefined })).rejects.toMatchObject({ code: 'USAGE', message: 'Nothing to review.' });
+  await writeFile(join(cwd, 'text.txt'), latin1);
+  await runGit(cwd, ['add', '--', 'text.txt']);
+  await expect(assemble({ diff: undefined, staged: true })).rejects.toMatchObject({
+    code: 'USAGE', message: "The diff isn't valid UTF-8 text.",
+  });
+  await writeFile(join(cwd, 'untracked.txt'), latin1);
+  await expect(assemble({ diff: undefined, path: ['untracked.txt'], diffOnly: true })).rejects.toMatchObject({
+    code: 'USAGE', message: "The diff isn't valid UTF-8 text.",
+  });
 }, 20_000);

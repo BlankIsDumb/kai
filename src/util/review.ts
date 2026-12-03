@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { allowsBinaryUpload } from '../api/files.js';
 import { KaiError, readObject } from '../errors.js';
-import { binaryFile, fileBlock, portablePath, readStdin } from './files.js';
+import type { RequestResult } from '../output.js';
+import { binaryFile, fileBlock, portablePath, readStdin, utf8Text } from './files.js';
 
 export function runGit(cwd: string, args: string[], signal?: AbortSignal, extraExit?: number) {
   return gitBytes(cwd, args, signal, extraExit).then(bytes => bytes.toString('utf8'));
@@ -127,31 +127,30 @@ export function diffPaths(diff: string) {
   return [...paths];
 }
 
-// New files whose diff section holds their whole text, mapped to the number of added lines. A new text file's section is
-// one pure-addition hunk, so a full copy would repeat it.
+type NewFileAddition = { lines: string[]; endsWithNewline: boolean };
+
+// Record the lines from pure-addition sections. A supplied patch can be stale even when its line count agrees.
 export function newFilesInDiff(diff: string) {
-  const files = new Map<string, number>();
+  const files = new Map<string, NewFileAddition>();
   let path: string | undefined;
   let isNew = false;
   let pure = true;
-  let hunks = false;
-  let added = 0;
+  let added: NewFileAddition = { lines: [], endsWithNewline: true };
   let before = 0;
   let after = 0;
   const finish = () => {
-    if (path && isNew && pure && hunks) files.set(path, added);
+    if (path && isNew && pure && added.lines.length && !after) files.set(path, added);
   };
   for (const line of diff.split(/\r?\n/)) {
     const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
     if (hunk) {
       before = Number(hunk[1] ?? 1);
       after = Number(hunk[2] ?? 1);
-      hunks = true;
       if (before) pure = false;
     } else if (before || after) {
       if (line.startsWith('+')) {
         after--;
-        added++;
+        added.lines.push(line.slice(1));
       } else {
         pure = false;
         if (line.startsWith('-') || line.startsWith(' ')) before--;
@@ -162,8 +161,9 @@ export function newFilesInDiff(diff: string) {
       path = diffHeaderPath(line.slice('diff --git '.length));
       isNew = false;
       pure = true;
-      hunks = false;
-      added = 0;
+      added = { lines: [], endsWithNewline: true };
+    } else if (line === '\\ No newline at end of file') {
+      added.endsWithNewline = false;
     } else if (line.startsWith('new file mode ') || line === '--- /dev/null') {
       isNew = true;
     } else if (line.startsWith('+++ ')) {
@@ -173,14 +173,6 @@ export function newFilesInDiff(diff: string) {
   }
   finish();
   return files;
-}
-
-// Git counts lines by \n. A final line without one still counts.
-function lineCount(bytes: Buffer) {
-  if (!bytes.byteLength) return 0;
-  let count = 0;
-  for (const byte of bytes) if (byte === 0x0a) count++;
-  return bytes[bytes.byteLength - 1] === 0x0a ? count : count + 1;
 }
 
 export const verdicts = ['PASS', 'PASS WITH ISSUES', 'FAIL', 'UNKNOWN'] as const;
@@ -208,15 +200,17 @@ type Finding = {
 };
 type PreviousFinding = { ref: string; status: 'fixed' | 'not fixed' | 'partial'; note: string };
 export type RequestedFile = { path: string; sent: boolean; reason: string | null };
+export type FileRound = 'none' | 'skipped' | 'updated' | 'kept-first' | 'failed';
 export type ReviewDetails = {
   json: 'ok' | 'missing' | 'invalid'; round: number;
   requirements: Requirement[] | null; unrequested: string[] | null; findings: Finding[] | null;
   previous: PreviousFinding[] | null; nits: string[] | null; requestedFiles: RequestedFile[];
+  fileRound: FileRound;
 };
 
 export function emptyReview(round = 1): ReviewDetails {
   return { json: 'missing', round, requirements: null, unrequested: null, findings: null, previous: null,
-    nits: null, requestedFiles: [] };
+    nits: null, requestedFiles: [], fileRound: 'none' };
 }
 
 function lastJsonFence(text: string) {
@@ -344,7 +338,7 @@ export function renderReview({ verdict, review }: Pick<ReturnType<typeof parseRe
 export const bigReviewTokens = 150_000;
 export const bigReviewNeedFiles = 'Give the complete review now. List any missing repository paths in needFiles. If kai sends them, give an updated review.';
 
-function instructions(maxFindings: number, big: boolean) {
+function instructions(maxFindings: number) {
   return `You are a strict code reviewer validating a change against its brief. You cannot run code or browse the
 repository: you see only the material listed below. Use the full files to check context before claiming a bug
 (a symbol defined outside the diff hunk is not missing).
@@ -375,22 +369,21 @@ Output: reply with exactly one fenced json block and nothing else:
  "needFiles": [],
  "nits": ["<short>"]}
 Leave "previous" empty unless this is a follow-up round that asks you to fill it.
-${big ? bigReviewNeedFiles : 'If you need files that are not attached, do not write the review yet: reply with only {"needFiles": ["<repository path>", ...]} in the json block, and you will receive them.'}`;
+${bigReviewNeedFiles}`;
 }
 
-export function followUpReview(round: number, hasPrevious: boolean) {
-  const previousFile = hasPrevious ? ' and from the attached previous-review file' : '';
-  return `This is round ${round} of the same review. Since the previous round, the author changed the code to address the
-findings. The current diff and the current full files are attached again.
-First, check every finding from the previous round${previousFile}: for each one, add {"ref": "<its number or
-short summary>", "status": "fixed" | "not fixed" | "partial", "note": "<short>"} to the json "previous" list.
-Then review the current change as usual, reporting only new or still-open issues in "findings".`;
+function followUpReview(round: number) {
+  return `This is round ${round} of a review. The previous round's review is under PREVIOUS REVIEW below. Since then, the
+author changed the code to address its findings, and the diff and full files below are current. First, check
+every finding from the previous review: for each one, add {"ref": "<its number or short summary>", "status":
+"fixed" | "not fixed" | "partial", "note": "<short>"} to the json "previous" list. Then review the current
+change as usual, reporting only new or still-open issues in "findings".`;
 }
 
 export type ReviewInput = {
   brief: string | string[]; base: string; baseExplicit?: boolean; diff?: string; include?: string[]; diffOnly?: boolean;
   repo?: string; guide?: string; commit?: string; range?: string; staged?: boolean; path?: string[];
-  previous?: string; fresh?: boolean; thread?: string; inline?: boolean;
+  previous?: string;
 };
 
 const invalidRange = 'Invalid --range; use <a>..<b>.';
@@ -409,7 +402,6 @@ function validateReview(options: ReviewInput) {
   if (briefs.filter(path => path === '-').length + (options.guide === '-' ? 1 : 0) > 1) {
     throw new KaiError('USAGE', 'Only one --brief or --guide can read stdin.');
   }
-  if (options.fresh && options.thread !== undefined) throw new KaiError('USAGE', 'Choose either --fresh or --thread.');
   if (options.range !== undefined) {
     const refs = options.range.split('..');
     if (refs.length !== 2 || !refs.every(Boolean) || options.range.includes('...')) {
@@ -418,38 +410,65 @@ function validateReview(options: ReviewInput) {
   }
 }
 
-type Material = { bytes: Buffer; source?: string };
+type Material = { text: string; source?: string };
 
 const briefPaths = (options: ReviewInput) => typeof options.brief === 'string' ? [options.brief] : options.brief;
 
-// Several briefs become one brief.md. Later briefs (for example a fix brief) amend the earlier ones. The first brief's
-// path stays the review's identity, so follow-up rounds with a new fix brief continue the same review.
+// Later briefs, such as a fix brief, amend the earlier ones.
 async function reviewBriefs(cwd: string, paths: string[], signal?: AbortSignal, tty?: boolean) {
   const parts = [];
   for (const path of paths) parts.push(await reviewInput(cwd, path, 'brief', signal, tty));
-  const [first] = parts;
-  if (parts.length === 1) return { ...first!, sources: first!.source ? [first!.source] : [] };
-  const text = parts.map(({ bytes }, index) => index === 0 ? bytes.toString('utf8') :
-    '\n\n---\n\n# Brief ' + (index + 1) + ' of ' + parts.length + ': ' +
-    (paths[index] === '-' ? 'stdin' : basename(paths[index]!)) + ' (it amends the briefs above)\n\n' + bytes.toString('utf8'));
   return {
-    bytes: Buffer.from(text.join(''), 'utf8'), source: first!.source,
     sources: parts.flatMap(({ source }) => source ? [source] : []),
+    text: parts.map(({ text }, index) => index === 0 ? text :
+      '\n\n---\n\n# Brief ' + (index + 1) + ' of ' + parts.length + ': ' +
+      (paths[index] === '-' ? 'stdin' : basename(paths[index]!)) + ' (it amends the briefs above)\n\n' + text).join(''),
   };
+}
+
+function decodeInput(bytes: Buffer, path: string) {
+  const text = utf8Text(bytes);
+  if (text === undefined) throw new KaiError('USAGE', path + " isn't valid UTF-8 text; kai review sends text only.");
+  return text;
 }
 
 async function reviewInput(
   cwd: string, path: string, label: 'brief' | 'guide' | 'diff' | 'previous review', signal?: AbortSignal, tty?: boolean,
 ): Promise<Material> {
-  if (path === '-' && (label === 'brief' || label === 'guide')) {
-    if (tty) throw new KaiError('USAGE', 'Pipe the ' + label + ' into kai review --' + label + ' -.');
-    const bytes = await readStdin(signal);
-    if (!bytes.toString('utf8').trim()) throw new KaiError('USAGE', 'The ' + label + ' from stdin is empty.');
-    return { bytes };
-  }
+  const stdin = path === '-' && (label === 'brief' || label === 'guide');
+  if (stdin && tty) throw new KaiError('USAGE', 'Pipe the ' + label + ' into kai review --' + label + ' -.');
   const absolute = resolve(cwd, path);
-  const bytes = await readInput(absolute, label);
-  return { bytes, source: await realpath(absolute) };
+  const bytes = stdin ? await readStdin(signal) : await readInput(absolute, label);
+  if (label === 'previous review' && bytes.byteLength > 5 * 1024 * 1024) {
+    throw new KaiError('USAGE', 'The previous review is over 5 MB.');
+  }
+  const text = decodeInput(bytes, stdin ? 'stdin' : path);
+  if (!text.trim() && label !== 'diff') {
+    throw new KaiError('USAGE', label === 'previous review' ? '--previous ' + path + ' is empty.' : 'The ' + label + ' is empty.');
+  }
+  return { text, source: stdin ? undefined : await realpath(absolute) };
+}
+
+function previousRound(path: string, text: string) {
+  const strict = /\.json$/i.test(path);
+  let value: unknown;
+  try { value = JSON.parse(text); }
+  catch {
+    if (strict) throw new KaiError('USAGE', '--previous ' + path + " isn't valid JSON.");
+    return 2;
+  }
+  const object = readObject(value);
+  if (!object) {
+    if (strict) throw new KaiError('USAGE', '--previous ' + path + " isn't a JSON object.");
+    return 2;
+  }
+  const storedRound = typeof object.round === 'number' ? object.round : readObject(object.review)?.round;
+  if (typeof storedRound !== 'number') return 2;
+  if (!oneOf(reviewVerdicts, object.verdict)) {
+    throw new KaiError('USAGE', '--previous ' + path + ' is a failed kai run with no review.');
+  }
+  const next = storedRound + 1;
+  return Number.isSafeInteger(next) && next > 0 ? next : 2;
 }
 
 export function outside(root: string, path: string) {
@@ -502,24 +521,90 @@ async function gitScope(options: ReviewInput, root: string, pathBase: string, si
   const pathspecs = options.path ?? [];
   // Git applies relative pathspecs from the chosen folder but returns root-relative names.
   const dir = pathspecs.length ? pathBase : root;
-  const git = async (args: string[]) => (await gitBytes(dir, args, signal, undefined, root)).toString('utf8');
+  const git = (args: string[]) => gitBytes(dir, args, signal, undefined, root);
+  const names = async (args: string[]) => (await git(args)).toString('utf8').split('\0').filter(Boolean);
   const args = [...revisions, '--', ...pathspecs];
-  let diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-relative', ...args]);
+  let diff = decodeGitDiff(await git(['diff', '--no-ext-diff', '--no-textconv', '--no-relative', ...args]));
   const changed = options.diffOnly ? [] :
-    (await git(['diff', '--no-ext-diff', '--no-textconv', '--no-relative', '--name-only', '-z', '--diff-filter=ACMRT', ...args]))
-      .split('\0').filter(Boolean);
+    await names(['diff', '--no-ext-diff', '--no-textconv', '--no-relative', '--name-only', '-z', '--diff-filter=ACMRT', ...args]);
   if (target === undefined) {
-    const untracked = (await git(['ls-files', '--full-name', '-z', '--others', '--exclude-standard', '--', ...pathspecs]))
-      .split('\0').filter(Boolean);
+    const untracked = await names(['ls-files', '--full-name', '-z', '--others', '--exclude-standard', '--', ...pathspecs]);
     for (const path of untracked) {
-      changed.push(path);
-      const patch = await runGit(root,
-        ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', path], signal, 1);
+      if (!options.diffOnly) changed.push(path);
+      const patch = decodeGitDiff(await gitBytes(root,
+        ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', path], signal, 1));
       diff += (diff && !diff.endsWith('\n') ? '\n' : '') + patch;
     }
   }
   if (pathspecs.length) description += ', limited to ' + pathspecs.join(', ');
   return { diff, changed, target, scope, description };
+}
+
+function decodeGitDiff(bytes: Buffer) {
+  const diff = utf8Text(bytes);
+  if (diff === undefined) throw new KaiError('USAGE', "The diff isn't valid UTF-8 text.");
+  return diff;
+}
+
+function validatePatch(diff: string, suppliedPath?: string) {
+  if (!diff.trim()) throw new KaiError('USAGE', 'Nothing to review.');
+
+  let sections = 0;
+  let binarySections = 0;
+  let binary = false;
+  let structuralChange = false;
+  let hasChange = false;
+  let before = 0;
+  let after = 0;
+  const from = new Set<string>();
+  const to = new Set<string>();
+  const finishSection = () => {
+    if (binary && !structuralChange) binarySections++;
+  };
+  for (const line of diff.split(/\r?\n/)) {
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      before = Number(hunk[1] ?? 1);
+      after = Number(hunk[2] ?? 1);
+    } else if (line.startsWith('diff --git ')) {
+      finishSection();
+      sections++;
+      binary = false;
+      structuralChange = false;
+      before = after = 0;
+      from.clear();
+      to.clear();
+    } else if (before || after) {
+      if (before && line.startsWith('-')) {
+        before--;
+        hasChange = true;
+      } else if (after && line.startsWith('+')) {
+        after--;
+        hasChange = true;
+      } else if (line.startsWith(' ')) {
+        if (before) before--;
+        if (after) after--;
+      }
+    } else if (sections && /^(?:Binary files .+ differ|GIT binary patch)$/.test(line)) {
+      binary = true;
+    } else if (/^(?:new|deleted) file mode [0-7]{6}$/.test(line)) {
+      hasChange = true;
+      if (line.startsWith('deleted ')) structuralChange = true;
+    } else {
+      const metadata = /^(rename|copy) (from|to) .+$/.exec(line);
+      if (metadata) (metadata[2] === 'from' ? from : to).add(metadata[1]!);
+      if (/^old mode [0-7]{6}$/.test(line)) from.add('mode');
+      if (/^new mode [0-7]{6}$/.test(line)) to.add('mode');
+      if ([...from].some(kind => to.has(kind))) hasChange = structuralChange = true;
+    }
+  }
+  finishSection();
+  if (sections && sections === binarySections) {
+    throw new KaiError('USAGE', 'The diff has only binary changes; kai review sends text only.');
+  }
+  if (suppliedPath !== undefined && !hasChange) {
+    throw new KaiError('USAGE', '--diff ' + suppliedPath + " doesn't look like a patch with changes.");
+  }
 }
 
 export async function assembleReview(
@@ -535,165 +620,132 @@ export async function assembleReview(
   const fileRoot = await realpath(root ?? cwd);
   const brief = await reviewBriefs(cwd, briefPaths(options), signal, tty);
   const guide = options.guide === undefined ? undefined : await reviewInput(cwd, options.guide, 'guide', signal, tty);
-  const previous = options.previous === undefined ? undefined : {
-    ...await reviewInput(cwd, options.previous, 'previous review', signal),
-    name: /\.json$/i.test(options.previous) ? 'previous-review.json' : 'previous-review.md',
-  };
+  const previous = options.previous === undefined ? undefined : await reviewInput(cwd, options.previous, 'previous review', signal);
+  const round = previous ? previousRound(options.previous!, previous.text) : 1;
   const supplied = options.diff === undefined ? undefined : await reviewInput(cwd, options.diff, 'diff', signal);
   const { diff, changed, target, scope, description } = supplied
-    ? suppliedPatch(supplied, options.diff!, !!options.diffOnly)
+    ? { diff: supplied.text, changed: options.diffOnly ? [] : diffPaths(supplied.text), target: undefined,
+      scope: '--diff ' + options.diff, description: 'a supplied patch' }
     : await gitScope(options, fileRoot, await realpath(pathBase), signal);
+  validatePatch(diff, options.diff);
 
-  const files: { label: string; source?: string; repoPath?: string; bytes: Buffer }[] = [];
-  // New files already complete in the diff. They aren't sent a second time as full files.
+  const files: { label: string; repoPath?: string; text: string }[] = [];
+  const skipped: string[] = [];
   const inDiff: string[] = [];
-  if (!options.diffOnly) {
-    const added = newFilesInDiff(diff);
-    const explicit = new Set((options.include ?? []).map(path => resolve(pathBase, path)));
-    const paths = new Set([...changed.map(path => resolve(fileRoot, path)), ...explicit]);
-    for (const path of paths) {
-      const included = explicit.has(path);
-      // A patch can name local files or symlinks outside the review tree. Never inline those.
-      const repoPath = outside(fileRoot, path) ? undefined : portablePath(relative(fileRoot, path));
-      const allowBinary = included && !options.inline && allowsBinaryUpload(path);
-      if ((!included && repoPath === undefined) || (!allowBinary && binaryFile(path))) continue;
-      const label = portablePath(options.inline && included
-        ? (outside(pathBase, path) ? path : relative(pathBase, path))
-        : (repoPath ?? basename(path)));
-      let bytes: Buffer;
-      let source: string | undefined;
-      if (!included && target !== undefined) {
-        // A gitlink can be in the name list without a file blob in the selected tree.
-        if (!repoPath) continue;
-        try {
-          bytes = await gitBytes(fileRoot, ['show', target + ':' + repoPath], signal);
-        } catch {
-          signal?.throwIfAborted();
-          continue;
-        }
-      } else {
-        if (included && target) {
-          const to = options.commit ?? options.range?.split('..')[1];
-          warn('--include reads the working tree, not ' + to + ': ' + label);
-        }
-        try {
-          if (!(await (included ? stat(path) : lstat(path))).isFile()) continue;
-          source = await realpath(path);
-          if (!included && outside(fileRoot, source)) continue;
-          bytes = await readFile(source, { signal });
-        } catch (error) {
-          signal?.throwIfAborted();
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !included) continue;
-          throw new KaiError('USAGE', 'Could not read review file: ' + label);
-        }
-      }
-      if (!allowBinary && binaryFile(path, bytes)) continue;
-      // Skip only when the diff's added lines are the whole file, so a partial patch never loses content.
-      if (!included && repoPath !== undefined && added.get(repoPath) === lineCount(bytes)) {
-        inDiff.push(repoPath);
+  const added = newFilesInDiff(diff);
+  const explicit = new Map((options.include ?? []).map(path => [resolve(pathBase, path), path]));
+  // Even with --diff-only, inspect new-file candidates to distinguish complete files from partial patches.
+  const copies = options.diffOnly ? added.keys() : changed;
+  const paths = new Set([...Array.from(copies, path => resolve(fileRoot, path)), ...explicit.keys()]);
+  for (const path of paths) {
+    signal?.throwIfAborted();
+    const include = explicit.get(path);
+    // A patch can name local files or symlinks outside the review tree. Never follow them implicitly.
+    const repoPath = outside(fileRoot, path) ? undefined : portablePath(relative(fileRoot, path));
+    if (include === undefined && repoPath === undefined) continue;
+    const label = include === undefined ? repoPath! : portablePath(outside(pathBase, path) ? path : relative(pathBase, path));
+    const skip = (reason: string) => {
+      if (!options.diffOnly) skipped.push(label + ' (' + reason + ')');
+    };
+    const unreadable = () => new KaiError('USAGE', 'Could not read --include ' + include + '.');
+    let bytes: Buffer;
+    if (include === undefined && target !== undefined) {
+      // A gitlink can be in the name list without a file blob in the selected tree.
+      if (!repoPath) continue;
+      try {
+        bytes = await gitBytes(fileRoot, ['show', target + ':' + repoPath], signal);
+      } catch {
+        signal?.throwIfAborted();
         continue;
       }
-      files.push({ label, source, repoPath, bytes });
+    } else {
+      const info = await (include === undefined ? lstat(path) : stat(path)).catch(error => {
+        signal?.throwIfAborted();
+        if (include !== undefined) throw unreadable();
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw new KaiError('USAGE', 'Could not read review file: ' + label);
+        }
+      });
+      if (include !== undefined && info?.isDirectory()) throw new KaiError('USAGE', '--include ' + include + ' is a directory.');
+      if (!info?.isFile()) {
+        if (include !== undefined) throw unreadable();
+        continue;
+      }
+      try {
+        const source = await realpath(path);
+        if (include === undefined && outside(fileRoot, source)) continue;
+        bytes = await readFile(source, { signal });
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (include !== undefined) throw unreadable();
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw new KaiError('USAGE', 'Could not read review file: ' + label);
+      }
     }
+    if (binaryFile(path, bytes) || bytes.includes(0)) {
+      if (include !== undefined) throw new KaiError('USAGE', '--include ' + include + ' is binary; kai review sends text only.');
+      skip('binary');
+      continue;
+    }
+    const text = include === undefined ? utf8Text(bytes) : decodeInput(bytes, include);
+    if (text === undefined) {
+      skip('not UTF-8');
+      continue;
+    }
+    // Skip only when the diff's added lines are the whole file, so a partial patch never loses content.
+    // The decoder drops a leading UTF-8 BOM from the file, but the diff's first added line keeps it.
+    const addition = include === undefined && repoPath !== undefined ? added.get(repoPath) : undefined;
+    if (repoPath !== undefined && addition && text.replaceAll('\r\n', '\n') ===
+        (addition.lines.join('\n') + (addition.endsWithNewline ? '\n' : '')).replace(/^\uFEFF/, '')) {
+      inDiff.push(repoPath);
+      continue;
+    }
+    if (options.diffOnly && include === undefined) continue;
+    if (include !== undefined && target) {
+      const to = options.commit ?? options.range?.split('..')[1];
+      warn('--include reads the working tree, not ' + to + ': ' + label);
+    }
+    files.push({ label, repoPath, text });
   }
 
-  const scopeLine = 'Scope: ' + description + '. Files outside this scope are not part of the change.';
-  return { brief, guide, diff, diffSource: supplied?.source, previous, files, inDiff, root, fileRoot, target, scope, scopeLine };
-}
-
-function suppliedPatch(material: Material, path: string, diffOnly: boolean) {
-  const diff = material.bytes.toString('utf8');
-  return { diff, changed: diffOnly ? [] : diffPaths(diff), target: undefined, scope: '--diff ' + path,
-    description: 'a supplied patch' };
+  const scopeLine = 'Scope: ' + description + '. Files outside this scope are not part of the change.' +
+    (skipped.length ? ' Not included: ' + skipped.join(', ') + '.' : '');
+  return { brief, guide, diff, diffSource: supplied?.source, previous, round, files, inDiff, root, fileRoot, target, scope, scopeLine };
 }
 
 type ReviewMaterial = Awaited<ReturnType<typeof assembleReview>>;
-
-export function reviewChars({ brief, guide, diff, previous, files }: ReviewMaterial) {
-  return brief.bytes.toString('utf8').length + (guide?.bytes.toString('utf8').length ?? 0) + diff.length +
-    (previous?.bytes.toString('utf8').length ?? 0) + files.reduce((total, file) => total + file.bytes.toString('utf8').length, 0);
-}
-
 type ReviewParts = [string, number][];
 const roundedTokens = (tokens: number) => tokens < 100 ? '<0.1k' : Number((tokens / 1000).toFixed(1)) + 'k';
 
-export function reviewSizeBreakdown(parts: ReviewParts, priorTokens: number) {
+export function bigReviewWarning(parts: ReviewParts) {
+  const tokens = parts.reduce((total, [, chars]) => total + chars, 0) / 4 + 8000;
+  if (tokens < bigReviewTokens) return;
+  const breakdown = parts.filter(([, size]) => size > 0).map(([label, size]) => label + ' ' + roundedTokens(Math.ceil(size / 4)));
+  return 'warning: big review: about ' + roundedTokens(tokens) + ' tokens (' + [...breakdown, 'fixed overhead 8k'].join(', ') + ').';
+}
+
+export function reviewParts({ brief, guide, diff, previous, files, inDiff }: ReviewMaterial): ReviewParts {
   return [
-    ...parts.filter(([, size]) => size > 0).map(([label, size]) => label + ' ' + roundedTokens(Math.ceil(size / 4))),
-    ...(priorTokens ? ['chat so far ' + roundedTokens(priorTokens)] : []), 'fixed overhead 8k',
-  ].join(', ');
-}
-
-export function bigReviewWarning(tokens: number, parts: ReviewParts, priorTokens: number) {
-  return 'warning: big review: about ' + roundedTokens(tokens) + ' tokens (' + reviewSizeBreakdown(parts, priorTokens) + ').';
-}
-
-export class ReviewSizeError extends KaiError {
-  constructor(message: string) { super('USAGE', message); }
-}
-
-// The same labelled character counts explain both an explicit cap refusal and the large-review warning.
-export function guardReviewSize(chars: number, maxTokens?: number, priorTokens = 0, parts?: ReviewParts) {
-  const estimate = Math.ceil(chars / 4) + 8000 + priorTokens;
-  if (maxTokens !== undefined && estimate > maxTokens) {
-    const thousands = (tokens: number) => Number((tokens / 1000).toFixed(3)) + 'k';
-    const breakdown = parts ? ': ' + reviewSizeBreakdown(parts, priorTokens) : '';
-    throw new ReviewSizeError('This review would send about ' + thousands(estimate) + ' tokens (limit ' +
-      thousands(maxTokens) + ')' + breakdown + '. Raise or drop --max-tokens to send it.');
-  }
-  return estimate;
-}
-
-// The labelled sizes of the first review message, for guardReviewSize.
-export function reviewParts(
-  { brief, guide, diff, previous, files, inDiff }: ReviewMaterial,
-  workspace?: { files: { chars: number }[]; fixedCount: number },
-): ReviewParts {
-  const text = (bytes?: Buffer) => bytes?.toString('utf8').length ?? 0;
-  // Prepared workspace attachments have already excluded oversized files and counted supported binaries.
-  // Files staged into earlier messages remain part of the reviewer's context.
-  const fullFiles = workspace?.files.slice(workspace.fixedCount) ?? files.map(file => ({ chars: text(file.bytes) }));
-  const diffIndex = guide ? 2 : 1;
-  return [
-    ['diff' + (inDiff.length ? ' (with ' + inDiff.length + ' new ' + (inDiff.length === 1 ? 'file' : 'files') + ')' : ''),
-      workspace?.files[diffIndex]?.chars ?? diff.length],
-    [fullFiles.length + (fullFiles.length === 1 ? ' full file' : ' full files'), fullFiles.reduce((sum, file) => sum + file.chars, 0)],
-    [guide ? 'brief and guide' : 'brief', workspace ? workspace.files.slice(0, diffIndex).reduce((sum, file) => sum + file.chars, 0)
-      : text(brief.bytes) + text(guide?.bytes)],
-    ['previous review', previous ? workspace?.files[diffIndex + 1]?.chars ?? text(previous.bytes) : 0],
+    ['diff' + (inDiff.length ? ' (with ' + inDiff.length + ' new ' + (inDiff.length === 1 ? 'file' : 'files') + ')' : ''), diff.length],
+    [files.length + (files.length === 1 ? ' full file' : ' full files'), files.reduce((sum, file) => sum + file.text.length, 0)],
+    [guide ? 'brief and guide' : 'brief', brief.text.length + (guide?.text.length ?? 0)],
+    ['previous review', previous?.text.length ?? 0],
   ];
 }
 
-const newFilesLine = (inDiff: string[], where: string) => 'New files, complete in ' + where +
-  ' and not repeated as full files: ' + inDiff.join(', ') + '. Read each from its diff section: line 1 is its first + line.';
-
-function reviewInstructions(maxFindings: number, round: number, hasPrevious: boolean, big: boolean) {
-  return instructions(maxFindings, big) + (round === 1 ? '' : '\n\n' + followUpReview(round, hasPrevious));
+export function inlineReview({ brief, guide, diff, previous, files, inDiff, scopeLine, round }: ReviewMaterial, maxFindings = 10) {
+  const full = files.map(({ label, text }) => fileBlock(label, text));
+  const newFiles = inDiff.length ? 'New files, complete in the diff above and not repeated as full files: ' + inDiff.join(', ') +
+    '. Read each from its diff section: line 1 is its first + line.\n\n' : '';
+  return instructions(maxFindings) + (round === 1 ? '' : '\n\n' + followUpReview(round)) + '\n\n# BRIEF\n' + brief.text +
+    (guide ? '\n\n# REVIEW GUIDE\n' + guide.text : '') + '\n\n# DIFF\n' + diff +
+    (previous ? '\n\n# PREVIOUS REVIEW\n' + previous.text : '') +
+    '\n\n' + scopeLine + '\n\n# FULL FILES\n' + newFiles + full.join('\n\n');
 }
 
-export function inlineReview(
-  { brief, guide, diff, previous, files, inDiff = [], scopeLine }: Omit<ReviewMaterial, 'inDiff'> & { inDiff?: string[] },
-  maxFindings = 10, round = 1, big = false,
-) {
-  const full = files.map(({ label, bytes }) => fileBlock(label, bytes.toString('utf8')));
-  return reviewInstructions(maxFindings, round, !!previous, big) + '\n\n# BRIEF\n' + brief.bytes.toString('utf8') +
-    (guide ? '\n\n# REVIEW GUIDE\n' + guide.bytes.toString('utf8') : '') + '\n\n# DIFF\n' + diff +
-    (previous ? '\n\n# PREVIOUS REVIEW\n' + previous.bytes.toString('utf8') : '') +
-    '\n\n' + scopeLine + '\n\n# FULL FILES\n' + (inDiff.length ? newFilesLine(inDiff, 'the diff above') + '\n\n' : '') +
-    full.join('\n\n');
-}
-
-export function workspaceReview(
-  paths: string[], scopeLine: string, maxFindings: number, round: number, guide: boolean, previous?: string, stagedCount = 0,
-  inDiff: string[] = [], big = false,
-) {
-  return [reviewInstructions(maxFindings, round, !!previous, big), '', 'The review material is in your workspace:',
-    '- brief.md: the requirements (read it first)', ...(guide ? ['- review-guide.md: the reviewer guide'] : []),
-    '- changes.diff.txt: the patch under review', ...(previous ? ['- ' + previous + ': the previous review'] : []),
-    scopeLine,
-    ...paths.map((path, i) => '- ' + path + ': full file' + (i < stagedCount ? ' (attached to an earlier message)' : '')),
-    ...(inDiff.length ? [newFilesLine(inDiff, 'changes.diff.txt')] : []),
-    'These files are attached to this message' + (stagedCount ? ' or to an earlier message in this chat' : '') +
-      ', so their contents are already in your context; they are also saved in your workspace. Do not call read_file for them. Do not edit any file.',
-  ].join('\n');
+export function reviewSidecar(result: RequestResult, redact: (text: string) => string) {
+  const { review, verdict, model, threadId, usage, warnings, error, text } = result;
+  return JSON.stringify({ ...review, verdict, model, threadId, usage, error,
+    ...(verdict === 'UNKNOWN' ? { text } : {}), ...(warnings.length ? { warnings } : {}) },
+  (_key, value: unknown) => typeof value === 'string' ? redact(value) : value, 2) + '\n';
 }

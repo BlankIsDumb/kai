@@ -36,6 +36,9 @@ export class Http {
       ...(this.session.jar.serializeSync()?.cookies ?? []).map(cookie => cookie.value)];
     for (const secret of secrets.sort((a, b) => (b?.length ?? 0) - (a?.length ?? 0))) {
       if (secret) {
+        // Raw answer text can include a fenced JSON string that escaped the secret.
+        const escaped = JSON.stringify(secret).slice(1, -1);
+        if (escaped !== secret) message = message.replaceAll(escaped, '[redacted]');
         message = message.replaceAll(secret, '[redacted]');
         for (const encoded of [encodeURIComponent(secret), new URLSearchParams({ v: secret }).toString().slice(2)]) {
           if (encoded !== secret) message = message.replaceAll(encoded, '[redacted]');

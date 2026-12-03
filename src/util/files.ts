@@ -13,6 +13,11 @@ export function binaryFile(path: string, data?: Uint8Array) {
   return binaryExtensions.has(extname(path).slice(1).toLowerCase()) || (data?.subarray(0, 8192).includes(0) ?? false);
 }
 
+export function utf8Text(bytes: Uint8Array) {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch { return undefined; }
+}
+
 export function portablePath(path: string) {
   return path.split(sep).join('/');
 }

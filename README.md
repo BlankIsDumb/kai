@@ -58,7 +58,7 @@ kai quota
 
 - Account, chat, file and config commands, plus exit codes. [Commands](docs/commands.md)
 - Defaults, profiles, environment variables and the interactive editor. [Config](docs/config.md)
-- Review scopes, follow-up rounds, reports and agent usage. [Reviews](docs/reviews.md)
+- Review scopes, automatic file requests, reports and agent usage. [Reviews](docs/reviews.md)
 - Quota, site limits, troubleshooting and security. [Limits](docs/limits.md)
 
 ## License

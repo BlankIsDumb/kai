@@ -13,25 +13,21 @@ kai models --sort cost
 kai config set defaults.maxCost 20
 ```
 
-Kai estimates a staged workspace review's cost for its staging messages and the review message together.
-It checks automatic follow-ups one at a time. The budget guard blocks if the daily or combined quota is
+Kai checks a review's cost once, before sending. The budget guard blocks if the daily or combined quota is
 used up, or if the estimate exceeds the remaining daily budget. Set `defaults.maxCost`, a profile's `maxCost`
 or `--max-cost <pct>` to impose another cap as a percentage of the daily budget. Model estimates are approximate.
 Kai uses recent measured costs where available. `--force` skips the local guard. Site limits still apply.
 
-The guard blocks one turn. In a review it can block a follow-up after the first message was sent.
-Kai keeps any complete review already returned in that run and reports what was skipped. [Big changes](reviews.md#big-changes)
-
 ## Site upload limits
 
 These limits were observed on 2026-11-25. The site reports its own errors if an upload or message exceeds them.
-Use `--inline` for text you want to send without uploading files. A previous review still has a 5 MB cap in inline mode.
+Use `ask --inline` for text you want to send without uploading files.
 
 | Site limit | What kai does |
 |---|---|
-| 5 MB per uploaded file | Kai checks locally. It rejects oversize explicit ask or chat attachments and required workspace review material. A workspace review skips oversize full files with a warning. |
-| 32,000 estimated tokens per uploaded text file (128,000 characters) | The site estimates roughly four characters per token. Kai surfaces its rejection. Use inline review for a long diff or other large text. |
-| 10 files per message | Kai rejects asks with more than 10 uploads, caps chat attachment batches, and stages overflow review files in earlier messages. Automatic review follow-ups send at most 10 files per message. |
+| 5 MB per uploaded file | Kai checks locally. It rejects oversize explicit ask or chat attachments. |
+| 32,000 estimated tokens per uploaded text file (128,000 characters) | The site estimates roughly four characters per token. Kai surfaces its rejection. |
+| 10 files per message | Kai rejects asks with more than 10 uploads and caps chat attachment batches. |
 
 Filename extensions determine which types the site accepts. Kai adds `.txt` to text files with unsupported
 extensions and preserves folder paths. Attached text enters the model's context and can count again on later turns.

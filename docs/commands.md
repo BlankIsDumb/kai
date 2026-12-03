@@ -281,8 +281,8 @@ kai config set chat '{\"autopull\":true}'
 
 ### `review`
 
-Review a Git change or supplied patch against a brief, using the reviewer profile by default.
-See the review page for every flag, automatic follow-ups and saved reports. [Reviews](reviews.md)
+Review a Git change or supplied patch in a new chat, using the reviewer profile by default.
+See the review page for every flag, the automatic file round and saved reports. [Reviews](reviews.md)
 
 ```sh
 kai review --brief docs/briefs/phase-1.md --base HEAD --out review.md

@@ -6,7 +6,8 @@ import { SessionStore } from './auth/cookies.js';
 import { chatCommand } from './commands/chat.js';
 import { configCommand, configHelp } from './commands/config.js';
 import { manageCommand } from './commands/manage.js';
-import { runRequest, type AskOptions, type ReviewOptions, type SharedOptions } from './commands/request.js';
+import { runRequest, type AskOptions, type SharedOptions } from './commands/request.js';
+import { runReview, type ReviewOptions } from './commands/review.js';
 import { listCommand, showCommand } from './commands/threads.js';
 import { filesCommand, pullCommand } from './commands/workspace.js';
 import { failure, KaiError } from './errors.js';
@@ -117,12 +118,8 @@ requestOptions(program.command('review').description('Check a patch against a br
   .option('--include <path>', 'include another working-tree file (repeatable, relative to --repo or the current folder)', collect)
   .option('--diff-only', 'omit full changed files')
   .option('--max-findings <n>', 'maximum number of findings', numeric('Maximum findings', 1, 50, true), 10)
-  .option('--max-tokens <n>', 'maximum estimated review context tokens', numeric('Maximum tokens', 1000, 2_000_000, true))
-  .option('--fresh', 'start a new review chat')
-  .option('--thread <chat>', 'continue a chat by id or list number')
   .option('--previous <file>', 'attach an earlier .md or .json review')
   .option('--no-auto-files', 'skip the reviewer’s file requests')
-  .option('--inline', 'paste review material into one prompt')
   .option('--out <file>', 'save Markdown and a JSON sidecar, or only JSON for a .json path')
   .addOption(new Option('--fail-on <level>', 'which verdicts set exit code 10').choices(['fail', 'issues', 'never']).default('fail'))
   .addHelpText('after', '\n--brief, --guide, --diff, --previous and --out paths are relative to the current folder.')
@@ -131,8 +128,7 @@ requestOptions(program.command('review').description('Check a patch against a br
     if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
     options.baseExplicit = command.getOptionValueSource('base') === 'cli';
     options.noAutoFiles = options.autoFiles === false;
-    shared.maxInput ??= Number.MAX_SAFE_INTEGER;
-    process.exitCode = await runRequest(shared, options, [], run.signal, options);
+    process.exitCode = await runReview(shared, options, run.signal);
   });
 
 program.command('chat').description('Open an interactive chat (new, or --select an existing one)')

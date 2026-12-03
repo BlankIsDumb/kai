@@ -4,7 +4,7 @@ import { allowsBinaryUpload, binaryUploadMessage, maxFilesPerMessage, maxUploadB
 import type { Http } from '../api/http.js';
 import { KaiError } from '../errors.js';
 import { isMissing } from '../paths.js';
-import { binaryFile, checkPullPath, portablePath, pullPath } from './files.js';
+import { binaryFile, checkPullPath, portablePath, pullPath, utf8Text } from './files.js';
 import { gitBytes, gitRoot, outside, runGit } from './review.js';
 
 export type Attachment = { path: string; name: string; bytes: Uint8Array; chars: number };
@@ -74,7 +74,7 @@ export async function readAttachment(base: string, absolute: string, signal?: Ab
 export async function reviewRequestedAttachment(
   root: string, target: string | undefined, requested: string, attached: ReadonlySet<string>, signal: AbortSignal,
   inDiff: ReadonlySet<string> = new Set(),
-): Promise<{ file: Attachment } | { reason: string }> {
+): Promise<{ file: { path: string; size: number; text: string } } | { reason: string }> {
   // A trailing slash can identify a folder, but must never turn into a request for a file.
   const folderHint = /[\\/]$/.test(requested);
   const path = pullPath(root, requested.replace(/[\\/]+$/, ''));
@@ -83,7 +83,7 @@ export async function reviewRequestedAttachment(
   if (attached.has(path.path)) return { reason: 'already attached' };
   if (inDiff.has(path.path)) return { reason: 'a new file; complete in the diff' };
   const folder = { reason: 'a folder; ask for files' };
-  const binary = { reason: 'binary; add it with --include' };
+  const binary = { reason: 'binary' };
   const tooLarge = (size: number) => ({
     reason: 'too large for an automatic request (' + Math.ceil(size / 1024) + ' KB); add it with --include',
   });
@@ -121,8 +121,10 @@ export async function reviewRequestedAttachment(
     }
     // Recheck the bytes in case the working file or index changed between the size check and the read.
     if (bytes.byteLength > maxBytes) return tooLarge(bytes.byteLength);
-    if (binaryFile(path.path, bytes)) return binary;
-    return { file: prepareAttachment(path.path, bytes, root) };
+    if (binaryFile(path.path, bytes) || bytes.includes(0)) return binary;
+    const text = utf8Text(bytes);
+    if (text === undefined) return { reason: 'not UTF-8 text' };
+    return { file: { path: path.path, size: bytes.byteLength, text } };
   } catch (error) {
     signal.throwIfAborted();
     return { reason: 'not found' };

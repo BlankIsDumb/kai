@@ -208,7 +208,7 @@ test.each([
   ['**VERDICT**: FAIL', 'FAIL'], ['No verdict here.', 'UNKNOWN'],
 ])('parses the first verdict in %s', (value, expected) => expect(verdict(value)).toBe(expected));
 
-test('assembles review diff and current content from a temp Git repository', async context => {
+test('assembles review context and names a skipped binary file in a temp Git repository', async context => {
   try { await runGit(process.cwd(), ['--version']); } catch { return context.skip('Git is unavailable on PATH.'); }
   const dir = await tmp();
   await runGit(dir, ['init', '-q']);
@@ -228,6 +228,7 @@ test('assembles review diff and current content from a temp Git repository', asy
   // The untracked file is complete in the diff, so it isn't repeated as a full file.
   expect(result.files.map(file => file.label)).toEqual(['tracked.txt']);
   expect(result.inDiff).toEqual(['untracked.txt']);
+  expect(result.scopeLine).toContain(' Not included: binary.png (binary).');
   expect(inlineReview(result)).toContain('# BRIEF\nRequirement\n\n# DIFF');
   expect(inlineReview(result)).toContain('-old');
   expect(inlineReview(result)).toContain('+new again');
@@ -256,7 +257,7 @@ test('uses an explicit patch verbatim outside Git and includes its changed text 
     '\n\nScope: a supplied patch. Files outside this scope are not part of the change.\n\n# FULL FILES');
 });
 
-test('includes mode-only patch context and accepts an explicit include outside the review tree', async () => {
+test('includes mode-only patch context and inlines an explicit include outside the review tree', async () => {
   const home = await tmp();
   const dir = join(home, 'work');
   await mkdir(dir);
@@ -276,7 +277,7 @@ test('includes mode-only patch context and accepts an explicit include outside t
   expect(inlineReview(implicit)).toContain('<file path="run script.sh">\necho fixture\n\n</file>');
   expect(inlineReview(implicit)).not.toContain('Explicit context');
   const label = portablePath(outside);
-  const explicit = await assembleReview({ ...options, inline: true, include: ['../extra.txt'] }, dir);
+  const explicit = await assembleReview({ ...options, include: ['../extra.txt'] }, dir);
   expect(explicit.files.map(file => file.label)).toEqual(['run script.sh', label]);
   expect(inlineReview(explicit)).toContain('<file path="' + label + '">\nExplicit context\n</file>');
 });

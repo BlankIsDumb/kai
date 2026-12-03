@@ -1,6 +1,7 @@
 # Reviews
 
-Start with an implementation brief and a separate guide for settled decisions, review focus and files to read.
+Each `kai review` run uses one model and starts a new chat. The first message contains the brief, patch and
+selected text files. The reviewer is asked for a complete review in its first answer.
 
 ```sh
 kai review --repo ../my-app --brief docs/feature.md --guide docs/feature-review.md --base HEAD --include src/review-context.ts --json --out feature-review.md
@@ -27,46 +28,63 @@ kai review --brief docs/spec.md --staged --path src/
 ## Choose the material
 
 - `--repo <dir>` selects the Git repository containing the folder.
-- `--path <pathspec>` narrows a Git scope and can repeat. `--include <path>` adds working-tree context and can repeat.
-  Both are relative to the `--repo` folder, or the current folder if you omit `--repo`.
-- `--brief <file>` is required. `--guide <file>` is optional. Use `-` for one brief or guide to read it from stdin.
-  `--brief`, `--guide`, `--diff`, `--previous` and `--out` are relative to the current folder.
-- `--diff-only` omits full files from the initial message.
-- `--max-findings <n>` caps findings at 1–50. The default is 10.
-- `--inline` puts review material in the message. Workspace mode uploads `brief.md`, optional `review-guide.md`,
-  `changes.diff.txt`, an optional previous review and selected full files.
+- `--path <pathspec>` narrows a Git scope. `--include <path>` adds working-tree context. Both can repeat and are
+  relative to the `--repo` folder, or the current folder if you omit `--repo`.
+- `--brief <file>` is required. Repeat it to amend earlier requirements with later briefs. `--guide <file>`
+  gives the reviewer settled decisions, review focus and files to read. Use `-` for one brief or guide to read stdin.
+- `--brief`, `--guide`, `--diff`, `--previous` and `--out` paths are relative to the current folder.
+- `--diff-only` omits full copies of changed files. Explicit includes are still sent. Kai marks a new file as
+  complete in the diff when its added text matches the selected file, treating CRLF and LF as equivalent.
+  Kai omits the duplicate full copy by default.
+- `--max-findings <n>` accepts 1–50 and defaults to 10.
 
-Repeat `--brief` to add a fix brief to the main brief. Later briefs amend earlier ones, and kai sends them together
-as `brief.md`. The first brief identifies the review, so adding a fix brief can continue the same chat.
+Kai checks the inputs before sending. Briefs and guides must be readable, nonempty UTF-8 text. A diff must
+contain a change and decode as UTF-8. A supplied patch needs a changed hunk or Git metadata for a rename,
+copy, file creation, deletion or mode change. Kai refuses a diff consisting entirely of binary changes.
+File deletions, renames, copies and mode changes count as reviewable changes even if Git adds a binary
+marker. Each explicit include must be a readable regular UTF-8 text file. Binary and non-UTF-8 full copies
+of changed files are skipped and named in the scope line.
 
-```sh
-kai review --brief docs/briefs/feature.md --brief docs/briefs/feature-fixes.md
-```
+### Round 2 and later
 
-A reviewer can ask for missing context with `needFiles`. Kai can send up to 20 additional Git-tracked text files across
-two extra file rounds in the same chat. Each file can be up to 64 KB and the run can send up to 160 KB of requested files.
-Automatic requests read the selected commit or index with `--commit`, `--range` or `--staged`.
-Use `--include` to add larger files or supported binary attachments explicitly in workspace mode.
-Use `--no-auto-files` to skip automatic file fulfillment.
+Pass an earlier Markdown report, JSON sidecar or review JSON from stdout using `--previous`. Each round
+starts a new chat. The reviewer checks whether earlier findings are fixed, then reports new or still-open
+findings. A kai result with a valid verdict supplies its round number. Other accepted reports start at
+round 2.
 
-## Continue a review
-
-Run the same repository and first brief again within 14 days to continue the review.
-
-```text
-$ kai review --brief docs/spec.md --staged
-kai: review round 2, continuing chat CHAT_ID (use --fresh for a new review)
-```
-
-`--fresh` opens a new review. `--thread <chat>` selects an existing chat by ID or last-list number.
-A stdin brief needs `--thread` to continue. `--previous <file>` attaches a Markdown or JSON review and
-starts round 2 in a new chat by default.
+The previous report must be readable, nonempty UTF-8 and at most 5 MB. A `.json` file must contain a JSON
+object. Kai recognizes its JSON results by content regardless of the file extension and refuses one with no
+valid verdict. A report with verdict `FAIL` can be used for the next round.
 
 ```sh
-kai review --brief docs/spec.md --staged --fresh
-kai review --brief docs/spec.md --staged --previous feature-review.json
-kai review --brief docs/spec.md --thread 2
+kai review --brief docs/spec.md --brief docs/fixes.md --staged --previous feature-review.json
 ```
+
+## Automatic file requests
+
+The reviewer can ask for missing paths in `needFiles`. Kai can send one file round in the same chat, with up
+to 20 tracked UTF-8 text files, 64 KB per file and 160 KB total. Requests use the selected snapshot for commit,
+range and staged reviews. Kai skips paths that look like secrets, files already sent in full and new files marked
+complete in the diff. Larger text files can be passed up front with `--include`. Use `--no-auto-files` to disable
+the round.
+
+The updated review must come from the same chat and model. Kai must successfully read the saved messages
+and match the updated answer. A summary created before that answer blocks the update if it covers the
+original prompt or first answer, or if Kai couldn't identify the original prompt in the first read. The JSON
+field `review.fileRound` records what happened.
+
+| Value | Meaning |
+|---|---|
+| `none` | No files were requested, or automatic file requests were disabled. |
+| `skipped` | No requested files could be sent, or the chat ID was unavailable. |
+| `updated` | The file round returned a verified review. |
+| `kept-first` | The file round could not replace the first review. A warning gives the reason. |
+| `failed` | The file round failed and the first answer had no review. |
+
+GPT 6.1 Sol charges $2 per million uncached input tokens, $0.10 per million cached input tokens and $10 per
+million output tokens. A file round sent seconds after the first answer reads most of the chat from cache.
+A second review round run hours later starts a new chat and pays full price.
+[Measured prices and cache usage](API-NOTES.md#6-threads-and-message-history-verified-live-2026-11-23)
 
 ## Model and request flags
 
@@ -75,69 +93,61 @@ kai review --brief docs/spec.md --thread 2
 | `-m, --model <id>` | Set the requested model ID. |
 | `-e, --effort <level>` | Set `low`, `medium` or `high` reasoning effort. |
 | `-p, --profile <name>` | Select a profile. The default is `reviewer`. |
-| `--max-cost <pct>` | Cap the estimated percentage of daily budget per turn. |
+| `--max-cost <pct>` | Limit the first message's estimated share of the daily budget. |
 | `--allow-swap` | Permit an Economy Mode model swap. |
 | `--force` | Skip kai’s cost and quota guards. Site limits still apply. |
-| `--max-input <chars>` | Cap the assembled prompt length. |
-| `--max-tokens <n>` | Cap estimated review context at the chosen value, from 1,000 to 2,000,000 tokens. |
+| `--max-input <chars>` | Refuse if the assembled prompt exceeds this many characters. |
 | `--lock-wait <sec>` | Set the request lock wait. The default is 600 seconds. |
 | `--no-lock` | Skip the request lock. |
-| `--timeout <sec>` | Set the stream timeout. The default is 900 seconds. |
+| `--timeout <sec>` | Set the stream timeout. The default is 900 seconds per message. |
+| `--json` | Print the result as JSON. |
+| `--quiet` | Suppress normal stderr diagnostics. |
 
-Review turns run with web search off.
+Kai checks cost once, before the first message. Web search is off for both messages.
+
+## Big changes
+
+There is no default prompt size cap. At 150,000 estimated tokens, kai warns before sending. The breakdown
+counts the diff, full files, brief and guide, previous report and 8,000 tokens of fixed overhead. Use
+`--max-input` to set a character limit for the assembled prompt. Kai sends the material in full or refuses it.
 
 ## Reports and exit codes
 
-The reviewer replies with a fenced JSON block. Kai renders it as Markdown for the terminal and `--out review.md`.
-Kai shows the raw reply if the block is missing or invalid. `--json` keeps the raw reply in `text` and adds a `review`
-object with `json` (`ok`, `missing` or `invalid`), `round`, `requirements`, `unrequested`, `findings`,
-`previous`, `nits` and `requestedFiles`. Each requested file has a `path`, `sent` flag and `reason`.
-Kai drops malformed list entries. Structured lists are null if the block is missing or invalid.
+Kai renders an accepted fenced JSON review as Markdown. `--json` includes its redacted raw text in `text`.
+If no review was accepted, `text` holds the latest nonempty redacted answer. Human mode prints that answer
+before reporting the error. JSON includes `warnings`, the first message's `estimate`, and `review` with the
+round, structured findings, `fileRound` and `requestedFiles` (each with a path, sent flag and reason).
 
-`--out review.md` also writes `review.json` next to it. The sidecar contains the review fields plus `verdict`, `model`,
-`threadId` and `usage`. `--out review.json` writes the sidecar alone. JSON results include `warnings[]`.
-Saved reports include the review warnings and list requested files with their skip reasons.
+`--out review.json` writes just the JSON sidecar. `--out review.md` writes the sidecar first and the Markdown
+report second. Each write is independent. `outFiles` lists the paths written, and `out` is set when the
+requested path was written. The sidecar includes `fileRound` among the review fields and an `error` field
+that is null or contains a code and message. Without a review, the sidecar includes `text` and the Markdown
+includes the error and redacted answer.
 
-`--fail-on fail` is the default and returns exit 10 for `FAIL`. `--fail-on issues` returns exit 10 for `FAIL`
-or `PASS WITH ISSUES`. `--fail-on never` leaves the exit code unaffected by the verdict.
-Other request failures use the regular exit codes. [Exit codes](commands.md#exit-codes)
+Ctrl-C returns 130 and preserves any review already accepted. With a review in hand, later failures are
+warnings. The default `--fail-on fail` returns 10 for `FAIL`. Use `--fail-on issues` to include
+`PASS WITH ISSUES`, or `--fail-on never` to leave the exit code unaffected by the verdict.
+
+| Exit | Review outcome |
+|---|---|
+| 0 | A review was accepted and its verdict did not match `--fail-on`. |
+| 1 | Invalid input, API or local error, or no valid review JSON. |
+| 2 | Sign-in or authentication failed. |
+| 3 | The first message was blocked by the local budget guard. |
+| 4 | The site reported quota exhaustion before delivering a review. |
+| 5 | A model swap was refused before sending, or the file round's answer came from a different model and there was no first review. |
+| 6 | The answer was cut off and there was no earlier accepted review. |
+| 7 | The site's protocol changed, or the file round's answer couldn't be verified and there was no first review. |
+| 8 | A connection error stopped the run without a review. |
+| 10 | The accepted verdict matched `--fail-on`. |
+| 130 | The run was interrupted with Ctrl-C. |
 
 ```sh
 kai review --brief docs/spec.md --json --out review.json --fail-on issues
 ```
 
-## Big changes
-
-`--inline` pastes review text into one message and avoids upload limits. It still applies the 5 MB per-file cap
-to `--previous`. In workspace mode, kai stages review material over several messages when it exceeds 10 files.
-A staged review can cost more. New files are sent once inside the diff when it holds their full text, unless you
-also pass them with `--include`. [Upload limits](limits.md#site-upload-limits)
-
-Kai has no default review-context cap. At 150,000 estimated tokens it warns before uploading or staging.
-The warning lists the diff, full files, brief and guide, any previous review, chat so far and 8,000 tokens of
-fixed overhead. The estimate includes context from `--thread` and automatic continuation.
-Use `--max-tokens` to refuse an initial review above an explicit limit, or `--max-input` to limit prompt characters.
-
-```sh
-kai review --brief docs/spec.md --inline
-kai review --brief docs/spec.md --max-tokens 200000
-```
-
-Kai asks for a complete verdict immediately on big reviews. A later size or budget refusal keeps the latest
-complete review from this run when one exists. Kai warns about the skipped request and applies `--fail-on` to
-the kept verdict. If the reviewer only asked for files, kai reports the refusal and the cost so far when known.
-
-Kai sends only the new message. Each sent follow-up can count the whole chat again for billing and context.
-A Luna follow-up seconds later got a cache discount of about 1/8 of the uncached rate for the cached part
-on 2026-11-24. A Sol round 2 three hours later on 2026-11-25 got no cache discount and cost about as much as round 1.
-Pass likely files up front with `--include` to save the extra turn in either case. [API notes](API-NOTES.md#25-uploads-go-into-the-models-workspace-verified-live-2026-11-24)
-
 ## Agents
 
-Use `--json` and check the exit code. Prefer `-p reviewer` for review workloads. Run one request at a time.
-The default lock queues overlapping requests from other processes. For incremental responses, `kai ask --stream-json`
-emits NDJSON and ends with a result event.
-
-`TRUNCATED` means the result contains what the model produced before reaching its output limit. `BUDGET` means kai
-refused a turn before sending it. Check the estimate and remaining quota before retrying.
-A Claude Code skill for agent reviews exists in the author's setup.
+Use `--json` and check the exit code. Run one model per review. To compare models, run each model in
+sequence with its own output path. The default request lock queues overlapping commands and holds through
+accounting. Use `kai ask --stream-json` for incremental responses to one-off prompts.

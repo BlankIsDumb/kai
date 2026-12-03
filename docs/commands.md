@@ -1,6 +1,6 @@
 # Commands
 
-Use `-h` or `--help` on any command. Use `-V` or `--version` at the top level to print kai’s version.
+Use `-h` or `--help` on any command. Use `-V` or `--version` at the top level to print kai's version.
 `--json` prints machine-readable output wherever supported. `--quiet` suppresses normal stderr diagnostics.
 `--stream-json` is only for `ask`. Choose either `--json` or `--stream-json`.
 
@@ -109,10 +109,10 @@ kai chat --select CHAT_ID --history 4 --full
 | Command | What it does |
 |---|---|
 | `/help [command]` | Show commands and keys or get details for one command. |
-| `/attach [paths…]` | Stage local files or Git-tracked folders for the next send, or list what’s staged. |
+| `/attach [paths…]` | Stage local files or Git-tracked folders for the next send, or list what's staged. |
 | `/detach <path>` or `/detach --all` | Remove a staged path or clear the staging list. |
 | `/files` | List workspace files. |
-| `/pull [--to <dir>] [paths…]` | Save the last answer’s files or the latest versions of named paths. |
+| `/pull [--to <dir>] [paths…]` | Save the last answer's files or the latest versions of named paths. |
 | `/autopull [on\|off]` | Show or save the automatic download setting. |
 | `/model [id]` | Show model estimates or select a model by ID or unique substring. |
 | `/effort [low\|medium\|high]` | Show or change reasoning effort. |
@@ -165,12 +165,18 @@ echo "Explain how recursion works" | kai ask -
 | `-p, --profile <name>` | Use a config profile. |
 | `--max-cost <pct>` | Cap the estimated percentage of daily budget. |
 | `--allow-swap` | Permit an Economy Mode model swap. |
-| `--force` | Skip kai’s estimated cost guard and local quota check. Site limits still apply. |
+| `--force` | Skip kai's estimated cost guard and local quota check. Site limits still apply. |
 | `--max-input <chars>` | Cap the assembled prompt. The default is 600,000 characters. |
 | `--lock-wait <sec>` | Set the request lock wait. The default is 600 seconds. |
 | `--no-lock` | Skip the request lock. |
 | `--timeout <sec>` | Set the stream timeout. The default is 900 seconds. |
 | `--stream-json` | Emit NDJSON events and finish with a result event. |
+
+#### Attachments
+
+`ask -f` and chat's `/attach` upload files into the chat's workspace. Attached text is available to the model in the
+message. Text filenames with unsupported extensions get a `.txt` suffix. You can also attach common images, PDFs,
+DOCX and XLSX. Use `ask --inline` to paste text into the prompt instead. [Upload limits](limits.md#site-upload-limits)
 
 ### `list`
 
@@ -185,7 +191,7 @@ kai list --search physics
 
 ### `show`
 
-Print a chat’s history. Use `--history <n>` for 1–500 recent messages (default 10) or `--all` for the whole chat.
+Print a chat's history. Use `--history <n>` for 1–500 recent messages (default 10) or `--all` for the whole chat.
 Use `--full` to show full text and `--reasoning` to include available reasoning.
 When the site has summarized earlier messages of a long chat, the summary appears as one line, and `--json` includes its text.
 
@@ -216,12 +222,8 @@ kai pull 2 notes/report.md
 kai pull 2 --all --to output
 ```
 
-#### Attachments
-
-Uploads go into the chat’s workspace. Attached text is available to the model in the message.
-Text filenames with unsupported extensions get a `.txt` suffix. You can also attach common images, PDFs, DOCX and XLSX.
-Use `ask --inline` to paste text into the prompt. `/autopull on` saves the download preference for future interactive chats.
-Use `ask --pull <dir>` for automatic downloads from a one-off prompt. [Upload limits](limits.md#site-upload-limits)
+For automatic downloads, use `ask --pull <dir>` for a one-off prompt, or `/autopull on` in `kai chat`, which saves
+the setting for future chats.
 
 ## Preferences
 

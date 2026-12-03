@@ -56,7 +56,7 @@ const outputFlags = [
 ] as const;
 for (const [flags, description] of outputFlags) program.option(flags, description);
 
-const lockWaitOption = () => new Option('--lock-wait <sec>', 'seconds to wait for the request lock')
+const lockWaitOption = (description = 'seconds to wait for the request lock') => new Option('--lock-wait <sec>', description)
   .argParser(numeric('Lock wait', 0));
 
 function requestCompatibilityOptions(command: Command, hidden = false, review = false) {
@@ -89,7 +89,8 @@ function requestOptions(command: Command, review = false) {
     .option('-m, --model <id>', 'requested model')
     .addOption(new Option('-e, --effort <level>', 'reasoning effort').choices(['low', 'medium', 'high']))
     .option('-p, --profile <name>', 'use a config profile')
-    .option('--max-cost <pct>', 'maximum estimated percent of the daily budget', numeric('Max cost', 0))
+    .option('--max-cost <pct>', review ? 'maximum estimated percent of the daily budget for the first message'
+      : 'maximum estimated percent of the daily budget', numeric('Max cost', 0))
     .option('--allow-swap', 'permit an Economy Mode swap')
     .option('--timeout <sec>', 'chat stream timeout', numeric('Timeout', 1, 2_147_483, true), 900);
 }
@@ -116,10 +117,10 @@ requestOptions(program.command('review').description('Check a patch against a br
   .option('--diff <patch-file>', 'use a supplied patch')
   .option('--path <pathspec>', 'limit the Git scope (repeatable, relative to --repo or the current folder)', collect)
   .option('--include <path>', 'include another working-tree file (repeatable, relative to --repo or the current folder)', collect)
-  .option('--diff-only', 'omit full changed files')
+  .option('--diff-only', 'omit full copies of changed files (--include files are still sent)')
   .option('--max-findings <n>', 'maximum number of findings', numeric('Maximum findings', 1, 50, true), 10)
-  .option('--previous <file>', 'attach an earlier .md or .json review')
-  .option('--no-auto-files', 'skip the reviewer’s file requests')
+  .option('--previous <file>', 'an earlier review report (kai JSON or Markdown) to check in this round')
+  .option('--no-auto-files', 'skip the reviewer’s file round')
   .option('--out <file>', 'save Markdown and a JSON sidecar, or only JSON for a .json path')
   .addOption(new Option('--fail-on <level>', 'which verdicts set exit code 10').choices(['fail', 'issues', 'never']).default('fail'))
   .addHelpText('after', '\n--brief, --guide, --diff, --previous and --out paths are relative to the current folder.')
@@ -201,10 +202,11 @@ manage(program.command('login').description('Sign in to your university account'
   .option('--browser', 'use Playwright as a fallback')
   .option('--headed', 'show the browser'));
 manage(program.command('logout').description('Clear local session cookies')
-  .addOption(lockWaitOption())
+  // The default stays out of Commander so a global --lock-wait still applies; manage() falls back to 600.
+  .addOption(lockWaitOption('seconds to wait for the request lock (default: 600)'))
   .option('--forget', 'also remove saved credentials'));
 manage(program.command('status').description('Check your session and show local paths'));
-manage(program.command('quota').description('Show remaining daily and weekly quota'));
+manage(program.command('quota').description('Show the remaining daily, site-bar and weekly quota'));
 manage(program.command('models').description('List model costs')
   .addOption(new Option('--sort <order>', 'sort rows').choices(['cost', 'name']).default('name')));
 manage(program.command('doctor').description('Check local setup and site compatibility')

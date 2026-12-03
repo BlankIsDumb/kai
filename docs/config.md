@@ -46,7 +46,7 @@ Use `kai models` for a list from the site.
 ## Profiles
 
 Profiles override the defaults. CLI flags override the selected profile. Fields that a profile leaves out
-inherit the defaults. Setting a profile’s `maxCost` to `none` explicitly clears the inherited cost cap for that profile.
+inherit the defaults. Setting a profile's `maxCost` to `none` explicitly clears the inherited cost cap for that profile.
 
 | Profile | Model | Effort |
 |---|---|---|
@@ -140,7 +140,7 @@ The saved password stays in the keychain. Run kai logout --forget first to remov
 
 ## Site personalization
 
-The site’s **Settings → Customization** (Your Name, AI Personality, Additional Context) applies to every
+The site's **Settings → Customization** (Your Name, AI Personality, Additional Context) applies to every
 request kai sends, including `kai review`. This was verified on 2026-11-26.
 Use those settings for standing instructions. Keep them free of rules about output format or language because
-a review must answer in kai’s JSON format.
+a review must answer in kai's JSON format.

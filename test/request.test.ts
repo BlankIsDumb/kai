@@ -28,7 +28,7 @@ const fixture = (name: string) => readFile(join('docs', 'fixtures', name), 'utf8
 const { paths } = localPaths;
 const scratch: string[] = [];
 const shared: SharedOptions = { maxInput: 600_000, lockWait: 0, lock: true, json: true, quiet: true };
-const ask = { timeout: 30 };
+const ask = { timeout: 30, raw: true };
 const fixtureThread = 'TMtYWB_eUvllGCXcOwtl9';
 const fixtureMessage = 'kWC9e5q03F6aU9nJO4KV5';
 const messagesId = 'd'.repeat(64);
@@ -123,15 +123,37 @@ async function setup(events: string | (string | Response)[], economyEnabled = fa
 async function capture(fn: () => Promise<number>, machine = true) {
   const stdout: string[] = [];
   const stderr: string[] = [];
-  const out = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { stdout.push(String(chunk)); return true; });
-  const err = vi.spyOn(process.stderr, 'write').mockImplementation(chunk => { stderr.push(String(chunk)); return true; });
+  const writes: [string, string][] = [];
+  const out = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => {
+    stdout.push(String(chunk)); writes.push(['stdout', String(chunk)]); return true;
+  });
+  const err = vi.spyOn(process.stderr, 'write').mockImplementation(chunk => {
+    stderr.push(String(chunk)); writes.push(['stderr', String(chunk)]); return true;
+  });
   try {
     const exit = await fn();
     const events = machine ? stdout.join('').trim().split('\n').map(line => JSON.parse(line)) : [];
-    return { exit, events, stderr, stdout: stdout.join('') };
+    return { exit, events, stderr, stdout: stdout.join(''), writes };
   } finally {
     out.mockRestore();
     err.mockRestore();
+  }
+}
+
+async function withStdoutTty<T>(isTTY: boolean, run: () => Promise<T>) {
+  const keys = ['isTTY', 'columns', 'rows'] as const;
+  const previous = keys.map(key => Object.getOwnPropertyDescriptor(process.stdout, key));
+  const values = [isTTY, 100, 30];
+  keys.forEach((key, index) =>
+    Object.defineProperty(process.stdout, key, { configurable: true, value: values[index] }));
+  try {
+    return await run();
+  } finally {
+    keys.forEach((key, index) => {
+      const descriptor = previous[index];
+      if (descriptor) Object.defineProperty(process.stdout, key, descriptor);
+      else Reflect.deleteProperty(process.stdout, key);
+    });
   }
 }
 
@@ -608,6 +630,53 @@ test('only human streamed answers strip terminal controls', async () => {
   expect(ndjson.events.filter(event => event.type === 'text').map(event => event.delta)).toEqual([delta, '\x1b']);
 });
 
+test.each(['stop', 'length', 'error'])('formatted ask completes a pending line on %s before reporting status', async reason => {
+  vi.stubEnv('NO_COLOR', '1');
+  const end = reason === 'error' ? { type: 'error', errorText: 'fixture stream failure' } : { type: 'finish', finishReason: reason };
+  await setup(sse(
+    { type: 'tool-input-available', toolName: 'read_file', toolCallId: 'tool', input: { path: 'one\x1b[31m\ntwo\tthree' } },
+    { type: 'text-delta', id: 'p', delta: '**held fixture-' },
+    { type: 'tool-output-available', toolCallId: 'tool', output: {} },
+    { type: 'text-delta', id: 'p', delta: 'dummy-credential answer**' },
+    end, '[DONE]',
+  ));
+  vi.stubEnv('KAI_PASSWORD', 'fixture-dummy-credential');
+  const result = await withStdoutTty(true, () => capture(() => runRequest({ ...shared, json: false, quiet: false },
+    { ...ask, raw: false }, ['question'], signal()), false));
+  expect(result.stdout).toBe('held [redacted] answer\n');
+  const tool = result.writes.findIndex(([channel, text]) => channel === 'stderr' && text === '· read_file one two three\n');
+  expect(tool).toBeGreaterThanOrEqual(0);
+  expect(result.writes[tool + 1]).toEqual(['stdout', 'held [redacted] answer\n']);
+  expect(result.stderr).toContain('\n');
+  expect(result.stderr.join('')).toContain('— gpt-6-1-sol · effort medium');
+  if (reason === 'error') expect(result.stderr.join('')).toContain('fixture stream failure');
+  if (reason === 'length') expect(result.stderr.join('')).toContain('finish reason: length');
+  expect(result.exit === 0).toBe(reason === 'stop');
+});
+
+test('ask keeps piped and machine bytes, drops the internal SSE marker, and honours quiet and reasoning', async () => {
+  vi.stubEnv('NO_COLOR', '1');
+  const text = '**before**<think>private</think>**after**';
+  await setup(sse({ type: 'text-delta', id: 'one', delta: '**before**' },
+    { type: 'text-delta', id: 'two', delta: '<think>private</think>**after**' },
+    { type: 'text-end', id: 'two' }, { type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const run = (opts: Partial<SharedOptions>, reasoning = false) =>
+    runRequest({ ...shared, ...opts }, { ...ask, raw: false, reasoning }, ['question'], signal());
+  const piped = await withStdoutTty(false, () => capture(() => run({ json: false }), false));
+  expect(piped.stdout).toBe(text + '\n');
+  const json = await withStdoutTty(true, () => capture(() => run({ json: true })));
+  expect(json.events[0].text).toBe(text);
+  const ndjson = await withStdoutTty(true, () => capture(() => run({ json: false, streamJson: true })));
+  expect(ndjson.events.filter(event => event.type !== 'warning').map(event => event.type))
+    .toEqual(['start', 'text', 'text', 'result']);
+  const hidden = await withStdoutTty(true, () => capture(() => run({ json: false }), false));
+  expect(hidden.stdout).toBe('before\n· thinking hidden (use --reasoning to show it)\nafter\n');
+  expect(hidden.stderr).toEqual([]);
+  const shown = await withStdoutTty(true, () => capture(() => run({ json: false }, true), false));
+  expect(shown.stdout).toBe('before\n  private\nafter\n');
+  expect(shown.stderr).toEqual([]);
+});
+
 test.each([
   ['FAIL', 'fail', 10], ['FAIL', 'never', 0], ['PASS WITH ISSUES', 'fail', 0], ['PASS WITH ISSUES', 'issues', 10],
 ] as const)('preserves exit status for a %s verdict and --fail-on %s', async (verdict, failOn, exit) => {
@@ -615,6 +684,19 @@ test.each([
   const result = await run({ failOn });
   expect(result.exit).toBe(exit);
   expect(result.events[0]).toMatchObject({ verdict, ok: exit === 0, review: { json: 'ok' } });
+});
+
+test('review emits its Markdown report unchanged on a formatting-capable TTY', async () => {
+  const raw = '# Review\n\n**Summary with Markdown**\n\n' + jsonBlock({ verdict: 'PASS' });
+  const events = reviewAnswer({}, { raw }).replace('data: {"type":"finish"',
+    'data: {"type":"text-end","id":"text"}\n\ndata: {"type":"finish"');
+  const { run } = await reviewFixture([events]);
+  const result = await withStdoutTty(true, () => run({}, { json: false }));
+  expect(result.exit).toBe(0);
+  expect(result.stdout).toBe([
+    'VERDICT: PASS', '', '## REQUIREMENTS', '- none', '', '## UNREQUESTED CHANGES', '- none',
+    '', '## FINDINGS', '- none', '', '## NITS', '- none', '',
+  ].join('\n'));
 });
 
 test('keeps a valid JSON FAIL verdict when needFiles contains a malformed entry', async () => {

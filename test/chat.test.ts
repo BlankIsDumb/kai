@@ -10,12 +10,15 @@ import type { Economy, Estimates, Quota } from '../src/api/data.js';
 import { Discovery } from '../src/api/discovery.js';
 import { Http } from '../src/api/http.js';
 import { decodeServerFn } from '../src/api/seroval.js';
+import { ChatStream } from '../src/api/sse.js';
 import type { Message, Thread } from '../src/api/threads.js';
 import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
+import { ChatRenderer } from '../src/chat/render.js';
 import { chatCommand } from '../src/commands/chat.js';
 import * as request from '../src/commands/request.js';
 import { paths } from '../src/paths.js';
 import { renderHistory } from '../src/render/history.js';
+import { StreamRenderer } from '../src/render/stream.js';
 import { readListCache } from '../src/util/chatref.js';
 import { readHistory } from '../src/util/history.js';
 import { takeLock } from '../src/util/lock.js';
@@ -80,30 +83,33 @@ async function temp() {
   return dir;
 }
 
-function terminal() {
+function terminal(prompt = '› ', columns = 100) {
   const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn() });
-  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
-  const stderr = Object.assign(new PassThrough(), { isTTY: true });
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns, rows: 30 });
+  const stderr = Object.assign(new PassThrough(), { isTTY: true, columns, rows: 30 });
   const io = { stdin, stdout, stderr };
   const log = { stdout: '', stderr: '', all: '' };
+  let promptAt = -1;
   const waiters = new Set<() => void>();
   for (const channel of ['stdout', 'stderr'] as const) {
     io[channel].on('data', chunk => {
-      log[channel] += String(chunk);
-      log.all += String(chunk);
+      const text = String(chunk);
+      if (channel === 'stdout' && text.endsWith(prompt) && !text.includes('\n')) promptAt = log.all.length;
+      log[channel] += text;
+      log.all += text;
       for (const waiter of waiters) waiter();
     });
   }
   const waitFor = (text: string, from = 0) => new Promise<void>(done => {
     const check = () => {
-      if (!log.all.includes(text, from)) return;
+      if (text === prompt ? promptAt < from : !log.all.includes(text, from)) return;
       waiters.delete(check);
       done();
     };
     waiters.add(check);
     check();
   });
-  const send = (line: string, until = '› ') => {
+  const send = (line: string, until = prompt) => {
     const from = log.all.length;
     stdin.write(line + '\r');
     return waitFor(until, from);
@@ -199,13 +205,14 @@ async function setup() {
     throw new Error('Unexpected fetch in offline chat test');
   });
 
-  async function open(flags: Partial<Parameters<typeof chatCommand>[0]> = {}) {
-    const tty = terminal();
+  async function open(flags: Partial<Parameters<typeof chatCommand>[0]> = {}, columns = 100,
+    prompt = flags.raw === false ? '▌ ' : '› ') {
+    const tty = terminal(prompt, columns);
     const controller = new AbortController();
-    const exit = chatCommand({ timeout: 30, lockWait: 0, ...flags }, controller.signal, tty.io, home);
+    const exit = chatCommand({ timeout: 30, lockWait: 0, raw: true, ...flags }, controller.signal, tty.io, home);
     running.push({ controller, exit });
     // If startup unexpectedly ends, surface its diagnostic instead of waiting for a prompt.
-    await Promise.race([tty.waitFor('› '), exit.then(code => {
+    await Promise.race([tty.waitFor(prompt), exit.then(code => {
       throw new Error('Chat exited ' + code + ' before prompting.\n' + tty.log.all);
     })]);
     return { ...tty, exit, controller, async quit(command = '/exit') {
@@ -218,6 +225,199 @@ async function setup() {
   return { storage, open, chats, options, estimates, economy, quota, messages, thread, threadCalls,
     searches, textEvents, toolEvents, messageId, fetcher, get quotaCalls() { return quotaCalls; } };
 }
+
+test('formatted chat prints a status and continuation bar and keeps slash commands off the answer path', async () => {
+  const api = await setup();
+  const tty = await api.open({ raw: false });
+  const first = 'gpt-6-1-sol · medium · 17%\n';
+  expect(tty.log.stdout).toContain(first);
+  const from = tty.log.stdout.length;
+  await tty.send('first\\');
+  expect(tty.log.stdout.slice(from)).not.toContain(first);
+  expect(tty.log.stdout.slice(from)).toContain('▌ ');
+  await tty.send('second');
+  expect(api.chats[0]?.message.parts[0]?.text).toBe('first\nsecond');
+  expect(tty.log.stdout).toMatch(/\n\n── [^\n]+\npong\n/u);
+  expect(tty.log.stderr).toMatch(/\n— .* tok/u);
+  const headers = tty.log.stdout.match(/── [^\n]+─\n/gu)?.length;
+  await tty.send('/reasoning');
+  expect(tty.log.stdout).toContain('Reasoning: off\n');
+  expect(tty.log.stdout.match(/── [^\n]+─\n/gu)).toHaveLength(headers!);
+  await tty.send('//literal');
+  expect(api.chats[1]?.message.parts[0]?.text).toBe('/literal');
+  await tty.quit();
+});
+
+test('formatted chat uses the model event for its header, otherwise it uses the requested model', async () => {
+  const api = await setup();
+  api.options.events = api.textEvents.replace(/^data: .*"data-modelname".*\n\n/m, '');
+  const tty = await api.open({ raw: false }, 41);
+  await tty.send('first');
+  expect(tty.log.stdout).toMatch(/^── gpt-6-1-sol ─+$/mu);
+  api.options.events = 'data: ' + JSON.stringify({ type: 'data-modelname', data: 'Model\x1b[31m\nDisplay\tName' }) +
+    '\n\n' + api.options.events;
+  await tty.send('second');
+  expect(tty.log.stdout).toMatch(/^── Model Display Name ─+$/mu);
+  await tty.quit();
+});
+
+test('formatted chat keeps thinking hidden across tools and applies /reasoning to later answers and history', async () => {
+  const api = await setup();
+  const events = [
+    { type: 'tool-input-available', toolCallId: 'tool1', toolName: 'web_search', input: {} },
+    { type: 'tool-output-available', toolCallId: 'tool1', output: {} },
+    { type: 'text-delta', id: 'p', delta: '<thi' },
+    { type: 'tool-input-available', toolCallId: 'tool2', toolName: 'read_file', input: { path: 'sample.txt' } },
+    { type: 'tool-output-available', toolCallId: 'tool2', output: {} },
+    { type: 'text-delta', id: 'p', delta: 'nking>\nprivate line</thinking>**public answer**' },
+  ].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n';
+  api.options.events = events;
+  api.messages[1]!.parts.push({ type: 'reasoning', text: 'fixture history reasoning' });
+  const tty = await api.open({ raw: false, select: threadId });
+  expect(tty.log.stdout).not.toContain('fixture history reasoning');
+  const from = tty.log.all.length;
+  await tty.send('hidden');
+  const output = tty.log.all.slice(from);
+  expect(output).not.toContain('private line');
+  expect(output.indexOf('── ')).toBeLessThan(output.indexOf('· web_search'));
+  expect(output.indexOf('· read_file sample.txt')).toBeLessThan(output.indexOf('public answer'));
+  expect(tty.log.stdout).toContain('thinking hidden (use /reasoning on to show it)');
+  expect(tty.log.stdout).toContain('public answer\n');
+  await tty.send('/reasoning on');
+  await tty.send('shown');
+  expect(tty.log.stdout).toContain('  private line\npublic answer\n');
+  const beforeHistory = tty.log.stdout.length;
+  await tty.send('/history 1');
+  expect(tty.log.stdout.slice(beforeHistory)).toMatch(/^── /mu);
+  expect(tty.log.stdout.slice(beforeHistory)).toContain('fixture history reasoning');
+  const beforeSelect = tty.log.stdout.length;
+  await tty.send('/select ' + threadId);
+  expect(tty.log.stdout.slice(beforeSelect)).toContain('fixture history reasoning');
+  await tty.send('/reasoning off');
+  expect(tty.log.stdout).toContain('Reasoning: off\n');
+  await tty.quit();
+  const reopened = await api.open({ raw: false, reasoning: true, select: threadId });
+  expect(reopened.log.stdout).toContain('fixture history reasoning');
+  await reopened.quit();
+});
+
+test('live chat draws a held table at text-end before a tool and later text', async () => {
+  vi.stubEnv('NO_COLOR', undefined);
+  vi.useFakeTimers();
+  const { io, log } = terminal('▌ ');
+  const render = new ChatRenderer(io, text => text, false, true);
+  const stream = new ChatStream(render.event);
+  const event = (data: unknown) => Buffer.from('data: ' + JSON.stringify(data) + '\n\n');
+  let held: { stdout: string; stderr: string } | undefined;
+  async function* source() {
+    yield event({ type: 'text-delta', id: 'one', delta: '| A |\n| -- |\n| first |' });
+    held = { stdout: log.stdout, stderr: log.stderr };
+    yield event({ type: 'text-end', id: 'one' });
+    yield event({ type: 'tool-input-available', toolCallId: 'tool', toolName: 'read_file', input: { path: 'sample.txt' } });
+    yield event({ type: 'tool-output-available', toolCallId: 'tool', output: {} });
+    yield event({ type: 'text-delta', id: 'two', delta: 'After' });
+    yield event({ type: 'text-end', id: 'two' });
+    yield Buffer.from('data: [DONE]\n\n');
+  }
+  try {
+    render.beginAnswer('model', false);
+    await stream.consume(source());
+    render.endAnswer();
+    expect(held?.stdout).toBe('');
+    expect(held?.stderr).toContain('drawing a table');
+    expect(log.stdout).toContain('│ first │\n└───────┘\nAfter\n');
+    expect(log.stderr).toContain('· read_file sample.txt');
+    expect(log.all).toMatch(/└───────┘\n[\s\S]*· read_file sample\.txt[^\n]*\nAfter\n/u);
+    expect(log.stderr.match(/drawing a table/g)).toHaveLength(1);
+  } finally {
+    render.stopSpinner();
+  }
+});
+
+test('beginning a rendered answer restarts a cleared spinner and preserves a running spinner', () => {
+  vi.stubEnv('NO_COLOR', undefined);
+  vi.useFakeTimers();
+  const { io, log } = terminal('▌ ');
+  const render = new ChatRenderer(io, text => text, false, true);
+  try {
+    render.startSpinner();
+    render.note('Waiting for another kai request…');
+    const afterNote = log.stderr.length;
+    render.beginAnswer('model', false);
+    render.event({ type: 'text', delta: 'First line' });
+    expect(log.stdout).toBe('');
+    expect(log.stderr.slice(afterNote)).toMatch(/^\r. thinking 0s$/u);
+    render.event({ type: 'text-end' });
+    expect(log.stderr.endsWith('\r\x1b[K')).toBe(true);
+    expect(log.stdout).toContain('First line\n');
+    render.endAnswer();
+
+    render.startSpinner('existing status');
+    const beforeAnswer = log.stderr;
+    render.beginAnswer('model', false);
+    expect(log.stderr).toBe(beforeAnswer);
+    render.endAnswer();
+  } finally {
+    render.stopSpinner();
+  }
+});
+
+test('formatted Ctrl-C releases the delivered pending line once before the stop note; resize stays gated through accounting', async () => {
+  const api = await setup();
+  const delivered = deferred<void>();
+  const usage = deferred<void>();
+  const allowUsage = deferred<void>();
+  const push = StreamRenderer.prototype.push;
+  vi.spyOn(StreamRenderer.prototype, 'push').mockImplementation(function (this: StreamRenderer, text: string) {
+    const rows = push.call(this, text);
+    if (text === 'pong') delivered.resolve();
+    return rows;
+  });
+  api.options.hook = async (url, init) => {
+    if (url.pathname === '/api/chat') return unfinishedAnswer(api.textEvents, init.signal!);
+    if (url.pathname === '/_serverFn/' + fns.messages) {
+      usage.resolve();
+      await allowUsage.promise;
+    }
+  };
+  const tty = await api.open({ raw: false });
+  try {
+    const nextPrompt = tty.send('stop');
+    await delivered.promise;
+    expect(tty.log.stdout).not.toContain('pong');
+    const beforeResize = tty.log.stdout;
+    tty.io.stdout.columns = 16;
+    tty.io.stdout.emit('resize');
+    expect(tty.log.stdout).toBe(beforeResize);
+    tty.io.stdin.write('\x03');
+    await usage.promise;
+    expect(tty.log.stdout).toContain('pong\n');
+    const accounting = tty.log.stdout;
+    tty.io.stdout.emit('resize');
+    expect(tty.log.stdout).toBe(accounting);
+    allowUsage.resolve();
+    await nextPrompt;
+    expect(tty.log.stdout.match(/pong/g)).toHaveLength(1);
+    expect(tty.log.all.indexOf('pong\n')).toBeLessThan(tty.log.all.indexOf('(stopped'));
+    expect(tty.log.stderr).toContain('\n(stopped');
+    expect(tty.log.stdout).toMatch(/gpt-6-1-sol · mediu…\n/u);
+    await tty.quit();
+    expect(tty.io.stdout.listenerCount('resize')).toBe(0);
+  } finally {
+    allowUsage.resolve();
+  }
+});
+
+test('the startup width fallback keeps the raw prompt for the whole session', async () => {
+  const api = await setup();
+  const tty = await api.open({ raw: false }, 20, '› ');
+  tty.io.stdout.columns = 100;
+  expect(tty.log.stdout).toContain('gpt-6-1-sol · medium · 17% › ');
+  await tty.send('hi');
+  expect(tty.log.stdout).toContain('pong\n');
+  expect(tty.log.stdout).not.toContain('▌ ');
+  await tty.quit();
+});
 
 test('new chat adopts the stream thread, announces its title once, and uses exact usage in the footer and cost', async () => {
   const api = await setup();
@@ -451,9 +651,10 @@ test('slash settings stay local, list commands cache a generation, /select resol
   await tty.send('/help');
   const help = tty.log.stdout.slice(tty.log.stdout.indexOf('/help     Show commands and keys.')).split('\n');
   expect(help[0]).toBe('/help     Show commands and keys.');
-  expect(help[6]).toBe('/history  Show the last 10 messages, or specify a count.');
-  expect(help.slice(0, 12).map(line => line.search(/\s\S/) + 1)).toEqual(Array(12).fill(10));
-  expect(help.slice(12, 14)).toEqual([
+  expect(help[3]).toBe("/reasoning Show or hide the model's thinking.");
+  expect(help[7]).toBe('/history  Show the last 10 messages, or specify a count.');
+  expect(help.slice(0, 13).map(line => line.search(/\s\S/) + 1)).toEqual([10, 10, 10, 11, ...Array(9).fill(10)]);
+  expect(help.slice(13, 15)).toEqual([
     'Enter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits',
     'Use // for a literal slash.',
   ]);

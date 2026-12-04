@@ -22,6 +22,7 @@ Set `KAI_HOME` to use one directory for both config and data. `kai status` shows
 | `profiles.<name>.maxCost` | Number ≥ 0 or `none` | inherit | Cost cap for this profile. |
 | `profiles.<name>.web` | `on` or `off` | inherit | Web search for this profile. |
 | `chat.autopull` | `on` or `off` | `off` | Download the files of each new answer in `kai chat` automatically. |
+| `display.markdown` | `on` or `off` | `on` | Format answers in the terminal with word wrapping, tables and Markdown styling. |
 | `auth.username` | String or `none` | `none` | Saved sign-in username. `kai login --save` sets it. |
 
 Boolean values also accept `true`, `false`, `yes` and `no`. Boolean and effort words are case-insensitive.
@@ -116,7 +117,7 @@ kai config set chat '{\"autopull\":true}'
 kai config set profiles '{\"coder\":{\"effort\":\"high\"}}'
 ```
 
-`unset` restores a default or chat setting and clears `auth.username`. Unsetting a profile field makes it
+`unset` restores a default, chat or display setting and clears `auth.username`. Unsetting a profile field makes it
 inherit. Unsetting a whole custom profile removes it. Unsetting `reviewer` or `cheap` restores that built-in profile.
 
 `edit` needs an interactive terminal. Use the arrow keys and Enter to move through the menus. Each change

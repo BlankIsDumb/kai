@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { createColors } from 'picocolors';
 import { fromJSON, toJSON } from 'seroval';
 import { afterEach, expect, test, vi } from 'vitest';
 import { Discovery, getCachedEndpoints } from '../src/api/discovery.js';
@@ -642,7 +643,7 @@ test.each([40, 120])('human list fits terminal width %s and keeps the full ID an
       expect(second).toBeUndefined();
     }
     expect(list.stderr).toBe('More: kai list --more\n');
-    const history = await capture(() => showCommand('1', { history: 1 }, signal()));
+    const history = await capture(() => showCommand('1', { history: 1, raw: true }, signal()));
     expect(history.stdout).toContain('1 earlier message hidden');
     expect(history.stdout).not.toContain('\x1b');
   } finally {
@@ -670,7 +671,7 @@ test.each([true, false])('show strips controls and redacts before clipping, with
   const previous = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
   Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: tty });
   try {
-    const human = await capture(() => showCommand(fileChat.id, { history: 1, reasoning: true }, signal()));
+    const human = await capture(() => showCommand(fileChat.id, { history: 1, reasoning: true, raw: true }, signal()));
     const plain = tty ? human.stdout.replace(/\x1b\[(?:1|2|22)m/g, '') : human.stdout;
     if (tty) expect(human.stdout).toContain('\x1b[1m');
     expect(plain).toContain('ChatTitle');
@@ -685,6 +686,132 @@ test.each([true, false])('show strips controls and redacts before clipping, with
   } finally {
     if (previous) Object.defineProperty(process.stdout, 'isTTY', previous);
     else Reflect.deleteProperty(process.stdout, 'isTTY');
+  }
+});
+
+test('formatted show preserves message parser state through tool and reasoning parts and keeps raw and JSON title quotes', async () => {
+  const { fetcher, recent, fileChat } = await fakeSite();
+  vi.stubEnv('NO_COLOR', '1');
+  vi.stubGlobal('fetch', fetcher);
+  const title = '“Title”';
+  recent[2] = { ...fileChat, title };
+  const [, assistant] = await result<Message[]>('thread-messages-tools');
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => new URL(String(input)).pathname.endsWith(ids.messages)
+    ? response([{ ...assistant!, role: 'user', parts: [{ type: 'text', text: '**user**\twords' }] },
+      { ...assistant!, parts: [
+        { type: 'text', text: '<think>\nprivate one' },
+        { type: 'tool-read_file', input: { path: 'example\x1b[32m\nfile' }, state: 'output-available' },
+        { type: 'text', text: 'private two</think>**answer**\n```\na' },
+        { type: 'reasoning', text: 'structured reasoning' },
+        { type: 'text', text: '**still code**\n```\n<thinking>closed</thinking>' },
+      ] }]) : transport(input, init));
+  const properties = { isTTY: true, columns: 90, rows: 24 };
+  const previous = Object.keys(properties).map(key => [key, Object.getOwnPropertyDescriptor(process.stdout, key)] as const);
+  for (const [key, value] of Object.entries(properties)) {
+    Object.defineProperty(process.stdout, key, { configurable: true, value });
+  }
+  try {
+    const show = (reasoning = false, raw = false, json = false) => capture(() =>
+      showCommand(fileChat.id, { history: 2, reasoning, raw, json }, signal()));
+    const hidden = (await show()).stdout;
+    expect(hidden).toMatch(/^Title · /u);
+    expect(hidden).toContain('▌ **user**    words\n\n── ');
+    expect(hidden).toContain('· thinking hidden (use --reasoning to show it)\n· read_file example file\nanswer\n');
+    expect(hidden.match(/thinking hidden/g)).toHaveLength(1);
+    expect(hidden).toContain('  a\n  **still code**\n');
+    expect(hidden).not.toMatch(/private|structured reasoning/u);
+    const shown = (await show(true)).stdout;
+    expect(shown).toContain('  private one\n· read_file example file\n  private two\nanswer\n');
+    expect(shown).toContain('  a\n  structured reasoning\n  **still code**\n');
+    expect((await show(false, true)).stdout.startsWith(title)).toBe(true);
+    expect(JSON.parse((await show(false, false, true)).stdout).thread.title).toBe(title);
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
+    expect((await show()).stdout).toBe((await show(false, true)).stdout);
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(process.stdout, key, descriptor);
+      else Reflect.deleteProperty(process.stdout, key);
+    }
+  }
+});
+
+test('formatted history limits rendered rows and clips oversized rows before styling', async () => {
+  const { fileChat } = await fakeSite();
+  const [, assistant] = await result<Message[]>('thread-messages-tools');
+  const text = 'a'.repeat(3997) + '👩‍💻' + 'tail';
+  const colors = createColors(true);
+  const style = { ...colors, code: colors.yellow, user: colors.cyan };
+  const opts = { terminal: { width: 90, hint: '--reasoning', style } };
+  const history = (body: string, full = false) =>
+    renderHistory(fileChat, [{ ...assistant!, parts: [{ type: 'text', text: body }] }], { ...opts, full });
+  const clipped = history('```\n' + text + '\n```');
+  expect(clipped.at(-2)).toBe(colors.yellow('  ' + 'a'.repeat(3997) + '👩‍💻'));
+  expect(clipped.at(-1)).toBe(colors.dim('[… 1 more lines, 4 more characters: use --full]'));
+  expect(history('```\n' + text + '\n```', true).at(-1)).toBe(colors.yellow('  ' + text));
+  const rows = history(Array.from({ length: 43 }, (_, i) => 'row ' + i).join('\n'));
+  expect(rows.slice(-2)).toEqual(['row 19', colors.dim('[… 23 more lines: use --full]')]);
+});
+
+test('formatted history draws a completed text-part table before later tools and reasoning', async () => {
+  const { fileChat } = await fakeSite();
+  const [, assistant] = await result<Message[]>('thread-messages-tools');
+  const parts = [
+    { type: 'text', text: '| A |\n| -- |\n| first |' },
+    { type: 'tool-read_file', input: { path: 'sample.txt' }, state: 'output-available' },
+    { type: 'reasoning', text: 'Reasoning' },
+    { type: 'text', text: 'After' },
+  ];
+  const rows = renderHistory(fileChat, [{ ...assistant!, parts }], {
+    reasoning: true, terminal: { width: 90, hint: '--reasoning' },
+  });
+  expect(rows.slice(2)).toEqual([
+    '┌───────┐', '│ A     │', '├───────┤', '│ first │', '└───────┘',
+    '· read_file sample.txt', '  Reasoning', 'After',
+  ]);
+});
+
+test.each([
+  { kind: 'multiline', secret: 'dummy-alpha\ndummy-omega', source: 'dummy-alpha\ndummy-omega' },
+  { kind: 'tab-expanded', secret: 'dummy-alpha    dummy-omega', source: 'dummy-alpha\tdummy-omega' },
+])('formatted show redacts $kind secrets in text, reasoning and user parts', async ({ kind, secret, source }) => {
+  const { fetcher, fileChat } = await fakeSite();
+  vi.stubEnv('KAI_PASSWORD', secret);
+  vi.stubEnv('NO_COLOR', '1');
+  vi.stubGlobal('fetch', fetcher);
+  const [, assistant] = await result<Message[]>('thread-messages-tools');
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => new URL(String(input)).pathname.endsWith(ids.messages)
+    ? response([
+      { ...assistant!, role: 'user', parts: [{ type: 'text', text: 'User ' + source }] },
+      { ...assistant!, parts: [
+        { type: 'reasoning', text: 'Reasoning ' + source },
+        { type: 'text', text: 'Answer ' + source },
+      ] },
+    ]) : transport(input, init));
+  const geometry = { isTTY: true, columns: 90 };
+  const previous = Object.keys(geometry).map(key => [key, Object.getOwnPropertyDescriptor(process.stdout, key)] as const);
+  for (const [key, value] of Object.entries(geometry)) {
+    Object.defineProperty(process.stdout, key, { configurable: true, value });
+  }
+  try {
+    const show = (raw: boolean) => capture(() => showCommand(fileChat.id, { all: true, reasoning: true, raw }, signal()));
+    const formatted = await show(false);
+    expect(formatted.exit).toBe(0);
+    expect(formatted.stdout).toContain('▌ User [redacted]\n');
+    expect(formatted.stdout).toContain('  Reasoning [redacted]\nAnswer [redacted]\n');
+    expect(formatted.stdout).not.toMatch(/dummy-alpha|dummy-omega/u);
+    if (kind === 'multiline') {
+      const raw = await show(true);
+      expect(raw.exit).toBe(0);
+      expect(raw.stdout.match(/\[redacted\]/g)).toHaveLength(3);
+      expect(raw.stdout).not.toMatch(/dummy-alpha|dummy-omega/u);
+    }
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(process.stdout, key, descriptor);
+      else Reflect.deleteProperty(process.stdout, key);
+    }
   }
 });
 

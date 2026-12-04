@@ -34,7 +34,7 @@ const label = (entry: ConfigKey) => configKeyField(entry).replace(/[A-Z]/g, lett
 const keyFor = (entry: ConfigKey, name?: string) => name === undefined ? entry.key : entry.key.replace('<name>', () => name);
 const sections = [
   { name: 'defaults', title: 'Defaults' }, { name: 'profiles', title: 'Profiles' },
-  { name: 'chat', title: 'Chat' }, { name: 'auth', title: 'Sign-in' },
+  { name: 'chat', title: 'Chat' }, { name: 'display', title: 'Display' }, { name: 'auth', title: 'Sign-in' },
 ] as const;
 
 function fields(config: Config, section: ConfigSection, name?: string) {

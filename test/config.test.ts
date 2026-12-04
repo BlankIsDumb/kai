@@ -202,7 +202,7 @@ test('the default config overview matches the displayed text and effective JSON'
     'Config: ' + paths().configFile, '', 'Defaults', '  model       gpt-6-1-sol', '  effort      medium',
     '  max cost    none', '  web         off', '', 'Profiles (use with --profile <name>)',
     '  reviewer    gpt-6-1-sol · high', '  cheap       gpt-6-luna · low', '', 'Chat', '  autopull    off', '',
-    'Sign-in', '  username    not saved', '',
+    'Display', '  markdown    on', '', 'Sign-in', '  username    not saved', '',
     'Change a setting: kai config set <key> <value> · all keys: kai config keys · step by step: kai config edit', '',
   ].join('\n'));
   expect(payload(await run({ action: 'overview' }, true))).toEqual(defaults());
@@ -244,6 +244,24 @@ test('list, get and keys render aligned human rows or raw JSON, and get names mi
   expect((await run({ action: 'keys' })).stdout).toBe(configHelp() + '\n');
   const help = spawnSync(process.execPath, ['--import', offline, 'dist/cli.js', 'config', 'set', '--help'], { encoding: 'utf8' });
   expect(help.stdout).toContain(configHelp());
+});
+
+test('display.markdown merges into older config and is visible, validated and resettable', async () => {
+  const { configFile } = paths();
+  await writeFile(configFile, '{"chat":{"autopull":true}}');
+  expect((await read()).display).toEqual({ markdown: true });
+  expect((await run({ action: 'list' })).stdout).toMatch(/^display\.markdown +on$/mu);
+  expect((await get('display.markdown')).stdout).toBe('on\n');
+  expect(payload(await run({ action: 'keys' }, true))).toContainEqual(expect.objectContaining({
+    key: 'display.markdown', type: 'boolean', default: true,
+  }));
+  await set('display.markdown', 'off');
+  expect((await read()).display.markdown).toBe(false);
+  expect((await unset('display.markdown')).stdout).toBe('display.markdown: off → on (default)\n');
+  await writeFile(configFile, '{"display":{"markdown":"off"}}');
+  await expect(read()).rejects.toMatchObject({ message: 'display.markdown must be on or off.' });
+  await writeFile(configFile, '{"display":false}');
+  await expect(read()).rejects.toMatchObject({ message: 'Config sections must be objects.' });
 });
 
 test('object gets show all stored fields and empty profiles in human output', async () => {

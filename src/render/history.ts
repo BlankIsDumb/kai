@@ -1,6 +1,9 @@
 import type { Message, MessagePart, Thread } from '../api/threads.js';
 import { readObject } from '../errors.js';
 import { formatUsd } from '../util/history.js';
+import { cleanLine, MarkdownParser, safeMetadata, sourceLines, stripControls, unquote } from './markdown.js';
+import { answerHeader, ellipsize, paint, plainStyle, rowText, segments, span, wrap,
+  type Row, type Style as TerminalStyle } from './width.js';
 
 type Style = { bold(text: string): string; dim(text: string): string };
 type RenderOptions = { full?: boolean; reasoning?: boolean; now?: Date; style?: Style; redact?: (text: string) => string };
@@ -15,7 +18,7 @@ const model = (message: Message) => message.metadata?.modelName ?? message.metad
 function cleanContent(text: string, redact: RenderOptions['redact']) {
   const safe = redact?.(text) ?? text;
   // Strip complete CSI and OSC sequences before removing individual control characters.
-  const plain = safe.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+  const plain = stripControls(safe);
   return plain === safe ? plain : redact?.(plain) ?? plain;
 }
 
@@ -73,13 +76,14 @@ function partText(parts: MessagePart[], type: 'text' | 'reasoning') {
   return parts.flatMap(part => part.type === type && typeof part.text === 'string' && part.text ? [part.text] : []).join('\n');
 }
 
-function toolLine(part: MessagePart, redact: RenderOptions['redact']) {
+function toolLine(part: MessagePart, redact: RenderOptions['redact'], rendered = false) {
   const input = readObject(part.input);
   const paths = input?.paths;
   const arg = typeof input?.path === 'string' ? input.path
     : Array.isArray(paths) && paths.every(path => typeof path === 'string') ? paths.join(', ') : '';
   const state = typeof part.state === 'string' && part.state !== 'output-available' ? ' (' + part.state + ')' : '';
-  return oneLine(cleanContent('· ' + part.type.slice('tool-'.length) + (arg ? ' ' + arg : '') + state, redact));
+  const line = '· ' + part.type.slice('tool-'.length) + (arg ? ' ' + arg : '') + state;
+  return rendered ? safeMetadata(line, redact) : oneLine(cleanContent(line, redact));
 }
 
 export function renderMessages(messages: Message[], options: RenderOptions = {}): string[] {
@@ -118,9 +122,117 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
   return lines;
 }
 
-export function renderHistory(thread: Thread, messages: Message[], options: RenderOptions & { limit?: number } = {}) {
+type HistoryOptions = RenderOptions & { limit?: number; terminal?: { width: number; style?: TerminalStyle; hint: string } };
+
+function preview(rows: Row[], full: boolean | undefined, width: number): Row[] {
+  if (full) return rows;
+  const counts = rows.map(row => {
+    const text = rowText(row);
+    if (/^[\x20-\x7e]*$/.test(text)) return text.length;
+    let count = 0;
+    for (const _ of segments(text)) count++;
+    return count;
+  });
+  if (rows.length <= 40 && counts.reduce((a, b) => a + b, 0) <= 4000) return rows;
+  const shown: Row[] = [];
+  let remaining = 4000;
+  let partial = 0;
+  let index = 0;
+  for (; index < rows.length && index < 20 && remaining > 0; index++) {
+    const row = rows[index]!;
+    const count = counts[index]!;
+    if (count <= remaining) {
+      shown.push(row);
+      remaining -= count;
+      continue;
+    }
+    partial = count - remaining;
+    let end = 0;
+    for (const { index: offset, segment } of segments(rowText(row))) {
+      end = offset + segment.length;
+      if (--remaining === 0) break;
+    }
+    const clipped: Row = [];
+    for (const piece of row) {
+      if (end <= 0) break;
+      clipped.push({ ...piece, text: piece.text.slice(0, end) });
+      end -= piece.text.length;
+    }
+    shown.push(clipped);
+  }
+  const moreRows = rows.length - index + Number(partial > 0);
+  const moreChars = partial + counts.slice(index).reduce((a, b) => a + b, 0);
+  const note = '[… ' + moreRows + ' more lines' + (partial ? ', ' + moreChars + ' more characters' : '') + ': use --full]';
+  return shown.concat(wrap([span(note, 'dim')], width));
+}
+
+function renderTerminalHistory(thread: Thread, total: number, shown: number, messages: Message[], options: HistoryOptions) {
+  const { width, style = plainStyle, hint } = options.terminal!;
+  const { redact, reasoning, full } = options;
+  const now = options.now ?? new Date();
+  const title = unquote(safeMetadata(thread.title, redact));
+  const id = safeMetadata(thread.id, redact);
+  const lines: string[] = [];
+  const append = (rows: Row[]) => { for (const row of rows) lines.push(paint(row, style)); };
+  append(wrap([span(title + ' · ' + id + ' · ' + total + ' ' + messageCount(total) +
+    ' · updated ' + relativeTime(thread.updatedAt, now), 'bold')], width));
+  if (total > shown) append(wrap([span('… ' + (total - shown) + ' earlier ' + messageCount(total - shown) +
+    ' hidden (use --history or --all)', 'dim')], width));
+  messages.forEach((message, index) => {
+    if (index) lines.push('');
+    if (message.role === 'system') {
+      append(renderMessages([message]).flatMap(line => wrap([span(line, 'dim')], width)));
+      return;
+    }
+    const date = new Date(message.createdAt);
+    const time = (localDate(date) === localDate(now) ? '' : localDate(date) + ' ') + localClock(date);
+    const user = message.role === 'user';
+    const rows: Row[] = [];
+    const add = (more: Row[]) => { for (const row of more) rows.push(row); };
+    if (user) {
+      lines.push(style.user('▌') + style.dim(' ' + ellipsize('you · ' + time, width - 2)));
+      for (const part of message.parts) {
+        if (part.type !== 'text' || typeof part.text !== 'string' || !part.text) continue;
+        for (const line of sourceLines(redact?.(part.text) ?? part.text)) {
+          for (const row of wrap([span(cleanLine(line, redact))], width - 2)) {
+            rows.push([span('▌', 'user'), span(' '), ...row]);
+          }
+        }
+      }
+    } else {
+      const amount = usd(message);
+      const tokens = message.metadata?.totalTokens;
+      lines.push(style.dim(answerHeader(width, safeMetadata(model(message) ?? 'assistant', redact), time,
+        amount === null ? undefined : formatUsd(amount), tokens == null ? undefined : tokens + ' tok')));
+      const parser = new MarkdownParser({ width: () => width, reasoning: !!reasoning, hint, redact });
+      for (const part of message.parts) {
+        if (part.type === 'text' && typeof part.text === 'string' && part.text) {
+          add(parser.push(redact?.(part.text) ?? part.text));
+          add(parser.textEnd());
+        } else if (part.type.startsWith('tool-')) {
+          add(wrap([span(toolLine(part, redact, true), 'dim')], width));
+        } else if (reasoning && part.type === 'reasoning' && typeof part.text === 'string') {
+          for (const line of sourceLines(redact?.(part.text) ?? part.text)) {
+            const text = cleanLine(line, redact);
+            if (!text.trim()) continue;
+            for (const row of wrap([span(text, 'dim')], width - 2)) rows.push([span('  '), ...row]);
+          }
+        }
+      }
+      add(parser.end());
+    }
+    append(preview(rows, full, width));
+    if (!user && message.metadata?.incomplete === true) {
+      append(wrap([span('(cut off at the output limit)', 'dim')], width));
+    }
+  });
+  return lines;
+}
+
+export function renderHistory(thread: Thread, messages: Message[], options: HistoryOptions = {}) {
   const { bold, dim } = options.style ?? plain;
   const { total, shown, visible } = historyWindow(messages, options.limit);
+  if (options.terminal) return renderTerminalHistory(thread, total, shown, visible, options);
   const title = oneLine(cleanContent(thread.title, options.redact));
   const id = oneLine(cleanContent(thread.id, options.redact));
   const lines = [bold(title + ' · ' + id + ' · ' + total + ' ' + messageCount(total) +

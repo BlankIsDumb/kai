@@ -1,0 +1,168 @@
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const words = new Intl.Segmenter(undefined, { granularity: 'word' });
+const dictionaryScript = /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const cjk = /[\p{Unified_Ideograph}\p{Script=Hiragana}\p{Script=Katakana}々〇ー\uf900-\ufaff\u{2f800}-\u{2fa1f}]/u;
+const opening = /[「『（《〈【]$/u;
+const closing = /^[、。，．！？：；」』）》〉】]/u;
+const zero = /[\p{M}\p{Cf}]/u;
+const textPictograph = /\p{Extended_Pictographic}/u;
+// Pinned approximation of East Asian W/F: the list title ranges, including Jamo and
+// supplementary CJK extensions, with narrow gaps around ambiguous characters removed.
+const wide = /[\u1100-\u115f\u231a-\u231b\u2329-\u232a\u2e80-\u2e99\u2e9b-\u2ef3\u2f00-\u2fd5\u2ff0-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{16fe0}-\u{16fe4}\u{17000}-\u{18dff}\u{1aff0}-\u{1b2ff}\u{20000}-\u{3fffd}]/u;
+const joinedEmoji = /\p{Extended_Pictographic}[\p{M}\p{Emoji_Modifier}]*\u200d\p{Extended_Pictographic}/u;
+const flag = /^\p{Regional_Indicator}{2}$/u;
+const emoji = /^\p{Emoji_Presentation}$/u;
+
+export const segments = (text: string) => graphemes.segment(text);
+
+export function graphemeWidth(segment: string) {
+  if (segment.includes('\ufe0e')) return 1;
+  if (segment.includes('\ufe0f') || joinedEmoji.test(segment) || flag.test(segment) || emoji.test(segment)) return 2;
+  // Text-presentation pictographs always occupy one cell under this policy.
+  if (textPictograph.test(segment) && !/\p{Emoji_Presentation}/u.test(segment)) return 1;
+  let width = 0;
+  for (const point of segment) if (!zero.test(point)) width += wide.test(point) ? 2 : 1;
+  return width;
+}
+
+export function displayWidth(text: string) {
+  if (/^[\x20-\x7e]*$/.test(text)) return text.length;
+  let width = 0;
+  for (const { segment } of segments(text)) width += graphemeWidth(segment);
+  return width;
+}
+
+export function ellipsize(text: string, width: number) {
+  if (displayWidth(text) <= width) return text;
+  if (width <= 0) return '';
+  let used = 0;
+  for (const { segment, index } of segments(text)) {
+    used += graphemeWidth(segment);
+    if (used >= width) return text.slice(0, index) + '…';
+  }
+  return text;
+}
+
+export type BreakToken = { start: number; end: number; width: number };
+
+export function breakTokens(text: string): BreakToken[] {
+  const tokens: BreakToken[] = [];
+  const add = (start: number, end: number) =>
+    tokens.push({ start, end, width: displayWidth(text.slice(start, end)) });
+  for (const match of text.matchAll(/\S+/gu)) {
+    const source = match[0];
+    const offset = match.index;
+    if (source.startsWith('ๆ') && tokens.length && tokens.at(-1)!.end < offset) {
+      // Mai yamok travels with the preceding word, including the intervening spaces.
+      const previous = tokens.at(-1)!;
+      previous.width += displayWidth(text.slice(previous.end, offset)) + displayWidth(source);
+      previous.end = offset + source.length;
+      continue;
+    }
+    const thai = dictionaryScript.test(source);
+    const ideographs = cjk.test(source);
+    if (!thai && !ideographs) {
+      add(offset, offset + source.length);
+      continue;
+    }
+    const breaks = new Set<number>();
+    if (thai) {
+      let previous = false;
+      for (const { index, segment, isWordLike } of words.segment(source)) {
+        const current = !!isWordLike && dictionaryScript.test(segment);
+        if (previous && current && !segment.startsWith('ๆ')) breaks.add(index);
+        previous = current;
+      }
+    }
+    if (ideographs) {
+      let previous = '';
+      for (const { index, segment } of segments(source)) {
+        if (index && (cjk.test(previous) || cjk.test(segment)) && !opening.test(previous) && !closing.test(segment)) {
+          breaks.add(index);
+        }
+        previous = segment;
+      }
+    }
+    let start = offset;
+    for (const index of [...breaks].sort((a, b) => a - b)) {
+      add(start, offset + index);
+      start = offset + index;
+    }
+    add(start, offset + source.length);
+  }
+  return tokens;
+}
+
+type Terminal = { isTTY?: boolean; columns?: number };
+
+export function renderEnabled(terminal: Terminal, markdown: boolean, options: {
+  raw?: boolean; json?: boolean; streamJson?: boolean;
+}) {
+  return terminal.isTTY === true && (terminal.columns ?? 80) >= 21 &&
+    markdown && !options.raw && !options.json && !options.streamJson;
+}
+
+export const usableWidth = (terminal: Terminal) => Math.max((terminal.columns ?? 80) - 1, 20);
+
+export function answerHeader(width: number, name: string, time?: string, usd?: string, tokens?: string) {
+  const fields = [name, ...[time, usd, tokens].filter((field): field is string => field !== undefined)];
+  const label = () => '── ' + fields.join(' · ') + ' ';
+  while (fields.length > 1 && displayWidth(label()) > width) fields.pop();
+  fields[0] = ellipsize(name, width - 4);
+  const header = label();
+  return header + '─'.repeat(Math.max(0, width - displayWidth(header)));
+}
+
+export type StyleName = 'bold' | 'dim' | 'italic' | 'strikethrough' | 'code' | 'user';
+export type Style = Record<StyleName, (text: string) => string>;
+export type Span = { text: string; styles?: readonly StyleName[] };
+export type Row = Span[];
+
+const plain = (text: string) => text;
+export const plainStyle: Style = { bold: plain, dim: plain, italic: plain, strikethrough: plain, code: plain, user: plain };
+type Palette = Record<'bold' | 'dim' | 'italic' | 'strikethrough' | 'yellow' | 'cyan', (text: string) => string>;
+// The colours for formatted answers live here, so a colour scheme changes in one place.
+export const answerStyle = (colors: Palette): Style => ({
+  bold: colors.bold, dim: colors.dim, italic: colors.italic, strikethrough: colors.strikethrough,
+  code: colors.yellow, user: colors.cyan,
+});
+export const span = (text: string, ...styles: StyleName[]): Span => ({ text, styles });
+export const rowText = (row: Row) => row.map(piece => piece.text).join('');
+export const paint = (row: Row, style: Style) => row.map(piece => piece.styles?.reduceRight(
+  (text, name) => style[name](text), piece.text) ?? piece.text).join('');
+
+export function wrap(row: Row, width: number): Row[] {
+  const text = rowText(row);
+  const tokens = breakTokens(text);
+  if (!tokens.length) return [[]];
+  const rows: Row[] = [];
+  let pieceIndex = 0;
+  let pieceStart = 0;
+  const emit = (start: number, end: number) => {
+    const result: Row = [];
+    while (pieceIndex < row.length) {
+      const piece = row[pieceIndex]!;
+      const pieceEnd = pieceStart + piece.text.length;
+      const from = Math.max(start, pieceStart);
+      const to = Math.min(end, pieceEnd);
+      if (from < to) result.push({ ...piece, text: text.slice(from, to) });
+      if (end < pieceEnd) break;
+      pieceIndex++;
+      pieceStart = pieceEnd;
+    }
+    rows.push(result);
+  };
+  let { start, end, width: used } = tokens[0]!;
+  for (let index = 1; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    const next = used + displayWidth(text.slice(end, token.start)) + token.width;
+    if (next > width) {
+      emit(start, end);
+      start = token.start;
+      used = token.width;
+    } else used = next;
+    end = token.end;
+  }
+  emit(start, end);
+  return rows;
+}

@@ -96,6 +96,8 @@ function requestOptions(command: Command, review = false) {
 }
 
 requestOptions(program.command('ask [prompt...]').description('Send a prompt and stream the answer'))
+  .option('--raw', 'print answer text without terminal formatting')
+  .option('--reasoning', 'show model thinking in formatted answers')
   .option('-f, --file <path>', 'upload a file to the workspace (repeatable)', collect)
   .option('--inline', 'paste text attachments into the prompt')
   .option('--thread <chat>', 'continue a chat by id or list number')
@@ -133,6 +135,8 @@ requestOptions(program.command('review').description('Check a patch against a br
   });
 
 program.command('chat').description('Open an interactive chat (new, or --select an existing one)')
+  .option('--raw', 'use the plain chat prompt and print answers without terminal formatting')
+  .option('--reasoning', 'show model reasoning')
   .allowExcessArguments(true) // The action supplies chat's own positional-argument diagnostic.
   .option('--select <chat>', 'open a chat by id or last-list number')
   .option('--history <n>', 'number of recent messages (default: 10)', numeric('History', 1, 500, true))
@@ -167,6 +171,7 @@ rejectStreamJson(program.command('list').description('List your recent chats'))
   });
 
 rejectStreamJson(program.command('show <chat>').description("Print a chat's history"))
+  .option('--raw', 'print history without terminal formatting')
   .addOption(new Option('--history <n>', 'number of recent messages').argParser(numeric('History', 1, 500, true))
     .default(10).conflicts('all'))
   .option('--all', 'show every message')

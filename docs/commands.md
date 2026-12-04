@@ -76,6 +76,10 @@ kai models --sort cost
 
 ## Chats
 
+Terminal formatting wraps words, draws Markdown and tables, and hides thinking blocks in `chat`, `ask` and `show`.
+It applies to human output in a terminal at least 21 columns wide at startup. Use `--raw` for one command or
+`kai config set display.markdown off` to turn it off. `NO_COLOR` disables styling while keeping the layout.
+
 ### `chat`
 
 Start a new interactive chat or open an existing one with `--select <chat>`. Interactive chat uses terminal output.
@@ -94,6 +98,8 @@ kai chat --select CHAT_ID --history 4 --full
 | `--history <n>` | Show the last n messages on open. The default is 10 and the range is 1–500. Requires `--select`. |
 | `--all` | Show all messages on open. Requires `--select`. Choose this or `--history`. |
 | `--full` | Show the full text on open. Requires `--select`. |
+| `--raw` | Use the original prompt and print answers without terminal formatting. |
+| `--reasoning` | Show thinking in formatted answers and include available reasoning in history. |
 | `-m, --model <id>` | Select the starting model by ID or unique substring. |
 | `-e, --effort <level>` | Set `low`, `medium` or `high` reasoning effort. |
 | `-p, --profile <name>` | Use a config profile. |
@@ -116,6 +122,7 @@ kai chat --select CHAT_ID --history 4 --full
 | `/autopull [on\|off]` | Show or save the automatic download setting. |
 | `/model [id]` | Show model estimates or select a model by ID or unique substring. |
 | `/effort [low\|medium\|high]` | Show or change reasoning effort. |
+| `/reasoning [on\|off]` | Show or set whether to display thinking and history reasoning for this session. |
 | `/web [on\|off]` | Toggle or set web search. |
 | `/quota` | Refresh quota and show Economy Mode. |
 | `/cost` | Show session spending and refresh the remaining daily budget. |
@@ -170,6 +177,8 @@ echo "Explain how recursion works" | kai ask -
 | `--lock-wait <sec>` | Set the request lock wait. The default is 600 seconds. |
 | `--no-lock` | Skip the request lock. |
 | `--timeout <sec>` | Set the stream timeout. The default is 900 seconds. |
+| `--raw` | Print answers without terminal formatting. |
+| `--reasoning` | Show thinking blocks in formatted answers. |
 | `--stream-json` | Emit NDJSON events and finish with a result event. |
 
 #### Attachments
@@ -192,7 +201,7 @@ kai list --search physics
 ### `show`
 
 Print a chat's history. Use `--history <n>` for 1–500 recent messages (default 10) or `--all` for the whole chat.
-Use `--full` to show full text and `--reasoning` to include available reasoning.
+Use `--full` to show full text, `--reasoning` to include available reasoning, and `--raw` to turn off terminal formatting.
 When the site has summarized earlier messages of a long chat, the summary appears as one line, and `--json` includes its text.
 
 ```sh

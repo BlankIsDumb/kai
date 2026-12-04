@@ -5,6 +5,7 @@ export type ChatEvent =
   | { type: 'thread'; threadId: string }
   | { type: 'model'; modelUsed: string }
   | { type: 'text'; delta: string }
+  | { type: 'text-end' }
   | ({ type: 'tool' } & Omit<ToolCall, 'toolCallId'>);
 
 export class ChatStream {
@@ -20,6 +21,7 @@ export class ChatStream {
   private readonly tools = new Map<string, ToolCall>();
   private readonly emitted = new Set<string>();
   private readonly outputs = new Set<string>();
+  private lastTextId: string | undefined;
 
   constructor(
     private readonly emit: (event: ChatEvent) => void = () => {},
@@ -75,9 +77,14 @@ export class ChatStream {
       case 'text-delta':
         if (typeof e.id === 'string' && typeof e.delta === 'string') {
           this.accepted = true;
+          if (this.lastTextId !== undefined && e.id !== this.lastTextId) this.emit({ type: 'text-end' });
+          this.lastTextId = e.id;
           this.texts.set(e.id, (this.texts.get(e.id) ?? '') + e.delta);
           this.emit({ type: 'text', delta: e.delta });
         }
+        break;
+      case 'text-end':
+        this.emit({ type: 'text-end' });
         break;
       case 'tool-input-available':
         if (typeof e.toolCallId === 'string' && typeof e.toolName === 'string') {

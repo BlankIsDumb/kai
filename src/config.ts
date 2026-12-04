@@ -12,6 +12,7 @@ export type Config = {
   profiles: Record<string, Partial<Preferences>>;
   auth: { username: string | null };
   chat: { autopull: boolean };
+  display: { markdown: boolean };
 };
 
 export type ConfigSection = keyof Config;
@@ -30,6 +31,8 @@ export const configKeys: readonly ConfigKey[] = [
   { key: 'profiles.<name>.web', type: 'boolean', default: 'inherit', description: 'Web search for this profile.', example: 'on' },
   { key: 'chat.autopull', type: 'boolean', default: false,
     description: 'Download the files of each new answer in kai chat automatically.', example: 'on' },
+  { key: 'display.markdown', type: 'boolean', default: true,
+    description: 'Format answers in the terminal: wrap words, draw tables and style markdown. Off prints the raw text.', example: 'off' },
   { key: 'auth.username', type: 'string-or-none', default: null,
     description: 'Saved sign-in username. kai login --save sets it.', example: 'student@example.edu' },
 ];
@@ -50,6 +53,7 @@ export function defaults(): Config {
     },
     auth: sectionDefaults('auth'),
     chat: sectionDefaults('chat'),
+    display: sectionDefaults('display'),
   };
 }
 
@@ -97,7 +101,8 @@ export async function loadConfig(path: string): Promise<Config> {
     if ((stored.defaults !== undefined && !readObject(stored.defaults)) ||
         (stored.profiles !== undefined && !readObject(stored.profiles)) ||
         (stored.auth !== undefined && !readObject(stored.auth)) ||
-        (stored.chat !== undefined && !readObject(stored.chat))) {
+        (stored.chat !== undefined && !readObject(stored.chat)) ||
+        (stored.display !== undefined && !readObject(stored.display))) {
       throw new KaiError('USAGE', 'Config sections must be objects.');
     }
     const merged = {
@@ -106,6 +111,7 @@ export async function loadConfig(path: string): Promise<Config> {
       profiles: { ...config.profiles, ...stored.profiles },
       auth: { ...config.auth, ...stored.auth },
       chat: { ...config.chat, ...stored.chat },
+      display: { ...config.display, ...stored.display },
     };
     validate(merged);
     return merged;

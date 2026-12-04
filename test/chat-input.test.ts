@@ -193,6 +193,54 @@ test('parses every slash command, preserves non-command input, and completes com
   expect(complete('text')).toEqual([[], 'text']);
 });
 
+test('readline forwards resize during confirmation and closes the gate on answer, abort and teardown', async () => {
+  vi.stubEnv('TERM', 'xterm-256color');
+  const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn() });
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+  const stderr = new PassThrough();
+  let output = '';
+  stdout.on('data', value => { output += String(value); });
+  const input = new ChatInput({ stdin, stdout, stderr }, {
+    prompt: () => '▌ ', status: () => 'status', dim: text => text, completer: () => [[], ''],
+    submit: () => {
+      const before = output;
+      stdout.emit('resize');
+      expect(output).toBe(before);
+    },
+    close: vi.fn(),
+  });
+  input.start();
+  try {
+    stdin.write('message\r');
+    const controller = new AbortController();
+    const confirm = input.confirm('Continue? [y/N] ', controller.signal);
+    const before = output.length;
+    stdout.columns = 40;
+    stdout.emit('resize');
+    expect(output.slice(before)).toContain('Continue? [y/N] ');
+    expect(output.match(/status/g)).toHaveLength(1);
+    stdin.write('y\r');
+    const answered = output;
+    stdout.emit('resize');
+    expect(output).toBe(answered);
+    await expect(confirm).resolves.toBe(true);
+
+    const cancelled = input.confirm('Cancel? [y/N] ', controller.signal);
+    controller.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+    const aborted = output;
+    stdout.emit('resize');
+    expect(output).toBe(aborted);
+  } finally {
+    input.close();
+  }
+  expect(stdout.listenerCount('resize')).toBe(0);
+});
+
+test('completes /reasoning as a slash command', () => {
+  expect(slashCompleter(() => [])('/rea')).toEqual([['/reasoning'], '/rea']);
+});
+
 test('spinner advances every 100 ms and erases immediately at the first tool event', () => {
   vi.useFakeTimers();
   vi.stubEnv('NO_COLOR', undefined);
@@ -209,4 +257,37 @@ test('spinner advances every 100 ms and erases immediately at the first tool eve
   expect(log[2]).toBe('\r\x1b[K');
   expect(log[3]).toContain('· write_file probe.txt');
   expect(vi.getTimerCount()).toBe(0);
+});
+
+test('formatted chat spins while holding a table and clears before the header and tool line', () => {
+  vi.useFakeTimers();
+  vi.stubEnv('NO_COLOR', undefined);
+  const stdin = new PassThrough();
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+  const stderr = Object.assign(new PassThrough(), { isTTY: true });
+  const writes: [string, string][] = [];
+  stdout.on('data', chunk => writes.push(['out', String(chunk)]));
+  stderr.on('data', chunk => writes.push(['err', String(chunk)]));
+  const render = new ChatRenderer({ stdin, stdout, stderr }, text => text, false, true);
+  render.startSpinner();
+  render.beginAnswer('model', false);
+  try {
+    render.event({ type: 'text', delta: '| Header |\n| --- |\n| body |' });
+    expect(writes.at(-1)?.[1]).toContain('drawing a table');
+    expect(writes.every(([channel]) => channel === 'err')).toBe(true);
+    const from = writes.length;
+    render.event({ type: 'tool', name: 'web_search', input: {} });
+    expect(writes[from]).toEqual(['err', '\r\x1b[K']);
+    expect(writes[from + 1]?.[0]).toBe('out');
+    expect(writes[from + 1]?.[1]).toContain('── model');
+    expect(writes[from + 2]?.[0]).toBe('err');
+    expect(writes[from + 2]?.[1]).toContain('· web_search');
+    expect(writes[from + 3]?.[1]).toContain('drawing a table');
+    render.endAnswer();
+    expect(writes.at(-2)).toEqual(['err', '\r\x1b[K']);
+    expect(writes.at(-1)?.[1]).toContain('│ body');
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    render.stopSpinner();
+  }
 });

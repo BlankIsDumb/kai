@@ -17,11 +17,12 @@ import { resolvePendingUsage, runTurn, type ChatServices, type ChatState } from 
 import { loadConfig, preferences, validateEffort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import { paths } from '../paths.js';
+import { renderEnabled } from '../render/width.js';
 import { abortable } from '../util/abortable.js';
 import { ChatReferences, parseChatRef } from '../util/chatref.js';
 import type { AskOptions, SharedOptions } from './request.js';
 
-type ChatOptions = Pick<AskOptions, 'model' | 'effort' | 'profile' | 'maxCost' | 'timeout' | 'allowSwap' | 'web'> &
+type ChatOptions = Pick<AskOptions, 'model' | 'effort' | 'profile' | 'maxCost' | 'timeout' | 'allowSwap' | 'web' | 'raw' | 'reasoning'> &
   Partial<Pick<SharedOptions, 'json' | 'streamJson' | 'quiet' | 'force' | 'lockWait'>> &
   { select?: string; history?: number; all?: boolean; full?: boolean; positionals?: string[] };
 
@@ -48,10 +49,11 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   let pending: Promise<void> | undefined;
   let closing = false;
 
-  const prompt = () => render.style.dim(render.safeLine(state.model) + ' · ' + state.effort +
+  const status = (model = state.model) => model + ' · ' + state.effort +
     (state.web ? ' · web' : '') + (state.staged.length ? ' · +' + stagedCount(state.staged.length) : '') +
-    (Number.isFinite(state.dailyRemaining) ? ' · ' + Math.round(state.dailyRemaining) + '%' : '') +
-    ' ') + render.style.bold('› ');
+    (Number.isFinite(state.dailyRemaining) ? ' · ' + Math.round(state.dailyRemaining) + '%' : '');
+  const prompt = () => render.rendered ? render.terminalStyle.user('▌') + ' '
+    : render.style.dim(status(render.safeLine(state.model)) + ' ') + render.style.bold('› ');
   const complete = async (error?: Error) => {
     closing = true;
     if (error) failed.abort(error);
@@ -94,6 +96,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
         } else input.setBusy(true);
         if ((await dispatchSlash(parsed, line, state, deps, !!options.allowSwap, commandSignal)) === 'exit') input.close();
       } else {
+        if (render.rendered) render.out('');
         await runTurn(state, parsed.text, {
           ...deps, input, signal: turnSignal, maxInput: 600_000, lockWait: options.lockWait ?? 600,
           timeout: options.timeout, force: !!options.force, allowSwap: !!options.allowSwap,
@@ -115,7 +118,8 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   };
 
   const input = new ChatInput(render.io, {
-    prompt, dim: render.style.dim, completer: slashCompleter(() => Object.keys(state.estimates), render.redact, state),
+    prompt, status: render.rendered ? () => render.status(status()) : undefined,
+    dim: render.style.dim, completer: slashCompleter(() => Object.keys(state.estimates), render.redact, state),
     close: finish,
     submit: line => {
       if (closing || pending || turnSignal.aborted) return;
@@ -149,10 +153,11 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
   let earlyHttp: Http | undefined;
   const redact = (text: string) =>
     (auth?.http ?? (earlyHttp ??= new Http(new SessionStore(storage.session), signal))).redact(text);
-  const render = new ChatRenderer(io, redact, options.quiet);
+  let render: ChatRenderer | undefined;
   try {
     validate(options, io);
     const config = await loadConfig(storage.configFile);
+    render = new ChatRenderer(io, redact, options.quiet, renderEnabled(io.stdout, config.display.markdown, options));
     const selected = preferences(config, options.profile, {
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: validateEffort(options.effort) } : {}),
@@ -176,7 +181,7 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     if (options.select !== undefined) {
       const thread = await refs.resolveChat(options.select);
       const messages = await threads.getMessages(thread.id);
-      showHistory(thread, messages, render, options.all ? undefined : options.history ?? 10, options.full);
+      showHistory(thread, messages, render, options.all ? undefined : options.history ?? 10, !!options.reasoning, options.full);
       threadId = thread.id;
       title = thread.title;
       last = newestAssistant(messages);
@@ -194,7 +199,7 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
 
     const dailyRemaining = quota.daily.remainingPercent;
     const state: ChatState = {
-      ...selected, model, threadId, contextTokens: last.contextTokens, previousStopped: new Set(),
+      ...selected, model, threadId, contextTokens: last.contextTokens, previousStopped: new Set(), reasoning: !!options.reasoning,
       dailyRemaining, dailyAtStart: dailyRemaining, estimates, economy, count: 0, usdMicros: 0,
       unknownCost: 0, reloadBeforeTurn: false, pendingUsage: [],
       base, title, staged: [], autopull: config.chat.autopull, lastWritten: null,
@@ -206,7 +211,7 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     return await chatLoop(state, { auth, data, discovery, threads, refs, storage, render }, options, signal);
   } catch (cause) {
     const error = failure(cause, signal);
-    render.diagnostic('kai: ' + error.message);
+    (render ?? new ChatRenderer(io, redact, options.quiet)).diagnostic('kai: ' + error.message);
     return error.exitCode;
   }
 }

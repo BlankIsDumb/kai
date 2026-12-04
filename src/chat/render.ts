@@ -1,6 +1,9 @@
 import { createColors } from 'picocolors';
 import type { ChatEvent } from '../api/sse.js';
 import { readObject } from '../errors.js';
+import { safeMetadata } from '../render/markdown.js';
+import { StreamRenderer } from '../render/stream.js';
+import { answerHeader, answerStyle, ellipsize, usableWidth, type Style } from '../render/width.js';
 import { formatUsd, type Usage } from '../util/history.js';
 import type { ChatIO } from './input.js';
 
@@ -9,25 +12,83 @@ const noControls = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u20
 
 export class ChatRenderer {
   readonly style;
+  readonly terminalStyle: Style;
   private readonly stderrStyle;
   private spinner: ReturnType<typeof setInterval> | undefined;
+  private spinnerStatus?: string;
   private needsNewline = false;
+  private answer?: { stream: StreamRenderer; model: string };
+  private answerOutput = false;
 
-  constructor(readonly io: ChatIO, readonly redact: (text: string) => string, readonly quiet = false) {
+  constructor(readonly io: ChatIO, readonly redact: (text: string) => string, readonly quiet = false,
+    readonly rendered = false) {
     const color = process.env.NO_COLOR === undefined;
     this.style = createColors(io.stdout.isTTY === true && color);
     this.stderrStyle = createColors(io.stderr.isTTY === true && color);
+    this.terminalStyle = answerStyle(this.style);
   }
 
   safeLine(text: string) {
     return this.redact(noControls(this.redact(text)));
   }
 
+  private metadata(text: string) {
+    return this.rendered ? safeMetadata(text, this.redact) : this.safeLine(text);
+  }
+
+  width = () => usableWidth(this.io.stdout);
+
+  status(text: string) {
+    return this.terminalStyle.dim(ellipsize(this.metadata(text), this.width()));
+  }
+
+  beginAnswer(model: string, reasoning: boolean) {
+    if (!this.rendered) return;
+    this.answerOutput = false;
+    this.answer = { model, stream: new StreamRenderer({
+      width: this.width, style: this.terminalStyle, reasoning, hint: '/reasoning on', redact: this.redact,
+    }) };
+    if (this.spinner === undefined) this.startSpinner();
+  }
+
+  endAnswer() {
+    if (!this.answer) return;
+    try {
+      this.rows(this.answer.stream.end());
+    } finally {
+      this.answer = undefined;
+    }
+  }
+
+  private header() {
+    if (!this.answer || this.answerOutput) return;
+    this.stopSpinner();
+    this.io.stdout.write(this.terminalStyle.dim(answerHeader(this.width(), this.metadata(this.answer.model))) + '\n');
+    this.answerOutput = true;
+  }
+
+  private rows(rows: string[]) {
+    if (!rows.length) return;
+    this.stopSpinner();
+    this.header();
+    this.io.stdout.write(rows.join('\n') + '\n');
+  }
+
+  private boundary() {
+    if (!this.answer) return;
+    this.rows(this.answer.stream.boundary());
+    this.header();
+  }
+
+  private tableSpinner() {
+    if (this.answer?.stream.holdingTable && this.spinnerStatus !== 'drawing a table') this.startSpinner('drawing a table');
+  }
+
   startSpinner(status?: string, elapsed = false) {
     this.stopSpinner();
     if (elapsed ? this.io.stderr.isTTY !== true : !this.stderrStyle.isColorSupported) return;
     const start = Date.now();
-    const label = status === undefined ? 'thinking' : this.safeLine(status);
+    const label = status === undefined ? 'thinking' : this.metadata(status);
     let frame = 0;
     const draw = () => {
       const seconds = Math.floor((Date.now() - start) / 1000);
@@ -35,6 +96,7 @@ export class ChatRenderer {
         (elapsed || status === undefined ? ' ' + seconds + 's' : ''));
     };
     draw();
+    this.spinnerStatus = status;
     this.spinner = setInterval(draw, 100);
   }
 
@@ -42,6 +104,7 @@ export class ChatRenderer {
     if (this.spinner === undefined) return;
     clearInterval(this.spinner);
     this.spinner = undefined;
+    this.spinnerStatus = undefined;
     this.io.stderr.write('\r\x1b[K');
   }
 
@@ -58,12 +121,16 @@ export class ChatRenderer {
 
   note(text: string) {
     this.endOutput();
-    this.io.stderr.write(this.stderrStyle.dim(this.safeLine(text)) + '\n');
+    this.boundary();
+    this.io.stderr.write(this.stderrStyle.dim(this.metadata(text)) + '\n');
+    this.tableSpinner();
   }
 
   diagnostic(text: string) {
     this.endOutput();
-    this.io.stderr.write(this.safeLine(text) + '\n');
+    this.boundary();
+    this.io.stderr.write(this.metadata(text) + '\n');
+    this.tableSpinner();
   }
 
   warn = (text: string) => {
@@ -71,6 +138,15 @@ export class ChatRenderer {
   };
 
   event = (event: ChatEvent) => {
+    if (this.answer) {
+      if (event.type === 'model') this.answer.model = event.modelUsed;
+      if (event.type === 'text' || event.type === 'text-end') {
+        const stream = this.answer.stream;
+        this.rows(event.type === 'text' ? stream.push(event.delta) : stream.textEnd());
+        this.tableSpinner();
+        return;
+      }
+    }
     if (event.type === 'text') {
       const stripped = this.redact(event.delta).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
       const delta = this.redact(stripped);
@@ -88,10 +164,16 @@ export class ChatRenderer {
     const usd = usage?.usd;
     const cost = usd == null ? 'cost unknown' : formatUsd(usd) + ' (≈' + (usd * 100).toFixed(2) + '% of today)';
     const tokens = usage?.totalTokens == null ? '' : ' · ' + usage.totalTokens + ' tok';
+    this.footerGap();
     this.note('— ' + model + ' · ' + cost + tokens + ' · ' + durationSec.toFixed(1) + 's');
   }
 
   stopped() {
+    this.footerGap();
     this.note('(stopped — the site may still finish and bill this answer)');
+  }
+
+  private footerGap() {
+    if (this.rendered && this.answerOutput) this.io.stderr.write('\n');
   }
 }

@@ -8,20 +8,22 @@ import { KaiError } from '../errors.js';
 import { json, Output, type OutputOptions } from '../output.js';
 import { paths } from '../paths.js';
 import { historyJson, relativeTime, renderHistory } from '../render/history.js';
+import { answerStyle, renderEnabled, usableWidth } from '../render/width.js';
 import { ChatReferences, newChatList, parseChatRef, readListSnapshot } from '../util/chatref.js';
 
 type ListOptions = OutputOptions & { limit: number; more?: boolean; search?: string };
-type ShowOptions = OutputOptions & { history: number; all?: boolean; full?: boolean; reasoning?: boolean };
+type ShowOptions = OutputOptions & { history: number; all?: boolean; full?: boolean; reasoning?: boolean; raw?: boolean };
 
 const colors = () => createColors(process.stdout.isTTY === true && process.env.NO_COLOR === undefined);
 
 export async function threadClient(options: OutputOptions, signal: AbortSignal, storage = paths(), allowPassword = true) {
   const output = new Output(options);
   const warn = (message: string) => output.event({ type: 'warning', message: redact(message) });
-  const auth = new Auth(storage, await loadConfig(storage.configFile), keychain, signal, warn, undefined, allowPassword);
+  const config = await loadConfig(storage.configFile);
+  const auth = new Auth(storage, config, keychain, signal, warn, undefined, allowPassword);
   const redact = (text: string) => auth.http.redact(text);
   const threads = new Threads(new Discovery(storage.endpoints, auth.http, warn));
-  return { auth, threads, refs: new ChatReferences(threads, storage.listCache, redact), redact, warn };
+  return { auth, threads, refs: new ChatReferences(threads, storage.listCache, redact), redact, warn, config };
 }
 
 export function redactError(error: unknown, redact: (text: string) => string): never {
@@ -109,7 +111,8 @@ export async function listCommand(options: ListOptions, signal: AbortSignal) {
 }
 
 export async function showCommand(ref: string, options: ShowOptions, signal: AbortSignal) {
-  const { auth, threads, refs, redact } = await threadClient(options, signal);
+  const { auth, threads, refs, redact, config } = await threadClient(options, signal);
+  const render = renderEnabled(process.stdout, config.display.markdown, options);
   try {
     await auth.load();
     parseChatRef(ref, redact);
@@ -118,7 +121,12 @@ export async function showCommand(ref: string, options: ShowOptions, signal: Abo
     const messages = await threads.getMessages(thread.id);
     const limit = options.all ? undefined : options.history;
     if (options.json) json(historyJson(thread, messages, limit, options.reasoning), redact);
-    else process.stdout.write(renderHistory(thread, messages, { ...options, limit, style: colors(), redact }).join('\n') + '\n');
+    else {
+      const style = colors();
+      const terminal = render ? { width: usableWidth(process.stdout), hint: '--reasoning',
+        style: answerStyle(style) } : undefined;
+      process.stdout.write(renderHistory(thread, messages, { ...options, limit, style, redact, terminal }).join('\n') + '\n');
+    }
     return 0;
   } catch (error) {
     redactError(error, redact);

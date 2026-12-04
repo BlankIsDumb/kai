@@ -1,10 +1,10 @@
 import { createInterface, type Completer, type Interface } from 'node:readline';
-import { Transform, type TransformCallback, type Readable, type Writable } from 'node:stream';
+import { Transform, Writable, type TransformCallback, type Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 
 export type ChatIO = {
   stdin: Readable & { isTTY?: boolean; isRaw?: boolean; setRawMode?(enabled: boolean): unknown };
-  stdout: Writable & { isTTY?: boolean; columns?: number };
+  stdout: Writable & { isTTY?: boolean; columns?: number; rows?: number };
   stderr: Writable & { isTTY?: boolean };
 };
 
@@ -207,6 +207,7 @@ export class InputFilter extends Transform {
 
 type InputOptions = {
   prompt: () => string;
+  status?: () => string;
   dim: (text: string) => string;
   completer: Completer;
   submit: (text: string) => void;
@@ -216,11 +217,13 @@ type InputOptions = {
 export class ChatInput {
   private readonly rl: Interface;
   private readonly filter: InputFilter;
+  private readonly output: Writable;
   private readonly raw: boolean;
   private readonly continued: string[] = [];
   private interrupt?: () => void;
   private canExitWhileBusy?: () => boolean;
   private asking = false;
+  private ownsPrompt = false;
   private closing = false;
   private restored = false;
   private lastInterrupt: number | undefined;
@@ -230,13 +233,26 @@ export class ChatInput {
     this.filter = new InputFilter(() => this.interrupt?.(), () => {
       if (this.canExitWhileBusy?.()) this.close();
     });
-    this.rl = createInterface({ input: this.filter, output: io.stdout, terminal: true,
+    // Readline can refresh its idle prompt on resize. Give it live terminal geometry,
+    // but keep its resize listener away from the real stream while a turn owns stdout.
+    this.output = Object.defineProperties(new Writable(), {
+      write: { value: io.stdout.write.bind(io.stdout) },
+      isTTY: { get: () => io.stdout.isTTY },
+      columns: { get: () => io.stdout.columns },
+      rows: { get: () => io.stdout.rows },
+    });
+    io.stdout.on('resize', this.resize);
+    this.rl = createInterface({ input: this.filter, output: this.output, terminal: true,
       historySize: 200, completer: options.completer, prompt: options.prompt() });
     this.rl.on('SIGINT', () => this.interruptLine());
     this.rl.on('line', line => this.accept(line));
     this.rl.on('error', this.close);
     this.rl.on('close', () => this.finish());
   }
+
+  private readonly resize = () => {
+    if (this.ownsPrompt) this.output.emit('resize');
+  };
 
   start() {
     process.on('exit', this.restore);
@@ -250,6 +266,8 @@ export class ChatInput {
   private readonly restore = () => {
     if (this.restored) return;
     this.restored = true;
+    this.ownsPrompt = false;
+    this.io.stdout.off('resize', this.resize);
     process.off('exit', this.restore);
     this.io.stdin.off('error', this.close);
     this.io.stdin.unpipe(this.filter);
@@ -265,6 +283,7 @@ export class ChatInput {
   private finish(error?: Error) {
     if (this.closing) return;
     this.closing = true;
+    this.ownsPrompt = false;
     if (this.asking) this.interrupt?.();
     try {
       if (error) this.restore();
@@ -291,7 +310,9 @@ export class ChatInput {
 
   prompt() {
     if (this.restored) return;
-    this.rl.setPrompt(this.continued.length ? this.options.dim('… ') : this.options.prompt());
+    if (!this.continued.length && this.options.status) this.io.stdout.write(this.options.status() + '\n');
+    this.rl.setPrompt(this.continued.length && !this.options.status ? this.options.dim('… ') : this.options.prompt());
+    this.ownsPrompt = true;
     this.rl.prompt();
   }
 
@@ -301,9 +322,15 @@ export class ChatInput {
     try {
       const answer = await new Promise<string>((resolve, reject) => {
         signal.throwIfAborted();
-        const abort = () => reject(signal.reason);
+        const abort = () => {
+          this.ownsPrompt = false;
+          this.filter.setBusy(true);
+          reject(signal.reason);
+        };
         signal.addEventListener('abort', abort, { once: true });
+        this.ownsPrompt = true;
         this.rl.question(question, { signal }, value => {
+          this.ownsPrompt = false;
           signal.removeEventListener('abort', abort);
           // Gate the input again before more characters in this chunk can reach readline.
           this.filter.setBusy(true);
@@ -312,12 +339,14 @@ export class ChatInput {
       });
       return /^(?:y|yes)$/i.test(answer.trim());
     } finally {
+      this.ownsPrompt = false;
       this.asking = false;
       this.filter.clearPastes();
     }
   }
 
   private accept(line: string) {
+    this.ownsPrompt = false;
     this.lastInterrupt = undefined;
     if (line.endsWith('\\') && !line.endsWith('\\\\')) {
       this.continued.push(line.slice(0, -1));
@@ -332,6 +361,7 @@ export class ChatInput {
   }
 
   private interruptLine() {
+    this.ownsPrompt = false;
     const hadText = !!this.rl.line || !!this.continued.length;
     if (this.rl.line) {
       if (process.env.TERM === 'dumb') {

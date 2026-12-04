@@ -57,6 +57,7 @@ kai quota
 ## More
 
 - Account, chat, file and config commands, plus exit codes. [Commands](docs/commands.md)
+- Terminal answers wrap words and format Markdown and tables. Use `--raw` to turn formatting off for one command.
 - Defaults, profiles, environment variables and the interactive editor. [Config](docs/config.md)
 - Review scopes, automatic file requests, reports and agent usage. [Reviews](docs/reviews.md)
 - Quota, site limits, troubleshooting and security. [Limits](docs/limits.md)

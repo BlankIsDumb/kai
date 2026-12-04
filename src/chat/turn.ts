@@ -10,6 +10,7 @@ import { preflight } from '../commands/request.js';
 import type { Effort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import type { Paths } from '../paths.js';
+import { unquote } from '../render/markdown.js';
 import { abortable } from '../util/abortable.js';
 import type { ChatReferences } from '../util/chatref.js';
 import { inputGuard } from '../util/files.js';
@@ -23,7 +24,7 @@ import type { ChatRenderer } from './render.js';
 import { chatEstimates } from './slash.js';
 
 export type ChatState = {
-  model: string; effort: Effort; web: boolean; maxCost: number | null;
+  model: string; effort: Effort; web: boolean; reasoning: boolean; maxCost: number | null;
   threadId: string | null; contextTokens: number; previousStopped: Set<string>;
   dailyRemaining: number; dailyAtStart: number; estimates: Estimates; economy: Economy | undefined;
   count: number; usdMicros: number; unknownCost: number; reloadBeforeTurn: boolean;
@@ -192,6 +193,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     }
     sent = { before: quota, checked, startedAt: Date.now(), timerStart: performance.now() };
     attached = files.length > 0;
+    render.beginAnswer(state.model, state.reasoning);
     const sending = sendChat(auth.http, stream, {
       model: state.model, effort: state.effort, prompt: text, thread: originalThread ?? undefined,
       web: state.web, signal, files,
@@ -203,6 +205,10 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   } finally {
     sendComplete = true;
     if (sent) durationSec = round((performance.now() - sent.timerStart) / 1000);
+    if (sent && render.rendered) {
+      // Display errors still take the normal accounting path and release the request lock.
+      try { render.endAnswer(); } catch (error) { caught ??= { error }; }
+    }
     render.stopSpinner();
     if (release) {
       // The turn can stop waiting for a 401 retry while command-scoped login still owns the session.
@@ -249,7 +255,9 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     try {
       const thread = await threads.getThread(threadId);
       state.title = thread?.title ?? '';
-      if (thread?.title.trim() && !deps.signal.aborted) render.note('Chat: ' + thread.title + ' · ' + threadId);
+      if (thread?.title.trim() && !deps.signal.aborted) {
+        render.note('Chat: ' + (render.rendered ? unquote(thread.title) : thread.title) + ' · ' + threadId);
+      }
     } catch { /* The server can fill the title in later. */ }
   }
   if (showAccounting && !deps.signal.aborted) {

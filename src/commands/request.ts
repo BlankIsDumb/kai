@@ -16,6 +16,7 @@ import { loadConfig, preferences, validateEffort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import { emptyResult, Output, type OutputOptions, type RequestResult } from '../output.js';
 import { paths } from '../paths.js';
+import { renderEnabled } from '../render/width.js';
 import { looksSecret, readAttachment, uniqueAttachments, uploadAttachments,
   type Attachment } from '../util/attachments.js';
 import { ChatReferences, parseChatRef } from '../util/chatref.js';
@@ -29,6 +30,7 @@ export type SharedOptions = OutputOptions & {
 export type AskOptions = {
   model?: string; effort?: string; profile?: string; maxCost?: number; timeout: number; allowSwap?: boolean;
   thread?: string; web?: boolean; file?: string[]; pull?: string; inline?: boolean;
+  raw?: boolean; reasoning?: boolean;
 };
 
 // Bucket statuses seen live: "available", and "low" (the daily bucket at ~10% remaining, 2026-11-23).
@@ -150,7 +152,7 @@ async function confirmSecret(path: string, signal: AbortSignal, redact: (text: s
 export async function runRequest(shared: SharedOptions, options: AskOptions, words: string[], runSignal: AbortSignal) {
   let auth: Auth | undefined;
   const redact = (text: string) => auth?.http.redact(text) ?? text;
-  const output = new Output(shared, redact);
+  let output = new Output(shared, redact);
   const result = emptyResult();
   const start = performance.now();
   const storage = paths();
@@ -184,6 +186,8 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
   try {
     if (shared.json && shared.streamJson) throw new KaiError('USAGE', 'Choose either --json or --stream-json.');
     const config = await loadConfig(storage.configFile);
+    const render = renderEnabled(process.stdout, config.display.markdown, { ...shared, raw: options.raw });
+    if (render) output = new Output({ ...shared, render: { reasoning: !!options.reasoning } }, redact);
     const selected = preferences(config, options.profile, {
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: validateEffort(options.effort) } : {}),
@@ -306,10 +310,15 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
     estimatedTokens = checked?.tokens ?? 0;
     const startedAt = Date.now();
     sent = true;
-    const proposedId = await sendChat(http, stream, {
-      model: selected.model, effort: selected.effort, prompt, thread: result.threadId ?? undefined,
-      web: selected.web, files, signal,
-    }, options.timeout);
+    let proposedId;
+    try {
+      proposedId = await sendChat(http, stream, {
+        model: selected.model, effort: selected.effort, prompt, thread: result.threadId ?? undefined,
+        web: selected.web, files, signal,
+      }, options.timeout);
+    } finally {
+      if (render) output.endAnswer();
+    }
     copyStream();
     if (result.truncated) warn('The response was truncated (finish reason: length).');
     if (result.modelUsed && appearsSwapped(selected.model, result.modelUsed)) {

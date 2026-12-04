@@ -18,6 +18,7 @@ const descriptions = {
   help: 'Show commands and keys.',
   model: 'Show or change the model.',
   effort: 'Show or set low, medium or high reasoning effort.',
+  reasoning: "Show or hide the model's thinking.",
   web: 'Toggle web search or set it on or off.',
   quota: 'Refresh and show quota and Economy Mode.',
   cost: 'Show session costs and refresh the remaining budget.',
@@ -38,6 +39,7 @@ const details: Record<keyof typeof descriptions, [string, string]> = {
   help: ['/help [command] shows commands and keys or details for one command.', 'Example: /help pull'],
   model: ['/model [id or substring] lists estimates and selects a model when given an id or unique match.', 'Example: /model luna'],
   effort: ['/effort [low|medium|high] shows or sets reasoning effort for this session.', 'Example: /effort high'],
+  reasoning: ['/reasoning [on|off] shows or sets whether to display model thinking for this session.', 'Example: /reasoning on'],
   web: ['/web [on|off] toggles web search without an argument or sets it explicitly.', 'Example: /web off'],
   quota: ['/quota refreshes the quota bars and Economy Mode. It takes no arguments.', 'Example: /quota'],
   cost: ['/cost shows this session’s spending and refreshes the daily budget. It takes no arguments.', 'Example: /cost'],
@@ -127,9 +129,11 @@ export function newestAssistant(messages: Message[]) {
 
 export function showHistory(
   thread: Parameters<typeof renderHistory>[0], messages: Message[], render: ChatServices['render'],
-  limit: number | undefined, full?: boolean,
+  limit: number | undefined, reasoning: boolean, full?: boolean,
 ) {
-  render.out(renderHistory(thread, messages, { limit, full, style: render.style, redact: render.redact }).join('\n'));
+  render.out(renderHistory(thread, messages, { limit, full, reasoning, style: render.style, redact: render.redact,
+    terminal: render.rendered ? { width: render.width(), style: render.terminalStyle, hint: '/reasoning on' } : undefined,
+  }).join('\n'));
 }
 
 export function sessionTotals(state: ChatState) {
@@ -195,7 +199,7 @@ export async function dispatchSlash(
       }
       const commands = Object.entries(descriptions);
       const fileCommands = new Set(['attach', 'detach', 'pull', 'files', 'autopull']);
-      const row = ([verb, description]: [string, string]) => ('/' + verb).padEnd(10) + description;
+      const row = ([verb, description]: [string, string]) => ('/' + verb).padEnd(Math.max(10, verb.length + 2)) + description;
       render.out(commands.filter(([verb]) => !fileCommands.has(verb)).map(row).join('\n') +
         '\nEnter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits' +
         '\nUse // for a literal slash.\n\n' + commands.filter(([verb]) => fileCommands.has(verb)).map(row).join('\n') +
@@ -272,6 +276,11 @@ export async function dispatchSlash(
       if (arg !== undefined) state.effort = arg as Effort;
       say('Effort: ' + state.effort);
       return;
+    case 'reasoning':
+      if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/reasoning [on|off]');
+      if (arg !== undefined) state.reasoning = arg === 'on';
+      say('Reasoning: ' + (state.reasoning ? 'on' : 'off'));
+      return;
     case 'web':
       if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/web [on|off]');
       state.web = arg === undefined ? !state.web : arg === 'on';
@@ -305,7 +314,7 @@ export async function dispatchSlash(
       }
       await wait(auth.ensure(signal));
       const thread = await wait(refs.verifyThread(state.threadId, signal));
-      showHistory(thread, await wait(threads.getMessages(thread.id, signal)), render, limit);
+      showHistory(thread, await wait(threads.getMessages(thread.id, signal)), render, limit, state.reasoning);
       return;
     }
     case 'list':
@@ -317,7 +326,7 @@ export async function dispatchSlash(
       await wait(auth.ensure(signal));
       const thread = await wait(refs.resolveChat(arg!, signal));
       const messages = await wait(threads.getMessages(thread.id, signal));
-      showHistory(thread, messages, render, 10);
+      showHistory(thread, messages, render, 10, state.reasoning);
       const last = newestAssistant(messages);
       state.threadId = thread.id;
       state.title = thread.title;

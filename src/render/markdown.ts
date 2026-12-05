@@ -1,5 +1,6 @@
 import { codeRanges, drawTable, escaped, splitCells, tableAlignment, type Alignment } from './table.js';
-import { ellipsize, paint, rowText, span, wrap, type Row, type Style, type StyleName } from './width.js';
+import { texToLines } from './tex.js';
+import { displayWidth, ellipsize, paint, rowText, span, wrap, type Row, type Style, type StyleName } from './width.js';
 
 export type Redact = (text: string) => string;
 const identity: Redact = text => text;
@@ -12,26 +13,6 @@ export const sourceLines = (text: string) => text.replace(/\r\n?/g, '\n').split(
 export const safeMetadata = (text: string, redact: Redact = identity) =>
   redact(stripControls(redact(text).replace(/\r\n?/g, '\n')).replace(/[\n\t\u2028\u2029]/g, ' '));
 export const unquote = (title: string) => title.replace(/^(?:"([\s\S]*)"|“([\s\S]*)”)$/, (_match, straight, curly) => straight ?? curly);
-
-const commands = new Map(Object.entries({
-  rightarrow: '→', to: '→', leftarrow: '←', gets: '←', Rightarrow: '⇒', implies: '⇒', leftrightarrow: '↔',
-  times: '×', cdot: '·', pm: '±', div: '÷', le: '≤', leq: '≤', ge: '≥', geq: '≥', neq: '≠', ne: '≠', approx: '≈',
-  infty: '∞', checkmark: '✓', sum: 'Σ', int: '∫', partial: '∂', sqrt: '√', ',': ' ', ';': ' ', quad: ' ',
-  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', zeta: 'ζ', eta: 'η', theta: 'θ',
-  iota: 'ι', kappa: 'κ', lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', omicron: 'ο', pi: 'π', rho: 'ρ',
-  sigma: 'σ', tau: 'τ', upsilon: 'υ', phi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
-  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π', Sigma: 'Σ',
-  Upsilon: 'Υ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
-  min: 'min', max: 'max', log: 'log', ln: 'ln', sin: 'sin', cos: 'cos', tan: 'tan', lim: 'lim', exp: 'exp',
-  text: 'text', mathrm: 'mathrm',
-}));
-
-function mathText(text: string) {
-  if ([...text.matchAll(/\\([A-Za-z]+|.)?/gu)].some(match => !commands.has(match[1] ?? ''))) return undefined;
-  return text.replace(/\\(?:text|mathrm)\{([^{}]*)\}/g, '$1')
-    .replace(/\\([A-Za-z]+|[,;])/g, (match, command: string) => commands.get(command) ?? match)
-    .replace(/([_^])\{([^{}]*)\}/g, '$1$2').replace(/\^([23])(?!\d)/g, (_, power: string) => power === '2' ? '²' : '³');
-}
 
 type Inline = { start: number; end: number; row: Row };
 type Emphasis = Inline & { styles: StyleName[]; close?: boolean };
@@ -84,7 +65,11 @@ function inlineSpans(text: string, links = true): Row {
   };
 
   const atoms: Inline[] = [];
-  let nextSlash = -1;
+  const special = /[\\^_]/g;
+  let nextSpecial = -1;
+  const shell = /[A-Z]{2}[A-Z0-9]*_/y;
+  const command = /[\\^{]/g;
+  let nextCommand = -1;
   for (const { start, token, codeIndex, close } of delimiters) {
     if (start < (atoms.at(-1)?.end ?? 0)) continue;
     const after = start + token.length;
@@ -93,18 +78,35 @@ function inlineSpans(text: string, links = true): Row {
       atoms.push({ start, end: range.end, row: [span(text.slice(start + range.length, range.end - range.length), 'code')] });
     } else if (token === '\\(' || token === '$' || token === '$$') {
       if (close === undefined) continue;
-      if (token[0] === '$') {
-        // Price candidates can share a distant closer. Move the command
-        // search forward only when the opener passes its last result.
-        if (nextSlash < after) {
-          const found = text.indexOf('\\', after);
-          nextSlash = found < 0 ? Infinity : found;
+      if (token === '$') {
+        // Price candidates can share a distant closer. Move the search for
+        // \ ^ _ forward only when the opener passes its last result.
+        if (nextSpecial < after) {
+          special.lastIndex = after;
+          nextSpecial = special.exec(text)?.index ?? Infinity;
         }
-        if (nextSlash >= close || /\s/u.test(text[after] ?? '') || /\s/u.test(text[close - 1] ?? '')) continue;
+        // The closer is the next $, with a non-space before it and no digit after it.
+        const letter = close - after <= 2 && /^\p{L}$/u.test(text.slice(after, close));
+        if (/\s/u.test(text[after] ?? '') || text[after] === '{' || /\s/u.test(text[close - 1] ?? '') ||
+          /[0-9]/.test(text[close + 1] ?? '') || nextSpecial >= close && !letter) continue;
+        // A shell variable chain such as $HOME_DIR/$USER_ID stays literal: content that
+        // starts /^[A-Z]{2,}[A-Z0-9]*_/ and holds none of \ ^ {. Openers can share a
+        // distant closer, so the search for \ ^ { moves forward like the one above.
+        shell.lastIndex = after;
+        if (shell.test(text)) {
+          if (nextCommand < after) {
+            command.lastIndex = after;
+            nextCommand = command.exec(text)?.index ?? Infinity;
+          }
+          if (nextCommand >= close) continue;
+        }
+      } else if (token === '$$') {
+        if (/\s/u.test(text[after] ?? '') || /\s/u.test(text[close - 1] ?? '') || /^[0-9.,]*$/.test(text.slice(after, close))) continue;
       }
       const end = close + token.length;
-      const converted = (code[codeIndex]?.start ?? end) < close ? undefined : mathText(text.slice(after, close));
-      atoms.push({ start, end, row: converted === undefined ? literal(start, end, codeIndex) : [span(converted)] });
+      const lines = (code[codeIndex]?.start ?? end) < close ? undefined : texToLines(text.slice(after, close), false);
+      atoms.push({ start, end, row: lines ? [span(lines[0]!.text, 'math')]
+        : literal(start, end, codeIndex).map(piece => span(piece.text, 'math', ...(piece.styles ?? []))) });
     } else if (token === '[' && links) {
       if (close === undefined || text[close + 1] !== '(') continue;
       const label = close;
@@ -191,6 +193,9 @@ type Table = { header: Row[]; align: Alignment[]; body: Row[][]; chars: number; 
 const tableStart = /^ {0,3}\|/;
 const fenceStart = /^( *)(`{3,}|~{3,})(.*)$/u;
 const thinkingStart = /^\s*<(thinking|think)>/u;
+const displayOpen = /^( *)(\\\[|\$\$)\s*$/u;
+const displayLine = /^( *)(\\\[|\$\$)(.*)(\\\]|\$\$)([.,;:]?)\s*$/u;
+const closers: Record<string, string> = { '\\[': '\\]', $$: '$$' };
 const openTags = ['<thinking>', '<think>'];
 
 export class MarkdownParser {
@@ -206,6 +211,9 @@ export class MarkdownParser {
   private fence?: { marker: string; indent: number };
   private candidate?: { text: string; chars: number };
   private table: Table | undefined;
+  private display?: { closer: string; indent: number; lines: string[]; chars: number };
+  // Closers of blocks drawn at the limit, each consumed once when it comes.
+  private readonly lateClosers = new Set<string>();
   private readonly listIndents: number[] = [];
   private hasRows = false;
   private lastBlank = false;
@@ -215,6 +223,7 @@ export class MarkdownParser {
   constructor(private readonly options: ParserOptions) {}
 
   get holdingTable() { return this.candidate !== undefined || !!this.table?.body.length || !!this.table && !this.table.drawn; }
+  get holding() { return this.display ? 'maths' as const : this.holdingTable ? 'table' as const : undefined; }
 
   private takeRows() {
     const rows = this.rows;
@@ -399,6 +408,7 @@ export class MarkdownParser {
   }
 
   private flushTable() {
+    this.flushDisplay();
     if (this.candidate !== undefined) {
       this.prose(this.candidate.text);
       this.candidate = undefined;
@@ -406,6 +416,37 @@ export class MarkdownParser {
     if (this.table) {
       this.tableBatch();
       this.table = undefined;
+    }
+  }
+
+  private flushDisplay() {
+    const display = this.display;
+    if (!display) return;
+    this.display = undefined;
+    const raw = display.lines.map(line => line.slice(Math.min(/^ */.exec(line)![0].length, display.indent)));
+    this.maths(display.lines.join('\n'), display.indent, '', raw);
+  }
+
+  private maths(source: string, indent: number, punctuation: string, raw: string[]) {
+    const pad = ' '.repeat(2 + Math.min(indent, 8));
+    const available = this.options.width() - pad.length;
+    const redact = this.options.redact ?? identity;
+    // An assembled row is checked again: the indent can complete a registered secret.
+    const emit = (row: Row) => {
+      const visible = rowText(row);
+      const safe = redact(visible);
+      this.emit(safe === visible ? row : [span(safe)]);
+    };
+    // A grid whose final rows are wider than the terminal falls back to the one-line inline form.
+    const lines = texToLines(source, true, { width: available, tail: punctuation, redact });
+    if (!lines) {
+      for (const line of raw) emit([span(pad), span(line, 'dim')]);
+      return;
+    }
+    for (const line of lines) {
+      const text = redact(line.text);
+      if (!line.wrap) emit([span(pad), span(text, 'math')]);
+      else for (const row of wrap([span(text, 'math')], available)) emit([span(pad), ...row]);
     }
   }
 
@@ -430,6 +471,24 @@ export class MarkdownParser {
       }
       return;
     }
+    const bare = text.replace(/^ +/, '').trimEnd();
+    if (this.display) {
+      const display = this.display;
+      if (bare === display.closer) {
+        this.flushDisplay();
+        return;
+      }
+      display.lines.push(text);
+      display.chars += chars;
+      if (display.lines.length >= 200 || display.chars >= 32_000) {
+        // Draw an oversized block as it stands and treat its late closer as a no-op.
+        this.lateClosers.add(display.closer);
+        this.flushDisplay();
+      }
+      return;
+    }
+    // Maths in table cells needs \lvert, \rvert or \mid for a vertical bar:
+    // cells are split on | before inline maths is recognized.
     const pipe = tableStart.test(text);
     if (this.table && pipe) {
       this.table.body.push(splitCells(text).slice(0, this.table.header.length).map(cell => inline(cell, this.options.redact)));
@@ -449,6 +508,7 @@ export class MarkdownParser {
       }
     }
     this.flushTable();
+    if (this.lateClosers.delete(bare)) return;
     if (pipe) {
       this.listIndents.length = 0;
       this.candidate = { text, chars };
@@ -458,6 +518,19 @@ export class MarkdownParser {
     if (fence) {
       this.listIndents.length = 0;
       this.fence = { marker: fence[2]!, indent: fence[1]!.length };
+      return;
+    }
+    const open = displayOpen.exec(text);
+    if (open) {
+      this.display = { closer: closers[open[2]!]!, indent: open[1]!.length, lines: [], chars: 0 };
+      return;
+    }
+    // A one-line display needs exact delimiter runs, and a code span on the line keeps it inline.
+    const one = displayLine.exec(text);
+    const content = one?.[3] ?? '';
+    if (one && closers[one[2]!] === one[4] && content.trim() && !content.includes(one[4]!) &&
+      !(one[2] === '$$' ? content.startsWith('$') || content.endsWith('$') : content.endsWith('\\')) &&!codeRanges(text).length) {
+      this.maths(content, one[1]!.length, one[5]!, [content.trim() + one[5]!]);
     } else this.prose(text);
   }
 
@@ -489,11 +562,18 @@ export class MarkdownParser {
       while (this.listIndents.length && indent < this.listIndents.at(-1)!) this.listIndents.pop();
       if (!this.listIndents.length || indent - this.listIndents.at(-1)! >= 2) this.listIndents.push(indent);
       const depth = this.listIndents.length - 1;
-      const marker = /^\d/.test(list[2]!) ? list[2]! : ['•', '◦', '▪'][Math.min(depth, 2)]!;
-      const prefix = ' '.repeat(Math.min(indent, Math.max(0, width - marker.length - 3))) +
-        ellipsize(marker, width - 3) + ' ';
-      wrap(inline(list[3]!, this.options.redact), width - prefix.length).forEach((row, index) => {
-        this.emit([span(index ? ' '.repeat(prefix.length) : prefix), ...row]);
+      const task = /^\[([ xX])\] /.exec(list[3]!);
+      const box = task ? task[1] === ' ' ? '☐' : '☑' : '';
+      const ordered = /^\d/.test(list[2]!);
+      const marker = ordered ? list[2]! : box || ['•', '◦', '▪'][Math.min(depth, 2)]!;
+      // An ordered task keeps its number and reserves the box before the number is shortened.
+      const after = ordered && box ? ' ' + box + ' ' : ' ';
+      const reserve = after.length - 1;
+      const prefix = ' '.repeat(Math.min(indent, Math.max(0, width - marker.length - 3 - reserve))) +
+        ellipsize(marker, width - 3 - reserve) + after;
+      const hang = displayWidth(prefix);
+      wrap(inline(list[3]!.slice(task?.[0].length ?? 0), this.options.redact), width - hang).forEach((row, index) => {
+        this.emit([span(index ? ' '.repeat(hang) : prefix), ...row]);
       });
     } else {
       const indent = /^ */.exec(text)![0].length;

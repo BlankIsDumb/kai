@@ -11,6 +11,7 @@ import { SessionStore, SITE } from '../src/auth/cookies.js';
 import { listCommand, showCommand } from '../src/commands/threads.js';
 import { paths } from '../src/paths.js';
 import { historyJson, relativeTime, renderHistory, renderMessages } from '../src/render/history.js';
+import { answerStyle } from '../src/render/width.js';
 import { ChatReferences, newChatList, readListCache } from '../src/util/chatref.js';
 import { exactUsage } from '../src/util/history.js';
 
@@ -741,7 +742,7 @@ test('formatted history limits rendered rows and clips oversized rows before sty
   const [, assistant] = await result<Message[]>('thread-messages-tools');
   const text = 'a'.repeat(3997) + '👩‍💻' + 'tail';
   const colors = createColors(true);
-  const style = { ...colors, code: colors.yellow, user: colors.cyan };
+  const style = answerStyle(colors);
   const opts = { terminal: { width: 90, hint: '--reasoning', style } };
   const history = (body: string, full = false) =>
     renderHistory(fileChat, [{ ...assistant!, parts: [{ type: 'text', text: body }] }], { ...opts, full });
@@ -769,6 +770,18 @@ test('formatted history draws a completed text-part table before later tools and
     '┌───────┐', '│ A     │', '├───────┤', '│ first │', '└───────┘',
     '· read_file sample.txt', '  Reasoning', 'After',
   ]);
+});
+
+test('formatted history draws an open display block at the end of its text part before a later tool', async () => {
+  const { fileChat } = await fakeSite();
+  const [, assistant] = await result<Message[]>('thread-messages-tools');
+  const parts = [
+    { type: 'text', text: 'Before\n\\[\nx^2 + y^2' },
+    { type: 'tool-read_file', input: { path: 'sample.txt' }, state: 'output-available' },
+    { type: 'text', text: '\\]\nAfter' },
+  ];
+  const rows = renderHistory(fileChat, [{ ...assistant!, parts }], { terminal: { width: 90, hint: '--reasoning' } });
+  expect(rows.slice(2)).toEqual(['Before', '  x² + y²', '· read_file sample.txt', ']', 'After']);
 });
 
 test.each([

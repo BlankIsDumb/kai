@@ -334,6 +334,62 @@ test('live chat draws a held table at text-end before a tool and later text', as
   }
 });
 
+test('live chat shows drawing maths after earlier rows, draws the block at text-end and clears a released hold', async () => {
+  vi.stubEnv('NO_COLOR', undefined);
+  vi.useFakeTimers();
+  const { io, log } = terminal('▌ ');
+  const render = new ChatRenderer(io, text => text, false, true);
+  const stream = new ChatStream(render.event);
+  const event = (data: unknown) => Buffer.from('data: ' + JSON.stringify(data) + '\n\n');
+  const held: { stdout: string; stderr: string }[] = [];
+  async function* source() {
+    yield event({ type: 'text-delta', id: 'one', delta: 'Intro\n\\[\nx^2' });
+    held.push({ stdout: log.stdout, stderr: log.stderr });
+    yield event({ type: 'text-end', id: 'one' });
+    yield event({ type: 'tool-input-available', toolCallId: 'tool', toolName: 'read_file', input: { path: 'sample.txt' } });
+    yield event({ type: 'tool-output-available', toolCallId: 'tool', output: {} });
+    yield event({ type: 'text-delta', id: 'two', delta: '$$\n' });
+    held.push({ stdout: log.stdout, stderr: log.stderr });
+    yield event({ type: 'text-delta', id: 'two', delta: '$$\nAfter' });
+    held.push({ stdout: log.stdout, stderr: log.stderr });
+    yield event({ type: 'text-end', id: 'two' });
+    yield Buffer.from('data: [DONE]\n\n');
+  }
+  try {
+    render.beginAnswer('model', false);
+    await stream.consume(source());
+    render.endAnswer();
+    expect(held[0]?.stdout).toMatch(/Intro\n$/u);
+    expect(held[0]?.stderr).toMatch(/drawing maths$/u);
+    expect(log.all).toMatch(/ {2}x²\n[\s\S]*· read_file sample\.txt[^\n]*\n[\s\S]*After\n/u);
+    expect(held[1]?.stderr).toMatch(/drawing maths$/u);
+    expect(held[2]?.stderr.endsWith('\r\x1b[K')).toBe(true);
+    expect(log.stderr.match(/drawing maths/g)).toHaveLength(2);
+  } finally {
+    render.stopSpinner();
+  }
+});
+
+test('ending an answer stops a hold spinner even when the final flush emits no rows', () => {
+  vi.stubEnv('NO_COLOR', undefined);
+  vi.useFakeTimers();
+  const { io, log } = terminal('▌ ');
+  const render = new ChatRenderer(io, text => text, false, true);
+  try {
+    for (const [delta, status] of [['Intro\n$$\n', 'drawing maths'], ['Intro\n| A |\n| - |\n', 'drawing a table']] as const) {
+      render.beginAnswer('model', false);
+      render.event({ type: 'text', delta });
+      expect(log.stderr).toMatch(new RegExp(status + '$', 'u'));
+      expect(vi.getTimerCount()).toBe(1);
+      render.endAnswer();
+      expect(log.stderr.endsWith('\r\x1b[K')).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  } finally {
+    render.stopSpinner();
+  }
+});
+
 test('beginning a rendered answer restarts a cleared spinner and preserves a running spinner', () => {
   vi.stubEnv('NO_COLOR', undefined);
   vi.useFakeTimers();

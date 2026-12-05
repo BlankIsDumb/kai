@@ -7,16 +7,17 @@ import { ChatStream, type ChatEvent } from '../src/api/sse.js';
 import { SessionStore } from '../src/auth/cookies.js';
 import { renderMarkdown, stripControls } from '../src/render/markdown.js';
 import { StreamRenderer } from '../src/render/stream.js';
-import { answerHeader, breakTokens, displayWidth, graphemeWidth, plainStyle, renderEnabled, usableWidth } from '../src/render/width.js';
+import { texToLines } from '../src/render/tex.js';
+import { answerHeader, answerStyle, breakTokens, displayWidth, graphemeWidth, plainStyle, renderEnabled, usableWidth } from '../src/render/width.js';
 
 const hint = '--reasoning';
 const options = { width: 64, style: plainStyle, reasoning: false, hint };
 const colors = createColors(true);
-const styled = { ...colors, code: colors.yellow, user: colors.cyan };
+const styled = answerStyle(colors);
 const renderer = (width = 64, reasoning = false, redact?: (text: string) => string) =>
   new StreamRenderer({ ...options, width: () => width, reasoning, redact });
 const render = (text: string, width = 64) => renderMarkdown(text, { ...options, width });
-const fixtures = ['claude-haiku-5-5', 'deepseek-v4-1-flash', 'gemini-3.5-flash-lite', 'gpt-6-luna', 'long-url']
+const fixtures = ['claude-haiku-5-5', 'deepseek-v4-1-flash', 'gemini-3.5-flash-lite', 'gpt-6-luna', 'long-url', 'gemini-4-argon']
   .map(name => [name, readFileSync(new URL('../docs/fixtures/render-' + name + '.md', import.meta.url), 'utf8')] as const);
 
 test.each([
@@ -96,10 +97,10 @@ test('draws inline styles, maths, balanced links and literal syntax', () => {
     colors.yellow('code'), 'snake_case', '**unmatched',
   ].join(' '));
   expect(render(String.raw`$0.40 and $x \to y$; $\rightarrow$; \(x^{2} \times y_3\); $$\eta_t \to \eta_{\min}$$`))
-    .toEqual(['$0.40 and x → y; →; x² × y_3; η_t → η_min']);
+    .toEqual(['$0.40 and x → y; →; x² × y₃; ηₜ → ηₘᵢₙ']);
   expect(render(String.raw`$0.40 and $1.20; \(\frac{x_1}{y_2}\); $$\unknown$$; \(\text{hi}\,\mathrm{ok}\)`))
-    .toEqual([String.raw`$0.40 and $1.20; \(\frac{x_1}{y_2}\); $$\unknown$$; hi ok`]);
-  expect(render('$$\nx\n$$')).toEqual(['$$', 'x', '$$']);
+    .toEqual([String.raw`$0.40 and $1.20; x₁/y₂; $$\unknown$$; hi ok`]);
+  expect(render('$$\nx\n$$')).toEqual(['  x']);
   expect(render('[text](https://example.test/(x)) [https://x.test](https://x.test)', 120))
     .toEqual(['text (https://example.test/(x)) https://x.test']);
   expect(render('[text](https://example.test/(x)').join(' ')).toBe('[text](https://example.test/(x)');
@@ -376,13 +377,372 @@ test('draws 100-row and 32,000-character table batches without dropping or dupli
   expect(streamed(table, 64, offset => offset + 1)).toEqual(rows);
 });
 
+const inlineMaths = (source: string) => texToLines(source, false)?.[0]?.text;
+
+test.each([
+  [String.raw`\frac{1}{N}`, '1/N'], [String.raw`\frac{QK^T}{\sqrt{d_k}}`, 'QKᵀ/√(dₖ)'],
+  [String.raw`\frac{\partial f_1}{\partial x_1}`, '∂f₁/∂x₁'], [String.raw`\frac{a+b}{2}`, '(a+b)/2'],
+  [String.raw`\frac{1}{2x}`, '1/(2x)'], [String.raw`\dfrac{-1}{\log N}`, '-1/(log N)'], [String.raw`\frac{1}{\log(n)}`, '1/log(n)'], [String.raw`\tfrac12`, '1/2'],
+  [String.raw`\frac{\frac{a}{b}}{c}`, '(a/b)/c'], [String.raw`\sqrt{x}`, '√x'], [String.raw`\sqrt{12}`, '√12'],
+  [String.raw`\sqrt{x+1}`, '√(x+1)'], [String.raw`\sqrt[3]{x}`, '³√x'], [String.raw`\sqrt{x}^2`, '(√x)²'],
+  [String.raw`\frac{a}{b}^2`, '(a/b)²'], [String.raw`\sum_{i=1}^{N}`, 'Σᵢ₌₁ᴺ'], [String.raw`\|\theta\|_2^2`, '‖θ‖₂²'],
+  ['K^T', 'Kᵀ'], [String.raw`e^{i\pi}`, 'e^(iπ)'], ['x_{max}', 'xₘₐₓ'], ['J_f', 'J_f'], ['x^{10}', 'x¹⁰'],
+  [String.raw`f^\prime + g'`, "f′ + g'"], ['{a+b}^2', '(a+b)²'], [String.raw`\log N`, 'log N'], [String.raw`\sin x`, 'sin x'],
+  [String.raw`\log{N}`, 'log N'], [String.raw`\max_{k}`, 'maxₖ'], [String.raw`\operatorname{softmax}x`, 'softmax x'],
+  [String.raw`\binom{n}{k}`, 'C(n, k)'], [String.raw`\mathbb{R}^n \mathbb{X}`, 'ℝⁿ X'], [String.raw`\mathbb{NZQ}`, 'ℕℤℚ'],
+  [String.raw`\hat{x} \vec{v} \dot{a} \ddot{b} \tilde{n}`, 'x\u0302 v\u20d7 a\u0307 b\u0308 n\u0303'],
+  [String.raw`\bar{x} \overline{AB}`, 'x\u0305 A\u0305B\u0305'], [String.raw`\left. x \right|`, 'x |'],
+  [String.raw`\left(\frac{a}{b}\right)`, '(a/b)'], [String.raw`\big( x \Big]`, '( x ]'], [String.raw`a\,b\;c\quad d\!e`, 'a b c de'],
+  [String.raw`\text{hi}\,\mathrm{ok}`, 'hi ok'], [String.raw`\checkmark \mid \to \Rightarrow \iff`, '✓ | → ⇒ ⇔'],
+  [String.raw`\{ \% \$ \& \# \_ \}`, '{ % $ & # _ }'], [String.raw`\partial f + \nabla g + \neg p`, '∂f + ∇g + ¬p'],
+  [String.raw`\Gamma \varepsilon \varphi \omega \cdots \ddots`, 'Γ ε φ ω ⋯ ⋱'], [String.raw`a \\ b`, 'a; b'],
+  [String.raw`\begin{pmatrix} a & b \\ c & d \end{pmatrix}`, '(a b; c d)'],
+  [String.raw`\begin{bmatrix} 1 & 2 \\ 3 & 4 \\ \end{bmatrix}`, '[1 2; 3 4]'],
+  [String.raw`\begin{vmatrix} a & b \\ c & d \end{vmatrix}`, '|a b; c d|'],
+  [String.raw`\begin{Bmatrix} a \end{Bmatrix}`, '[a]'],
+] as const)('converts TeX %s inline to %s', (source, expected) => {
+  expect(texToLines(source, false)).toEqual([{ text: expected, wrap: true }]);
+});
+
+test.each([
+  String.raw`\unknown`, '{a', 'a}', String.raw`\left( x`, String.raw`x \right)`, String.raw`\left( x \right`,
+  String.raw`\begin{cases} a \end{cases}`, String.raw`\begin{aligned} a \end{aligned}`,
+  String.raw`\begin{bmatrix} a \end{pmatrix}`, String.raw`\end{bmatrix}`, String.raw`\begin{bmatrix} a`, String.raw`\frac{a}`,
+  'x^', String.raw`\sqrt`, String.raw`\sqrt[\alpha]{x}`, String.raw`\hat{ab}`, 'a & b', '{'.repeat(51) + 'x' + '}'.repeat(51),
+])('leaves unconvertible TeX %j unconverted', source => {
+  expect(texToLines(source, false)).toBeUndefined();
+  expect(texToLines(source, true)).toBeUndefined();
+});
+
+test('display TeX splits rows, draws matrix grids and falls back to the inline form', () => {
+  expect(texToLines('{'.repeat(50) + 'x' + '}'.repeat(50), true)).toEqual([{ text: 'x', wrap: true }]);
+  expect(texToLines(String.raw`a = 1 \\ b = 2 \\`, true)).toEqual([{ text: 'a = 1', wrap: true }, { text: 'b = 2', wrap: true }]);
+  const jacobian = String.raw`\mathbf{J}_f(\mathbf{x}) = \begin{bmatrix}
+\frac{\partial f_1}{\partial x_1} & \cdots & \frac{\partial f_1}{\partial x_n} \\
+\vdots & \ddots & \vdots \\
+\frac{\partial f_m}{\partial x_1} & \cdots & \frac{\partial f_m}{\partial x_n}
+\end{bmatrix}`;
+  expect(texToLines(jacobian, true)).toEqual([
+    '         ⎡ ∂f₁/∂x₁  ⋯  ∂f₁/∂xₙ ⎤',
+    'J_f(x) = ⎢ ⋮        ⋱  ⋮       ⎥',
+    '         ⎣ ∂fₘ/∂x₁  ⋯  ∂fₘ/∂xₙ ⎦',
+  ].map(text => ({ text, wrap: false })));
+  const rows = (source: string) => texToLines(source, true)?.map(line => line.text);
+  expect(rows(String.raw`A = \begin{pmatrix} 1 & 22 \\ 333 & 4 \end{pmatrix}.`)).toEqual(['A = ⎛ 1    22 ⎞.', '    ⎝ 333  4  ⎠']);
+  expect(rows(String.raw`\begin{pmatrix} 1 \\ 2 \\ 3 \\ 4 \end{pmatrix}`)).toEqual(['⎛ 1 ⎞', '⎜ 2 ⎟', '⎜ 3 ⎟', '⎝ 4 ⎠']);
+  expect(rows(String.raw`v = \begin{bmatrix} 1 & 2 \end{bmatrix}`)).toEqual(['v = [ 1  2 ]']);
+  expect(rows(String.raw`\begin{vmatrix} a & b \\ c \end{vmatrix}`)).toEqual(['│ a  b │', '│ c    │']);
+  expect(rows(String.raw`\begin{matrix} a & b \\ cc & d \end{matrix} x`)).toEqual(['a   b x', 'cc  d']);
+  expect(rows(String.raw`\begin{bmatrix} \begin{pmatrix} a \end{pmatrix} & b \end{bmatrix}`)).toEqual(['[ (a)  b ]']);
+  expect(rows(String.raw`\begin{Bmatrix} a \\ b \end{Bmatrix}`)).toEqual(['[a; b]']);
+  expect(rows(String.raw`\begin{bmatrix} a \end{bmatrix} + \begin{bmatrix} b \end{bmatrix}`)).toEqual(['[a] + [b]']);
+  expect(rows(String.raw`\frac{1}{2} \begin{bmatrix} a \\ b \end{bmatrix}^T`)).toEqual(['1/2 [a; b]ᵀ']);
+  expect(rows(String.raw`x = 1 \\ \begin{bmatrix} a \\ b \end{bmatrix}`)).toEqual(['x = 1', '[a; b]']);
+});
+
+test('TeX name tables match own entries only', () => {
+  for (const source of [String.raw`\toString`, String.raw`\constructor`, String.raw`\hasOwnProperty`,
+    String.raw`\mathbb{\__proto__}`, String.raw`\hat{\valueOf}`, String.raw`\left\toString x \right)`]) {
+    expect(texToLines(source, false)).toBeUndefined();
+  }
+  expect(render(String.raw`\(\toString\) and $\constructor$`)).toEqual([String.raw`\(\toString\) and $\constructor$`]);
+});
+
+test.each([
+  String.raw`\left x y \right z`, String.raw`\left( x \right y`, String.raw`\left\alpha x \right)`, String.raw`\frac{1}{\quad}`,
+  String.raw`\sqrt{}`, String.raw`\sqrt[3]{}`, String.raw`\binom{}{k}`, String.raw`\text{}`, 'x^2^3', 'x_1_2', 'x^2 ^3', 'x_1^2_3',
+  '^2^3', String.raw`\begin{Bmatrix} & a \end{Bmatrix}`,
+])('rejects TeX %j that has no faithful conversion', source => {
+  expect(texToLines(source, false)).toBeUndefined();
+  expect(texToLines(source, true)).toBeUndefined();
+});
+
+test('accepts delimiters after \\left and \\right, mixed scripts, and keeps empty matrix cells only in grids', () => {
+  for (const [source, expected] of [['x_1^2', 'x₁²'], [String.raw`\left< x \right>`, '⟨x ⟩'], [String.raw`\left\langle x \right\rvert`, '⟨x |'],
+    [String.raw`\left\{ x \right.`, '{x'], [String.raw`\left\| x \right\|`, '‖x ‖'], ['x^{}', 'x']]) {
+    expect(inlineMaths(source)).toBe(expected);
+  }
+  const sparse = String.raw`\begin{pmatrix} & a \\ b & \end{pmatrix}`;
+  expect(texToLines(sparse, false)).toBeUndefined();
+  expect(texToLines(sparse, true)?.map(line => line.text)).toEqual(['⎛    a ⎞', '⎝ b    ⎠']);
+  expect(texToLines(sparse, true, { width: 5 })).toBeUndefined();
+  expect(render('\\[\n' + sparse + '\n\\]', 8)).toEqual(['  ' + sparse]);
+});
+
+test('nesting counts each environment or group once against the limit of 50', () => {
+  const nested = (count: number) => String.raw`\begin{pmatrix}`.repeat(count) + 'a' + String.raw`\end{pmatrix}`.repeat(count);
+  expect(inlineMaths(nested(26))).toBe('('.repeat(26) + 'a' + ')'.repeat(26));
+  expect(texToLines(nested(26), true)).toEqual([{ text: '( ' + '('.repeat(25) + 'a' + ')'.repeat(25) + ' )', wrap: false }]);
+  expect(inlineMaths(nested(50))).toBe('('.repeat(50) + 'a' + ')'.repeat(50));
+  expect(texToLines(nested(51), false)).toBeUndefined();
+  expect(inlineMaths(String.raw`\begin{bmatrix}` + '{'.repeat(49) + 'x' + '}'.repeat(49) + String.raw`\end{bmatrix}`)).toBe('[x]');
+  expect(texToLines(String.raw`\begin{bmatrix}` + '{'.repeat(50) + 'x' + '}'.repeat(50) + String.raw`\end{bmatrix}`, false)).toBeUndefined();
+});
+
+test('scripts and radical indexes bind across source whitespace', () => {
+  expect(inlineMaths('{a+b} ^2')).toBe('(a+b)²');
+  expect(inlineMaths('{a+b}\n_1')).toBe('(a+b)₁');
+  expect(inlineMaths(String.raw`\sqrt [3]{x}`)).toBe('³√x');
+  expect(inlineMaths(String.raw`\sqrt [3] {x+1}`)).toBe('³√(x+1)');
+});
+
+test('prefix symbols drop only the whitespace directly after them', () => {
+  expect(inlineMaths(String.raw`\partial^2 f`)).toBe('∂² f');
+  expect(inlineMaths(String.raw`\partial\quad x`)).toBe('∂ x');
+  expect(inlineMaths(String.raw`\partial \, x + \nabla~g + \neg\ p`)).toBe('∂ x + ∇ g + ¬ p');
+  expect(inlineMaths(String.raw`\partial f + \nabla g + \neg p + \lnot q`)).toBe('∂f + ∇g + ¬p + ¬q');
+  expect(inlineMaths(String.raw`\frac{\partial^2 f}{\partial x^2}`)).toBe('(∂² f)/∂x²');
+});
+
+test('Greek variants draw distinct glyphs', () => {
+  expect(inlineMaths(String.raw`\phi \ne \varphi`)).toBe('ϕ ≠ φ');
+  expect(inlineMaths(String.raw`\epsilon \ne \varepsilon`)).toBe('ϵ ≠ ε');
+  expect(inlineMaths(String.raw`\theta \vartheta \rho \varrho \sigma \varsigma \pi \varpi`)).toBe('θ ϑ ρ ϱ σ ς π ϖ');
+});
+
+test('matrix grids measure final rows, redact cells first and fall back to the inline form', () => {
+  expect(render('\\[\\begin{bmatrix}xxxxxxxxxxxxxx\\end{bmatrix}\\].', 20)).toEqual(['  [xxxxxxxxxxxxxx].']);
+  expect(render('\\[\\begin{bmatrix}xxxxxxxxxxxxx\\end{bmatrix}\\].', 20)).toEqual(['  [ xxxxxxxxxxxxx ].']);
+  expect(render('- item\n  \\[\n  \\begin{bmatrix}xxxxxxxxxxxx\\end{bmatrix}\n  \\]', 20)).toEqual(['• item', '    [ xxxxxxxxxxxx ]']);
+  expect(render('- item\n  \\[\n  \\begin{bmatrix}xxxxxxxxxxxxx\\end{bmatrix}\n  \\]', 20)).toEqual(['• item', '    [xxxxxxxxxxxxx]']);
+  expect(render('\\[\nA = \\begin{matrix} a & b \\\\ c \\end{matrix} + xxxxxxxxx\n\\]', 20)).toEqual(['  A = [a b; c] +', '  xxxxxxxxx']);
+  const ragged = String.raw`\begin{bmatrix} a & b & c \\ d \end{bmatrix}`;
+  expect(texToLines(ragged, true, { width: 11, tail: '.' })).toEqual([{ text: '[a b c; d].', wrap: true }]);
+  expect(texToLines(ragged, true, { width: 12, tail: '.' })?.map(line => line.text)).toEqual(['⎡ a  b  c ⎤', '⎣ d       ⎦.']);
+  expect(texToLines(String.raw`\begin{matrix} a & \\ b \end{matrix}`, true, { width: 1 })?.map(line => line.text)).toEqual(['a', 'b']);
+  const redact = (text: string) => text.replaceAll('ab', '[redacted]');
+  expect(renderMarkdown('\\[\n\\begin{matrix} a\\text{b} & 12345 \\\\ c & 6 \\end{matrix}\n\\]', { ...options, redact }))
+    .toEqual(['  [redacted]  12345', '  c           6']);
+});
+
+test('an assembled display row is redacted again before styling', () => {
+  const redact = (text: string) => text.replaceAll('  private-token', '[redacted]');
+  expect(renderMarkdown('\\[private-\\text{token}\\]', { ...options, style: styled, redact })).toEqual(['[redacted]']);
+  expect(renderMarkdown('\\[\nprivate-\\text{token}\n\\]', { ...options, style: styled, redact })).toEqual(['[redacted]']);
+  expect(renderMarkdown('\\[\nprivate-token\\foo\n\\]', { ...options, style: styled, redact: (text: string) =>
+    text.replaceAll('  private-token\\foo', '[redacted]') })).toEqual(['[redacted]']);
+});
+
+test('one-line displays need exact delimiter runs and yield to code spans', () => {
+  expect(render('$$$x$$')[0]).not.toMatch(/^ {2}/u);
+  expect(render('$$x$$$')).toEqual(['$$x$$$']);
+  expect(render('$$`x^2`$$')).toEqual(['$$`x^2`$$']);
+  expect(render('\\[`a` \\alpha\\]')).toEqual(['[a \\alpha]']);
+  expect(render('\\[x\\\\]')).toEqual(['[x\\]']);
+  expect(render('\\[\\foo\\].')).toEqual(['  \\foo.']);
+  expect(render('  $$ \\foo $$;')).toEqual(['    \\foo;']);
+  expect(render('$$x$$.')).toEqual(['  x.']);
+});
+
+test('late closers are tracked per delimiter kind and consumed once each', () => {
+  const block = (opener: string) => opener + '\n' + 'x\n'.repeat(200);
+  const text = block('$$') + block('\\[') + '$$\nAfter the first closer\n\\]\nAfter the second closer\n$$\ny^2\n$$';
+  const rows = render(text);
+  expect(rows.filter(row => !/^ {2}x( x)*$/u.test(row))).toEqual(['After the first closer', 'After the second closer', '  y²']);
+  expect(streamed(text, 64, offset => offset + 5)).toEqual(rows);
+});
+
+test('recognizes inline maths by the dollar rules without taking prices or shell text', () => {
+  const line = (text: string) => render(text, 120)[0];
+  expect(line('$0.40 and $1.20')).toBe('$0.40 and $1.20');
+  expect(line('$4 / $20')).toBe('$4 / $20');
+  expect(line('$x$ and $n^2$')).toBe('x and n²');
+  expect(line('$$L$$ and $$d_k$$')).toBe('L and dₖ');
+  expect(line('$5_000/$10_000')).toBe('$5_000/$10_000');
+  expect(line('$' + '{HOME}$PATH')).toBe('$' + '{HOME}$PATH');
+  expect(line('$x+y$ and $f(x)$')).toBe('$x+y$ and $f(x)$');
+  expect(line('$$123$$ $$1,000.5$$ $$1+2$$ $$1-2$$')).toBe('$$123$$ $$1,000.5$$ 1+2 1-2');
+  expect(line('$$ x $$ and $ x$')).toBe('$$ x $$ and $ x$');
+  expect(line('$0.40 and $x \\to y$')).toBe('$0.40 and x → y');
+  expect(line('`$$x$$` and $$x$$')).toBe('$$x$$ and x');
+  expect(line('\\(\\foo\\) and $$\\bar{ab$$')).toBe('\\(\\foo\\) and $$\\bar{ab$$');
+  expect(line('$$x$$ is the answer')).toBe('x is the answer');
+  expect(line('$$ is the shell PID')).toBe('$$ is the shell PID');
+  expect(line('\\[x')).toBe('[x');
+  expect(render('- $$ x $$\n> \\[')).toEqual(['• $$ x $$', '│ [']);
+});
+
+test('shell variable chains stay literal while scripted maths still converts', () => {
+  const line = (text: string) => render(text, 120)[0];
+  expect(line('Use $HOME_DIR/$USER_ID/$PATH')).toBe('Use $HOME_DIR/$USER_ID/$PATH');
+  expect(line('Set $MY_VAR$ and $AB1_C$')).toBe('Set $MY_VAR$ and $AB1_C$');
+  expect(line('$x_1$, $T_1$ and $x_{max}$')).toBe('x₁, T₁ and xₘₐₓ');
+  expect(line('$AB_{c}$ and $AB_c^2$')).toBe('AB_c and AB_c²');
+});
+
+test('draws display maths blocks with the fence indent, wrapping and a dim raw fallback', () => {
+  expect(render('Before\n\\[\nx^2 + y^2\n\\]\nAfter')).toEqual(['Before', '  x² + y²', 'After']);
+  expect(render('  $$ \\frac{a}{b} $$.  \n\\[x\\],')).toEqual(['    a/b.', '  x,']);
+  expect(render('\\[\nx^2')).toEqual(['  x²']);
+  expect(render('- item\n  \\[\n  x^2\n  \\]\n- next')).toEqual(['• item', '    x²', '• next']);
+  expect(render('\\[\na + b + c + d\n\\]', 20)).toEqual(['  a + b + c + d']);
+  expect(render('\\[\na + b + c + d + e + f + g\n\\]', 20)).toEqual(['  a + b + c + d + e', '  + f + g']);
+  expect(render('\\[\nA = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}\n\\]', 20))
+    .toEqual(['  A = ⎡ 1  2 ⎤', '      ⎣ 3  4 ⎦']);
+  expect(render('\\[\nA = \\begin{bmatrix} 11111 & 22222 \\\\ 3 & 4 \\end{bmatrix}\n\\]', 20))
+    .toEqual(['  A = [11111 22222;', '  3 4]']);
+  expect(render('$$\n| a |\n```\n$$\nafter')).toEqual(['  | a | ```', 'after']);
+  expect(render('```\n\\[\nx\n\\]\n```')).toEqual(['  \\[', '  x', '  \\]']);
+  expect(render('| A |\n| -- |\n| b |\n\\[\nx\n\\]')).toEqual(['┌───┐', '│ A │', '├───┤', '│ b │', '└───┘', '  x']);
+  expect(renderMarkdown('  \\[\n  \\foo{x}\n    y\n  \\]\n$$\\foo$$.', { ...options, style: styled }))
+    .toEqual(['    ' + colors.dim('\\foo{x}'), '    ' + colors.dim('  y'), '  ' + colors.dim('\\foo.')]);
+  expect(renderMarkdown('\\[x^2\\]', { ...options, style: plainStyle })).toEqual(['  x²']);
+});
+
+test('thinking interrupts an open display block and converted maths is redacted', () => {
+  expect(render('\\[\nx^2\n<think>secret\n\\]\n</think>after')).toEqual([
+    '  x²', '· thinking hidden (use --reasoning to show it)', 'after',
+  ]);
+  const stream = renderer(64, false, text => text.replaceAll('abcdef', '[redacted]'));
+  expect(stream.push('\\[\nabc\\text{def}\n\\]\n$abc\\text{def}$\n')).toEqual(['  [redacted]', '[redacted]']);
+  expect(stream.end()).toEqual([]);
+});
+
+test('text-end draws and closes an open display block, while a boundary keeps it held', () => {
+  const stream = renderer();
+  expect(stream.push('Intro\n\\[\nx^2')).toEqual(['Intro']);
+  expect(stream.holding).toBe('maths');
+  expect(stream.boundary()).toEqual([]);
+  expect(stream.push('\n+ y')).toEqual([]);
+  expect(stream.holding).toBe('maths');
+  expect(stream.textEnd()).toEqual(['  x² + y']);
+  expect(stream.holding).toBeUndefined();
+  expect(stream.push('\\]\n| A |\n')).toEqual([']']);
+  expect(stream.holding).toBe('table');
+  expect(stream.end()).toEqual(['| A |']);
+});
+
+test('a display block at its limit is drawn and its late closer is consumed once', () => {
+  const block = '$$\n' + Array.from({ length: 205 }, (_, i) => 'x_{' + i + '}').join('\n') + '\nprose\n$$\nnext\n$$\ny^2\n$$';
+  const rows = render(block, 120);
+  expect(rows.slice(-8)).toEqual(['x_{200}', 'x_{201}', 'x_{202}', 'x_{203}', 'x_{204}', 'prose', 'next', '  y²']);
+  const head = rows.slice(0, -8);
+  expect(head.every(row => row.startsWith('  x'))).toBe(true);
+  expect(head.join(' ').split(/ +/u).filter(Boolean)).toHaveLength(200);
+  expect(head.at(-1)).toMatch(/x₁₉₉$/u);
+  expect(streamed(block, 120, offset => offset + 7)).toEqual(rows);
+  const long = '\\[\n' + 'a'.repeat(32_000) + '\nb\n\\]\nafter';
+  const drawn = render(long);
+  expect(drawn).toEqual(['  ' + 'a'.repeat(32_000), 'b', 'after']);
+});
+
+function parts(texts: string[], width: number, next?: (offset: number) => number) {
+  const stream = renderer(width);
+  const rows: string[] = [];
+  for (const text of texts) {
+    for (let start = 0; start < text.length;) {
+      const end = next ? next(start) : text.length;
+      rows.push(...stream.push(text.slice(start, end)));
+      start = end;
+    }
+    rows.push(...stream.textEnd());
+  }
+  return rows.concat(stream.end());
+}
+
+test('whole and split rendering match with text-end at the same part boundaries', () => {
+  let seed = 8231;
+  const argon = fixtures.find(([name]) => name === 'gemini-4-argon')![1];
+  const samples = [
+    ['Intro\n\\[\nx^2', '+ y\n\\]\nafter $$d_k$$', '| A |\n| -- |\n| $$\\alpha$$ |'],
+    [argon.slice(0, 2_500), argon.slice(2_500)],
+    ['- [x] done\n1. [ ] todo\n$$\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}', '$$\n<think>x</think>\\[y\\]'],
+  ];
+  for (const texts of samples) {
+    for (const width of [20, 64, 99]) {
+      const expected = parts(texts, width);
+      for (let run = 0; run < 5; run++) {
+        expect(parts(texts, width, offset => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return offset + 1 + seed % 23;
+        })).toEqual(expected);
+      }
+    }
+  }
+});
+
+test('draws task list boxes in place of bullets and after ordered markers', () => {
+  expect(render('- [x] done\n- [ ] todo\n  * [X] nested\n1. [X] first\n2) [ ] second\n- [x]\n- [y] other'))
+    .toEqual(['☑ done', '☐ todo', '  ☑ nested', '1. ☑ first', '2) ☐ second', '• [x]', '• [y] other']);
+  expect(render('- [ ] one two three four five', 12)).toEqual(['☐ one two', '  three four', '  five']);
+  expect(render('12. [x] alpha beta gamma', 16)).toEqual(['12. ☑ alpha beta', '      gamma']);
+  expect(render('123456789012345678. [X] text and more', 20)).toEqual(['12345678901234… ☑ text', '                  and', '                  more']);
+});
+
+test('the Argon probe converts its maths at width 99 and keeps code, prices and tables', () => {
+  const argon = fixtures.find(([name]) => name === 'gemini-4-argon')![1];
+  const rows = render(argon, 99);
+  expect(rows.filter(row => /\\(?:frac|sqrt|mathcal|left|cdots)/u.test(row))).toEqual([]);
+  expect(rows).toContain('   ◦ Unordered sub-item B with inline math: O(N log N)');
+  expect(rows.slice(rows.indexOf('3. Checklist / Task list:') + 1).slice(0, 3)).toEqual([
+    '   ☑ Connect CLI wrapper to portal API', '   ☑ Fix inline backtick and table rendering',
+    '   ☐ Handle streaming LaTeX blocks gracefully',
+  ]);
+  expect(rows).toContain('│ →      │  \\rightarrow   │ Maps to / Redirects │');
+  expect(rows).toContain('│ ≈      │    \\approx     │ Approximately equal │');
+  expect(rows).toContain('│ Σᵢ₌₁ⁿ  │ \\sum_{i=1}^{n} │           Summation │');
+  const wide = rows.filter(row => row.startsWith('│ g') || row.startsWith('│ c'));
+  expect(wide.map(row => row.split('│')[3]!.trim())).toEqual(['$4 / $20', '$4 / $20', '$3 / $15', '$2 / $10']);
+  expect(wide.map(row => row.split('│')[5]!.trim())).toEqual(['Θ(n²)', 'O(n log n)', 'Ω(n)', 'O(1)']);
+  expect(rows.filter(row => /^[┌└]/u.test(row))).toHaveLength(4);
+  const prose = rows.map(row => row.trim()).join(' ');
+  for (const text of ['sequence length L,', 'Attention(Q, K, V) = softmax(QKᵀ/√(dₖ))V', 'dₖ is the head',
+    'α, β, γ, Δ, λ, π', 'A ⇒ B ↔ C', '$$math$$ inside it?', 'Inline Math ($$...$$):', 'Block Math (\\[ ... \\]):']) {
+    expect(prose).toContain(text);
+  }
+  expect(rows).toContain('  Lₜₒₜₐₗ(θ) = -1/N Σᵢ₌₁ᴺ log P(yᵢ | xᵢ; θ) + λ ‖θ‖₂²');
+  const jacobian = rows.indexOf('  J_f(x) = ⎢ ⋮        ⋱  ⋮       ⎥');
+  expect(rows.slice(jacobian - 1, jacobian + 2)).toEqual([
+    '           ⎡ ∂f₁/∂x₁  ⋯  ∂f₁/∂xₙ ⎤', '  J_f(x) = ⎢ ⋮        ⋱  ⋮       ⎥', '           ⎣ ∂fₘ/∂x₁  ⋯  ∂fₘ/∂xₙ ⎦',
+  ]);
+  expect(rows).toContain('      """Test docstring with `backticks` and $$math$$ inside a code block."""');
+  expect(rows).toContain('  +    text = re.sub(r"\\$\\$(.+?)\\$\\$", render_latex_inline, text)');
+});
+
+test('the other probes convert their maths and keep prices and fenced shell text', () => {
+  const probe = (name: string) => render(fixtures.find(([fixture]) => fixture === name)![1], 120).map(row => row.trim()).join(' ');
+  const haiku = probe('claude-haiku-5-5');
+  expect(haiku).toContain('f(x) → 0');
+  expect(haiku).toContain('x → ∞');
+  expect(haiku).toContain('$0.40 and $1.20');
+  expect(haiku).toContain('archive_$(date +%Y%m%d).tar.gz');
+  const deepseek = probe('deepseek-v4-1-flash');
+  expect(deepseek).toContain('ηₜ → ηₘᵢₙ');
+  expect(deepseek).toContain('$0.40 per user per month, while the pro tier jumps to $1.20.');
+  expect(deepseek).toContain('"rotation complete at $(date -u +%Y-%m-%dT%H:%M:%SZ)"');
+  const flash = probe('gemini-3.5-flash-lite');
+  expect(flash).toContain('α → β');
+  expect(flash).toContain('$0.40 per call');
+  expect(flash).toContain('$1.20 per call');
+  const rows = (name: string) => render(fixtures.find(([fixture]) => fixture === name)![1], 120);
+  expect(rows('gemini-3.5-flash-lite')).toContainEqual(
+    expect.stringMatching(/^ {2}curl -X POST "https:\/\/api\.example\.com\/v1\/deployments\/production\/trigger" -H /u));
+  expect(rows('gpt-6-luna')).toContainEqual(expect.stringMatching(/^ {2}find \.\/src -type f -name '\*\.py' -print0 \| xargs /u));
+  expect(probe('gpt-6-luna')).toContain('The state transition is x → y.');
+  expect(probe('gpt-6-luna')).toContain('$0.40 and $1.20');
+});
+
 test('streams large prose, tables, Thai repetitions and unmatched brackets one character at a time within ten seconds', () => {
   const text = 'word '.repeat(40_000) + '\n| ID | Text |\n| ---: | --- |\n' +
     Array.from({ length: 300 }, (_, i) => '| ' + i + ' | a row for the benchmark |\n').join('') +
-    'คำ ๆ '.repeat(4_000) + '\n' + '['.repeat(20_000);
+    'คำ ๆ '.repeat(4_000) + '\n' + '$$x$$ '.repeat(5_000) + '\n' +
+    Array.from({ length: 200 }, () => '\\[\n' + 'x_1 + \\frac{a}{b} \\\\\n'.repeat(10) + '\\]\n').join('') +
+    // Ragged matrices: 1,200 cells then 1,199 one-cell rows, and the 5,000 by 5,000 shape under the size limit.
+    [1_200, 5_000].map(cells => 'matrix ' + cells + '\n\\[\n\\begin{bmatrix}' + 'x&'.repeat(cells - 1) + 'x' +
+      '\\\\x'.repeat(cells - 1) + '\\end{bmatrix}\n\\]\nend ' + cells + '\n').join('') +
+    '['.repeat(20_000);
   const stream = renderer();
+  const rows: string[] = [];
   const start = performance.now();
-  for (const character of text) stream.push(character);
-  stream.end();
+  for (const character of text) rows.push(...stream.push(character));
+  rows.push(...stream.end());
   expect(performance.now() - start).toBeLessThan(10_000);
+  // The maths converted rather than falling back or vanishing.
+  expect(rows.filter(row => /^x( x)*$/u.test(row)).join(' ').split(' ')).toHaveLength(5_000);
+  expect(rows.filter(row => row === '  x₁ + a/b')).toHaveLength(2_000);
+  for (const cells of [1_200, 5_000]) {
+    const matrix = rows.slice(rows.indexOf('matrix ' + cells) + 1, rows.indexOf('end ' + cells));
+    expect(matrix.every(row => row.startsWith('  '))).toBe(true);
+    expect(matrix.map(row => row.slice(2)).join(' ')).toBe('[' + Array(cells).fill('x').join(' ') + '; x'.repeat(cells - 1) + ']');
+  }
 }, 12_000);

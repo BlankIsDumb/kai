@@ -113,18 +113,22 @@ export function answerHeader(width: number, name: string, time?: string, usd?: s
   return header + '─'.repeat(Math.max(0, width - displayWidth(header)));
 }
 
-export type StyleName = 'bold' | 'dim' | 'italic' | 'strikethrough' | 'code' | 'user';
+export type StyleName = 'bold' | 'dim' | 'italic' | 'strikethrough' | 'code' | 'user' | 'math';
 export type Style = Record<StyleName, (text: string) => string>;
 export type Span = { text: string; styles?: readonly StyleName[] };
 export type Row = Span[];
 
 const plain = (text: string) => text;
-export const plainStyle: Style = { bold: plain, dim: plain, italic: plain, strikethrough: plain, code: plain, user: plain };
+export const plainStyle: Style = {
+  bold: plain, dim: plain, italic: plain, strikethrough: plain, code: plain, user: plain, math: plain,
+};
 type Palette = Record<'bold' | 'dim' | 'italic' | 'strikethrough' | 'yellow' | 'cyan', (text: string) => string>;
 // The colours for formatted answers live here, so a colour scheme changes in one place.
 export const answerStyle = (colors: Palette): Style => ({
   bold: colors.bold, dim: colors.dim, italic: colors.italic, strikethrough: colors.strikethrough,
   code: colors.yellow, user: colors.cyan,
+  // No colour for maths yet: the colour scheme will set it.
+  math: plain,
 });
 export const span = (text: string, ...styles: StyleName[]): Span => ({ text, styles });
 export const rowText = (row: Row) => row.map(piece => piece.text).join('');

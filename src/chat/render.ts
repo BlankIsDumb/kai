@@ -57,6 +57,8 @@ export class ChatRenderer {
       this.rows(this.answer.stream.end());
     } finally {
       this.answer = undefined;
+      // A released hold stops its spinner even when the final flush emits no rows.
+      this.holdSpinner();
     }
   }
 
@@ -80,8 +82,11 @@ export class ChatRenderer {
     this.header();
   }
 
-  private tableSpinner() {
-    if (this.answer?.stream.holdingTable && this.spinnerStatus !== 'drawing a table') this.startSpinner('drawing a table');
+  private holdSpinner() {
+    const holding = this.answer?.stream.holding;
+    const status = holding === 'maths' ? 'drawing maths' : holding ? 'drawing a table' : undefined;
+    if (status && this.spinnerStatus !== status) this.startSpinner(status);
+    else if (!status && (this.spinnerStatus === 'drawing a table' || this.spinnerStatus === 'drawing maths')) this.stopSpinner();
   }
 
   startSpinner(status?: string, elapsed = false) {
@@ -123,14 +128,14 @@ export class ChatRenderer {
     this.endOutput();
     this.boundary();
     this.io.stderr.write(this.stderrStyle.dim(this.metadata(text)) + '\n');
-    this.tableSpinner();
+    this.holdSpinner();
   }
 
   diagnostic(text: string) {
     this.endOutput();
     this.boundary();
     this.io.stderr.write(this.metadata(text) + '\n');
-    this.tableSpinner();
+    this.holdSpinner();
   }
 
   warn = (text: string) => {
@@ -143,7 +148,7 @@ export class ChatRenderer {
       if (event.type === 'text' || event.type === 'text-end') {
         const stream = this.answer.stream;
         this.rows(event.type === 'text' ? stream.push(event.delta) : stream.textEnd());
-        this.tableSpinner();
+        this.holdSpinner();
         return;
       }
     }

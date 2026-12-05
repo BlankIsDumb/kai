@@ -529,7 +529,9 @@ export class MarkdownParser {
     const one = displayLine.exec(text);
     const content = one?.[3] ?? '';
     if (one && closers[one[2]!] === one[4] && content.trim() && !content.includes(one[4]!) &&
-      !(one[2] === '$$' ? content.startsWith('$') || content.endsWith('$') : content.endsWith('\\')) &&!codeRanges(text).length) {
+      // An odd trailing backslash run escapes the \] closer; an even run is a complete TeX line break.
+      !(one[2] === '$$' ? content.startsWith('$') || content.endsWith('$') : /\\*$/.exec(content)![0].length % 2 === 1) &&
+      !codeRanges(text).length) {
       this.maths(content, one[1]!.length, one[5]!, [content.trim() + one[5]!]);
     } else this.prose(text);
   }

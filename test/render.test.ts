@@ -515,6 +515,19 @@ test('matrix grids measure final rows, redact cells first and fall back to the i
     .toEqual(['  [redacted]  12345', '  c           6']);
 });
 
+test('kai review fixes: font scripts group, a trailing TeX line break closes, cross-cell redaction refits', () => {
+  expect(texToLines(String.raw`\text{a+b}^2`, false)?.map(line => line.text)).toEqual(['(a+b)²']);
+  expect(texToLines(String.raw`\text{x^2}^3`, false)?.map(line => line.text)).toEqual(['(x²)³']);
+  expect(texToLines(String.raw`\mathbf{J}_f`, false)?.map(line => line.text)).toEqual(['J_f']);
+  expect(texToLines(String.raw`\mathcal{L}_{\text{total}}`, false)?.map(line => line.text)).toEqual(['Lₜₒₜₐₗ']);
+  expect(render(String.raw`\[x^2\\\]`)).toEqual(['  x²']);
+  expect(render(String.raw`\[x\\]`)).toEqual(['[x\\]']);
+  const redact = (text: string) => text.replaceAll('abc  def', '[redacted]');
+  const lines = texToLines(String.raw`123456\begin{bmatrix}abc&def\end{bmatrix}`, true, { width: 20, redact });
+  expect(lines?.every(line => displayWidth(line.text) <= 20)).toBe(true);
+  expect(lines?.map(line => line.text).join('\n')).not.toContain('abc  def');
+});
+
 test('an assembled display row is redacted again before styling', () => {
   const redact = (text: string) => text.replaceAll('  private-token', '[redacted]');
   expect(renderMarkdown('\\[private-\\text{token}\\]', { ...options, style: styled, redact })).toEqual(['[redacted]']);

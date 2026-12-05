@@ -210,13 +210,7 @@ class Parser {
       add(out, char === '~' ? explicit : space);
     } else if (char === '{') {
       this.index++;
-      const group = this.sequence('}');
-      // A script on a group applies to the whole group, also across source whitespace.
-      const next = this.peek();
-      if (next === '^' || next === '_') {
-        const text = render(group);
-        if (text) add(out, { text: graphemes(text) > 1 ? '(' + text + ')' : text, kind: 'atom' });
-      } else for (const piece of group) add(out, piece);
+      this.grouped(out, this.sequence('}'));
     } else if (char === '^' || char === '_') {
       this.index++;
       this.script(out, char);
@@ -229,6 +223,15 @@ class Parser {
       this.index += text.length;
       add(out, { text, kind: kindOf(text) });
     }
+  }
+
+  // A script on a group, or on a font command's argument, applies to the whole group, also across source whitespace.
+  private grouped(out: Piece[], group: Piece[]) {
+    const next = this.peek();
+    if (next === '^' || next === '_') {
+      const text = render(group);
+      if (text) add(out, { text: graphemes(text) > 1 ? '(' + text + ')' : text, kind: 'atom' });
+    } else for (const piece of group) add(out, piece);
   }
 
   // A command's required argument must convert to something: \frac{1}{\quad}
@@ -313,7 +316,7 @@ class Parser {
     } else if (fonts.has(name)) {
       const argument = this.argument();
       if (name === 'operatorname') add(out, { text: render(argument), kind: 'fn' });
-      else for (const piece of argument) add(out, piece);
+      else this.grouped(out, argument);
     } else if (name === 'mathbb') {
       add(out, { text: [...render(this.argument())].map(char => doubleStruck.get(char) ?? char).join(''), kind: 'atom' });
     } else if (accents.has(name)) {
@@ -416,7 +419,7 @@ function grid(pieces: Piece[], at: number, layout?: Layout): MathLine[] | undefi
     }
     if (width + (index === rows.length - 1 ? displayWidth(tail) : 0) > limit) return undefined;
   }
-  return rows.map((row, index) => {
+  const lines = rows.map((row, index) => {
     const [left, right] = brackets(index);
     const full = padded(index);
     const cells = row.slice(0, (full ? row.length - 1 : lastCell(row)) + 1)
@@ -426,6 +429,12 @@ function grid(pieces: Piece[], at: number, layout?: Layout): MathLine[] | undefi
     const text = (index === centre ? prefix + body + suffix : ' '.repeat(indent) + body).trimEnd();
     return { text: text + (index === rows.length - 1 ? tail : ''), wrap: false };
   });
+  // A secret that spans cells is only visible in the assembled row, and its redaction can widen it.
+  for (const line of lines) {
+    line.text = redact(line.text);
+    if (displayWidth(line.text) > limit) return undefined;
+  }
+  return lines;
 }
 
 // Converts TeX to plain text lines, or returns undefined when any part of it

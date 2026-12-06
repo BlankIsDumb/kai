@@ -178,8 +178,8 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
   let release: (() => Promise<void>) | undefined;
   let auth: Auth | undefined;
   const redact = (text: string) => auth?.http.redact(text) ?? text;
-  const output = new Output(shared, redact);
-  const progress = !shared.quiet && !shared.json && !shared.streamJson ? new ChatRenderer(process, redact) : undefined;
+  let output = new Output(shared, redact);
+  let progress: ChatRenderer | undefined;
   const warn = (message: string) => {
     message = redact(message);
     result.warnings.push(message);
@@ -231,6 +231,10 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
   try {
     if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
     const config = await loadConfig(storage.configFile);
+    output = new Output({ ...shared, theme: config.display.theme }, redact);
+    if (!shared.quiet && !shared.json && !shared.streamJson) {
+      progress = new ChatRenderer(process, redact, false, false, config.display.theme);
+    }
     auth = new Auth(storage, config, keychain, signal, warn);
     const { http, store } = auth;
     // Even local diagnostics can echo a path or option containing a stored secret.

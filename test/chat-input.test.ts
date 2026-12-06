@@ -249,7 +249,7 @@ test('spinner advances every 100 ms and erases immediately at the first tool eve
   const stderr = Object.assign(new PassThrough(), { isTTY: true });
   const log: string[] = [];
   stderr.on('data', chunk => log.push(String(chunk)));
-  const render = new ChatRenderer({ stdin, stdout, stderr }, text => text);
+  const render = new ChatRenderer({ stdin, stdout, stderr }, text => text, false, false, 'basic');
   render.startSpinner();
   vi.advanceTimersByTime(100);
   expect(log).toEqual(['\r⠋ thinking 0s', '\r⠙ thinking 0s']);
@@ -268,7 +268,7 @@ test('formatted chat spins while holding a table and clears before the header an
   const writes: [string, string][] = [];
   stdout.on('data', chunk => writes.push(['out', String(chunk)]));
   stderr.on('data', chunk => writes.push(['err', String(chunk)]));
-  const render = new ChatRenderer({ stdin, stdout, stderr }, text => text, false, true);
+  const render = new ChatRenderer({ stdin, stdout, stderr }, text => text, false, true, 'basic');
   render.startSpinner();
   render.beginAnswer('model', false);
   try {

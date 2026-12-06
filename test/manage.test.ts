@@ -134,7 +134,7 @@ test('login --save needs a TTY even when env credentials exist', async () => {
 test.each([false, true])('login --save keeps concurrent config changes and warns about the replaced credential (JSON: %s)', async json => {
   const storage = paths();
   const form = await readFile('docs/fixtures/keycloak-login-excerpt.html', 'utf8');
-  await writeFile(storage.configFile, '{"auth":{"username":"initial-user"},"chat":{"autopull":false}}');
+  await writeFile(storage.configFile, '{"auth":{"username":"initial-user"},"chat":{"autopull":false},"display":{"theme":"basic"}}');
   vi.mocked(input).mockResolvedValue('fixture-user');
   vi.mocked(password).mockResolvedValue('fixture-password');
   const oldPassword = 'synthetic-keychain-fixture';

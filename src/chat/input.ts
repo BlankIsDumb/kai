@@ -1,11 +1,12 @@
 import { createInterface, type Completer, type Interface } from 'node:readline';
 import { Transform, Writable, type TransformCallback, type Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
+import type { ColorStream } from '../render/theme.js';
 
 export type ChatIO = {
   stdin: Readable & { isTTY?: boolean; isRaw?: boolean; setRawMode?(enabled: boolean): unknown };
-  stdout: Writable & { isTTY?: boolean; columns?: number; rows?: number };
-  stderr: Writable & { isTTY?: boolean };
+  stdout: Writable & ColorStream & { columns?: number; rows?: number };
+  stderr: Writable & ColorStream;
 };
 
 const pasteStart = '\x1b[200~';
@@ -209,6 +210,7 @@ type InputOptions = {
   prompt: () => string;
   status?: () => string;
   dim: (text: string) => string;
+  stderrDim?: (text: string) => string;
   completer: Completer;
   submit: (text: string) => void;
   close: (error?: Error) => void;
@@ -389,7 +391,10 @@ export class ChatInput {
       return;
     }
     this.lastInterrupt = hadText ? undefined : now;
-    if (!hadText) this.io.stderr.write(this.options.dim('(press Ctrl-C again or Ctrl-D to exit)') + '\n');
+    if (!hadText) {
+      const hint = '(press Ctrl-C again or Ctrl-D to exit)';
+      this.io.stderr.write((this.options.stderrDim?.(hint) ?? hint) + '\n');
+    }
     this.prompt();
   }
 }

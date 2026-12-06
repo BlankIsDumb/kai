@@ -1,4 +1,4 @@
-import { breakTokens, displayWidth, rowText, span, wrap, type Row, type StyleName } from './width.js';
+import { displayWidth, rowBreakTokens, rowText, span, wrap, type Row, type StyleName } from './width.js';
 
 export type Alignment = 'left' | 'center' | 'right';
 
@@ -128,7 +128,7 @@ export function drawTable(header: Row[], align: Alignment[], body: Row[][], widt
     row.forEach((cell, index) => {
       const text = rowText(cell);
       natural[index] = Math.max(natural[index]!, displayWidth(text));
-      for (const token of breakTokens(text)) minimum[index] = Math.max(minimum[index]!, token.width);
+      for (const token of rowBreakTokens(cell, text)) minimum[index] = Math.max(minimum[index]!, token.width);
     });
   }
   const widths = columnWidths(natural, minimum, width - 3 * header.length - 1);
@@ -141,17 +141,17 @@ export function drawTable(header: Row[], align: Alignment[], body: Row[][], widt
     wrappedBody.push(wrapped);
   }
   const border = (left: string, joint: string, right: string) =>
-    [span(left + widths.map(column => '─'.repeat(column + 2)).join(joint) + right)];
+    [span(left + widths.map(column => '─'.repeat(column + 2)).join(joint) + right, 'frame')];
   const boxRow = (wrapped: Row[][], heading: boolean) => {
     const height = wrapped.reduce((max, cell) => Math.max(max, cell.length), 1);
     return Array.from({ length: height }, (_, line) => {
-      const row: Row = [span('│')];
+      const row: Row = [span('│', 'frame')];
       wrapped.forEach((cell, index) => {
         const content = cell[line] ?? [];
         const padding = widths[index]! - displayWidth(rowText(content));
         const left = align[index] === 'right' ? padding : align[index] === 'center' ? Math.floor(padding / 2) : 0;
         row.push(span(' '.repeat(left + 1)), ...(heading ? styled(content, 'bold') : content),
-          span(' '.repeat(padding - left + 1) + '│'));
+          span(' '.repeat(padding - left + 1)), span('│', 'frame'));
       });
       return row;
     });

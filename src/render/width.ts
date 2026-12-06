@@ -113,31 +113,44 @@ export function answerHeader(width: number, name: string, time?: string, usd?: s
   return header + '─'.repeat(Math.max(0, width - displayWidth(header)));
 }
 
-export type StyleName = 'bold' | 'dim' | 'italic' | 'strikethrough' | 'code' | 'user' | 'math';
+export type StyleName = 'heading' | 'bold' | 'dim' | 'italic' | 'strikethrough' | 'code' | 'user' | 'math' |
+  'rule' | 'frame' | 'bullet' | 'link' | 'error' | 'warning';
 export type Style = Record<StyleName, (text: string) => string>;
 export type Span = { text: string; styles?: readonly StyleName[] };
 export type Row = Span[];
 
 const plain = (text: string) => text;
 export const plainStyle: Style = {
-  bold: plain, dim: plain, italic: plain, strikethrough: plain, code: plain, user: plain, math: plain,
+  heading: plain, bold: plain, dim: plain, italic: plain, strikethrough: plain, code: plain, user: plain, math: plain,
+  rule: plain, frame: plain, bullet: plain, link: plain, error: plain, warning: plain,
 };
-type Palette = Record<'bold' | 'dim' | 'italic' | 'strikethrough' | 'yellow' | 'cyan', (text: string) => string>;
-// The colours for formatted answers live here, so a colour scheme changes in one place.
-export const answerStyle = (colors: Palette): Style => ({
-  bold: colors.bold, dim: colors.dim, italic: colors.italic, strikethrough: colors.strikethrough,
-  code: colors.yellow, user: colors.cyan,
-  // No colour for maths yet: the colour scheme will set it.
-  math: plain,
-});
 export const span = (text: string, ...styles: StyleName[]): Span => ({ text, styles });
 export const rowText = (row: Row) => row.map(piece => piece.text).join('');
 export const paint = (row: Row, style: Style) => row.map(piece => piece.styles?.reduceRight(
   (text, name) => style[name](text), piece.text) ?? piece.text).join('');
 
+export function rowBreakTokens(row: Row, text = rowText(row)) {
+  if (!text.includes(' ') || !row.some(piece => piece.styles?.includes('code'))) return breakTokens(text);
+  // A run between words can break even across a code span's edge. Protect
+  // the rest of the run so a chosen break drops exactly one code space.
+  let start = 0;
+  const breakable = row.map(piece => {
+    const pieceStart = start;
+    start += piece.text.length;
+    if (!piece.styles?.includes('code')) return piece.text;
+    return piece.text.replace(/ +/g, (spaces, offset: number) => {
+      const before = text[pieceStart + offset - 1] ?? ' ';
+      const after = text[pieceStart + offset + spaces.length] ?? ' ';
+      const protectedSpaces = '\ufffd'.repeat(spaces.length);
+      return /\S/u.test(before) && /\S/u.test(after) ? ' ' + protectedSpaces.slice(1) : protectedSpaces;
+    });
+  }).join('');
+  return breakTokens(breakable);
+}
+
 export function wrap(row: Row, width: number): Row[] {
   const text = rowText(row);
-  const tokens = breakTokens(text);
+  const tokens = rowBreakTokens(row, text);
   if (!tokens.length) return [[]];
   const rows: Row[] = [];
   let pieceIndex = 0;

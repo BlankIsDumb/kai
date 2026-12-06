@@ -8,9 +8,10 @@ import { keychain, rejectedCredentials, rejectionTime, savedCredentialNote } fro
 import { Auth } from '../auth/session.js';
 import { defaults, loadConfig, updateConfig } from '../config.js';
 import { allSettledOrThrow, KaiError } from '../errors.js';
-import { json, Output, type OutputOptions } from '../output.js';
+import { diagnostic, json, Output, type OutputOptions } from '../output.js';
 import { isMissing, paths } from '../paths.js';
 import { localTime, quotaLines } from '../render/quota.js';
+import { themeStyle } from '../render/theme.js';
 import { modelMultiplier, readHistory, round } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 
@@ -27,7 +28,7 @@ export async function manageCommand(
     configError = error;
     return defaults();
   });
-  const output = new Output(options);
+  const output = new Output({ ...options, theme: config.display.theme });
   const warnings: string[] = [];
   const warn = (message: string) => {
     warnings.push(message);
@@ -74,7 +75,7 @@ export async function manageCommand(
           return previous;
         });
         credentialNote = await savedCredentialNote(oldUsername, username, keychain);
-        if (credentialNote) process.stderr.write(credentialNote + '\n');
+        if (credentialNote) diagnostic(credentialNote, themeStyle(config.display.theme, process.stderr).warning);
       }
     }
     if (options.json) json({ signedIn: true, ...session, ...(credentialNote ? { warnings: [credentialNote] } : {}) });

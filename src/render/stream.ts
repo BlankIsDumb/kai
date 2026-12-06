@@ -22,7 +22,7 @@ export class StreamRenderer {
 
   // A display interruption may print a diagnostic ahead of a pending row, but
   // cannot establish a source break. In particular it cannot split a secret or tag.
-  boundary(): string[] { return []; }
+  boundary() { return this.styled(this.parser.boundary()); }
 
   end() { return this.styled(this.parser.end()); }
 }

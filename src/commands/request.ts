@@ -16,6 +16,7 @@ import { loadConfig, preferences, validateEffort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import { emptyResult, Output, type OutputOptions, type RequestResult } from '../output.js';
 import { paths } from '../paths.js';
+import type { Theme } from '../render/theme.js';
 import { renderEnabled } from '../render/width.js';
 import { looksSecret, readAttachment, uniqueAttachments, uploadAttachments,
   type Attachment } from '../util/attachments.js';
@@ -25,7 +26,7 @@ import { appendHistory, estimateCost, exactUsage, historyTurn, readHistory, roun
 import { takeLock } from '../util/lock.js';
 
 export type SharedOptions = OutputOptions & {
-  maxInput: number; lockWait: number; lock: boolean; force?: boolean;
+  maxInput: number; lockWait: number; lock: boolean; force?: boolean; theme?: Theme;
 };
 export type AskOptions = {
   model?: string; effort?: string; profile?: string; maxCost?: number; timeout: number; allowSwap?: boolean;
@@ -187,7 +188,8 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
     if (shared.json && shared.streamJson) throw new KaiError('USAGE', 'Choose either --json or --stream-json.');
     const config = await loadConfig(storage.configFile);
     const render = renderEnabled(process.stdout, config.display.markdown, { ...shared, raw: options.raw });
-    if (render) output = new Output({ ...shared, render: { reasoning: !!options.reasoning } }, redact);
+    output = new Output({ ...shared, theme: config.display.theme,
+      render: render ? { reasoning: !!options.reasoning } : undefined }, redact);
     const selected = preferences(config, options.profile, {
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: validateEffort(options.effort) } : {}),
@@ -267,7 +269,8 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
       return quota;
     };
     const upload = async (batch: Attachment[]) => {
-      const progress = !shared.quiet && !shared.json && !shared.streamJson ? new ChatRenderer(process, redact) : undefined;
+      const progress = !shared.quiet && !shared.json && !shared.streamJson
+        ? new ChatRenderer(process, redact, false, false, config.display.theme) : undefined;
       try {
         return await uploadAttachments(http, batch, signal,
           (n, name) => progress?.startSpinner('uploading ' + n + '/' + batch.length + ' ' + name),

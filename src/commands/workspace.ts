@@ -1,7 +1,7 @@
-import { createColors } from 'picocolors';
 import { KaiError } from '../errors.js';
 import { json, type OutputOptions } from '../output.js';
 import { paths } from '../paths.js';
+import { themeStyle } from '../render/theme.js';
 import { parseChatRef } from '../util/chatref.js';
 import { emptyAnswer, emptyWorkspace, lastWrittenFiles, namedVersions, savedLine, saveWorkspace, sortedWorkspace,
   workspaceLines } from '../util/workspace.js';
@@ -42,13 +42,13 @@ export async function pullCommand(ref: string, names: string[], options: OutputO
 ) {
   if (options.all && names.length) throw new KaiError('USAGE', 'Choose either --all or named workspace files.');
   const base = process.cwd();
-  const { thread, threads, redact, warn } = await workspaceClient(ref, options, signal);
+  const { thread, threads, redact, warn, config } = await workspaceClient(ref, options, signal);
   try {
     const workspace = options.all || names.length > 0;
     const files = workspace ? namedVersions(await threads.listWorkspace(thread.id, signal), names)
       : lastWrittenFiles(await threads.getMessages(thread.id));
     if (!files.length && !options.json) process.stdout.write((workspace ? emptyWorkspace : emptyAnswer) + '\n');
-    const { dim } = createColors(process.stdout.isTTY === true && process.env.NO_COLOR === undefined);
+    const { dim } = themeStyle(config.display.theme, process.stdout);
     const result = await saveWorkspace(threads, files, { base, id: thread.id, title: thread.title, to: options.to },
       warn, file => { if (!options.json) process.stdout.write(dim(clean(redact(savedLine(file)))) + '\n'); }, signal);
     if (options.json) json(result, redact);

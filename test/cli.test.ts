@@ -11,7 +11,17 @@ const scratch: string[] = [];
 const spawnTimeout = 15_000;
 const offline = 'data:text/javascript,' + encodeURIComponent(`globalThis.fetch = async () => {
   throw new Error('Unexpected network request in a CLI parsing test');
-};`);
+};
+// Captured streams are pipes. These test-only variables stub just TTY
+// capability and colour depth for the real offline CLI entry point.
+for (const [stream, name] of [[process.stdout, 'KAI_TEST_OUT_DEPTH'], [process.stderr, 'KAI_TEST_ERR_DEPTH']]) {
+  const depth = Number(process.env[name]);
+  if (depth) Object.defineProperties(stream, {
+    isTTY: { value: true },
+    getColorDepth: { value: () => depth },
+  });
+}
+`);
 
 async function tmp() {
   await mkdir('.tmp-test', { recursive: true });
@@ -20,9 +30,12 @@ async function tmp() {
   return home;
 }
 
-function kai(home: string, args: string[], password = '') {
+function kai(home: string, args: string[], password = '', tty?: { stdout?: number; stderr?: number }) {
+  const env: NodeJS.ProcessEnv = { ...process.env, KAI_HOME: home, KAI_USERNAME: '', KAI_PASSWORD: password,
+    KAI_TEST_OUT_DEPTH: String(tty?.stdout ?? ''), KAI_TEST_ERR_DEPTH: String(tty?.stderr ?? '') };
+  if (tty) delete env.NO_COLOR;
   const result = spawnSync(process.execPath, ['--import', offline, 'dist/cli.js', ...args], {
-    env: { ...process.env, KAI_HOME: home, KAI_USERNAME: '', KAI_PASSWORD: password },
+    env,
     encoding: 'utf8', timeout: spawnTimeout, windowsHide: true,
   });
   if (result.error) throw result.error;
@@ -391,3 +404,23 @@ test.each(['--version', '-V'])('built kai %s reads the package version from outs
   expect(result.stdout).toBe(version + '\n');
   expect(result.stderr).toBe('');
 }, 20_000);
+
+
+test('CLI help falls back to default on invalid config and error styling follows stderr', async () => {
+  const home = await tmp();
+  await writeFile(join(home, 'config.json'), '{invalid');
+  const help = kai(home, ['list', '--help'], '', { stdout: 24 });
+  expect(help.status).toBe(0);
+  expect(help.stdout).toContain('\x1b[1m\x1b[38;2;255;198;88mUsage:\x1b[39m\x1b[22m');
+  expect(help.stdout).toContain('\x1b[38;2;196;239;217m--more\x1b[39m');
+
+  await writeFile(join(home, 'config.json'), '{"display":{"theme":"light"}}');
+  const error = kai(home, ['list', '--unknown'], '', { stderr: 24 });
+  expect(error.status).toBe(1);
+  expect(error.stdout).toBe('');
+  expect(error.stderr).toBe("\x1b[38;2;210;80;80mkai: unknown option '--unknown'\x1b[39m\n");
+
+  const earlyAsk = kai(home, ['ask', '--json', '--stream-json', 'fixture'], '', { stderr: 24 });
+  expect(earlyAsk.status).toBe(1);
+  expect(earlyAsk.stderr).toBe('\x1b[38;2;210;80;80mkai: Choose either --json or --stream-json.\x1b[39m\n');
+}, 30_000);

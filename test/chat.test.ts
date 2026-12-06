@@ -305,7 +305,7 @@ test('live chat draws a held table at text-end before a tool and later text', as
   vi.stubEnv('NO_COLOR', undefined);
   vi.useFakeTimers();
   const { io, log } = terminal('▌ ');
-  const render = new ChatRenderer(io, text => text, false, true);
+  const render = new ChatRenderer(io, text => text, false, true, 'basic');
   const stream = new ChatStream(render.event);
   const event = (data: unknown) => Buffer.from('data: ' + JSON.stringify(data) + '\n\n');
   let held: { stdout: string; stderr: string } | undefined;
@@ -338,7 +338,7 @@ test('live chat shows drawing maths after earlier rows, draws the block at text-
   vi.stubEnv('NO_COLOR', undefined);
   vi.useFakeTimers();
   const { io, log } = terminal('▌ ');
-  const render = new ChatRenderer(io, text => text, false, true);
+  const render = new ChatRenderer(io, text => text, false, true, 'basic');
   const stream = new ChatStream(render.event);
   const event = (data: unknown) => Buffer.from('data: ' + JSON.stringify(data) + '\n\n');
   const held: { stdout: string; stderr: string }[] = [];
@@ -374,7 +374,7 @@ test('ending an answer stops a hold spinner even when the final flush emits no r
   vi.stubEnv('NO_COLOR', undefined);
   vi.useFakeTimers();
   const { io, log } = terminal('▌ ');
-  const render = new ChatRenderer(io, text => text, false, true);
+  const render = new ChatRenderer(io, text => text, false, true, 'basic');
   try {
     for (const [delta, status] of [['Intro\n$$\n', 'drawing maths'], ['Intro\n| A |\n| - |\n', 'drawing a table']] as const) {
       render.beginAnswer('model', false);
@@ -394,7 +394,7 @@ test('beginning a rendered answer restarts a cleared spinner and preserves a run
   vi.stubEnv('NO_COLOR', undefined);
   vi.useFakeTimers();
   const { io, log } = terminal('▌ ');
-  const render = new ChatRenderer(io, text => text, false, true);
+  const render = new ChatRenderer(io, text => text, false, true, 'basic');
   try {
     render.startSpinner();
     render.note('Waiting for another kai request…');

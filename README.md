@@ -62,6 +62,10 @@ kai quota
 - Review scopes, automatic file requests, reports and agent usage. [Reviews](docs/reviews.md)
 - Quota, site limits, troubleshooting and security. [Limits](docs/limits.md)
 
+| Config key | Values | Default |
+| --- | --- | --- |
+| `display.theme` | `default`, `light`, `basic` | `default` |
+
 ## License
 
 [WTFPL](LICENSE): do what the fuck you want to.

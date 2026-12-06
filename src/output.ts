@@ -1,4 +1,3 @@
-import { createColors } from 'picocolors';
 import type { Pulled } from './api/workspace.js';
 import type { Quota } from './api/data.js';
 import type { ChatEvent, ToolCall } from './api/sse.js';
@@ -6,7 +5,8 @@ import type { Effort } from './config.js';
 import { readObject, type KaiError, type ErrorCode } from './errors.js';
 import { safeMetadata } from './render/markdown.js';
 import { StreamRenderer } from './render/stream.js';
-import { answerStyle, usableWidth } from './render/width.js';
+import { themeStyle, type Theme } from './render/theme.js';
+import { usableWidth } from './render/width.js';
 import { formatUsd, type Cost, type Usage } from './util/history.js';
 import { emptyReview, type ReviewDetails, type Verdict } from './util/review.js';
 
@@ -40,9 +40,9 @@ export function json(value: unknown, redact?: (text: string) => string) {
     : undefined) + '\n');
 }
 
-function diagnostic(line: string) {
+export function diagnostic(line: string, style = (text: string) => text) {
   // Keep remote status and error fields on one terminal line, without terminal control sequences.
-  process.stderr.write(line.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') + '\n');
+  process.stderr.write(style(line.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')) + '\n');
 }
 
 export class Output {
@@ -50,12 +50,15 @@ export class Output {
   private answer?: StreamRenderer;
   private answerOutput = false;
 
-  constructor(readonly options: OutputOptions & { render?: { reasoning: boolean } },
+  private readonly stderrStyle;
+
+  constructor(readonly options: OutputOptions & { render?: { reasoning: boolean }; theme?: Theme },
     private readonly redact = (text: string) => text) {
+    const theme = options.theme ?? 'default';
+    this.stderrStyle = themeStyle(theme, process.stderr);
     if (this.human && options.render) {
-      const colors = createColors(process.stdout.isTTY === true && process.env.NO_COLOR === undefined);
       this.answer = new StreamRenderer({ width: () => usableWidth(process.stdout), redact,
-        style: answerStyle(colors),
+        style: themeStyle(theme, process.stdout),
         reasoning: options.render.reasoning, hint: '--reasoning',
       });
     }
@@ -76,9 +79,11 @@ export class Output {
     this.rows(answer.end());
   }
 
-  private status(message: string) {
+  private status(message: string, role?: 'dim' | 'error' | 'warning') {
     if (this.answer) this.rows(this.answer.boundary());
-    diagnostic(this.options.render ? safeMetadata(message, this.redact) : message);
+    // Output notes were plain even on a TTY. Retain that under basic, along with the plain footer.
+    const style = role && this.stderrStyle.accented ? this.stderrStyle[role] : undefined;
+    diagnostic(this.options.render ? safeMetadata(message, this.redact) : message, style);
   }
 
   endText() {
@@ -91,7 +96,7 @@ export class Output {
   note(message: string) {
     if (this.options.quiet) return;
     this.endText();
-    this.status(this.options.render ? message : this.redact(message));
+    this.status(this.options.render ? message : this.redact(message), 'dim');
   }
 
   event(event: StreamEvent) {
@@ -112,13 +117,13 @@ export class Output {
     if (this.options.quiet) return;
     // Keep status lines off the end of a streamed answer line (stdout and stderr share a terminal).
     if (event.type === 'warning' || event.type === 'tool' || event.type === 'pulled') this.endText();
-    if (event.type === 'warning') this.status('kai: ' + event.message);
+    if (event.type === 'warning') this.status('kai: ' + event.message, 'warning');
     if (this.human && event.type === 'tool') {
       const path = readObject(event.input)?.path ?? readObject(event.output)?.path;
       const line = '· ' + event.name + (typeof path === 'string' ? ' ' + path : '');
-      this.status(this.options.render ? line : this.redact(line));
+      this.status(this.options.render ? line : this.redact(line), 'dim');
     }
-    if (this.human && event.type === 'pulled') this.status('· pulled ' + event.path + ' (' + event.bytes + ' bytes)');
+    if (this.human && event.type === 'pulled') this.status('· pulled ' + event.path + ' (' + event.bytes + ' bytes)', 'dim');
   }
 
   finish(result: RequestResult) {
@@ -135,7 +140,7 @@ export class Output {
           ' · thread ' + (result.threadId ?? 'unknown') + ' · ' + footerCost + ' · ' + result.durationSec + 's';
         this.status(this.options.render ? footer : this.redact(footer));
       }
-      if (result.error && result.error.code !== 'TRUNCATED') this.status('kai: ' + result.error.message);
+      if (result.error && result.error.code !== 'TRUNCATED') this.status('kai: ' + result.error.message, 'error');
     }
   }
 
@@ -144,6 +149,6 @@ export class Output {
       const data = { ok: false, error: { code: error.code, message: error.message } };
       json(this.options.streamJson && !this.options.json ? { type: 'result', ...data } : data);
     }
-    if (!this.options.quiet) this.status('kai: ' + error.message);
+    if (!this.options.quiet) this.status('kai: ' + error.message, 'error');
   }
 }

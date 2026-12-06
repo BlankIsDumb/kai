@@ -131,7 +131,7 @@ export function showHistory(
   thread: Parameters<typeof renderHistory>[0], messages: Message[], render: ChatServices['render'],
   limit: number | undefined, reasoning: boolean, full?: boolean,
 ) {
-  render.out(renderHistory(thread, messages, { limit, full, reasoning, style: render.style, redact: render.redact,
+  render.out(renderHistory(thread, messages, { limit, full, reasoning, style: render.terminalStyle, redact: render.redact,
     terminal: render.rendered ? { width: render.width(), style: render.terminalStyle, hint: '/reasoning on' } : undefined,
   }).join('\n'));
 }

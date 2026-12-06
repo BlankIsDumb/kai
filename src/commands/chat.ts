@@ -53,7 +53,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
     (state.web ? ' · web' : '') + (state.staged.length ? ' · +' + stagedCount(state.staged.length) : '') +
     (Number.isFinite(state.dailyRemaining) ? ' · ' + Math.round(state.dailyRemaining) + '%' : '');
   const prompt = () => render.rendered ? render.terminalStyle.user('▌') + ' '
-    : render.style.dim(status(render.safeLine(state.model)) + ' ') + render.style.bold('› ');
+    : render.terminalStyle.dim(status(render.safeLine(state.model)) + ' ') + render.terminalStyle.bold('› ');
   const complete = async (error?: Error) => {
     closing = true;
     if (error) failed.abort(error);
@@ -106,7 +106,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
       if (command?.signal.aborted && !turnSignal.aborted) render.note('(cancelled)');
       else if (!turnSignal.aborted) {
         const error = failure(cause);
-        render.diagnostic('kai: ' + error.message);
+        render.diagnostic('kai: ' + error.message, 'error');
         if (error.code === 'AUTH_REQUIRED' || error.code === 'AUTH_BAD_CREDENTIALS') {
           state.reloadBeforeTurn = true;
           render.diagnostic('Sign in from another terminal (kai login), then send again.');
@@ -119,7 +119,8 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
 
   const input = new ChatInput(render.io, {
     prompt, status: render.rendered ? () => render.status(status()) : undefined,
-    dim: render.style.dim, completer: slashCompleter(() => Object.keys(state.estimates), render.redact, state),
+    dim: render.terminalStyle.dim, stderrDim: render.stderrStyle.dim,
+    completer: slashCompleter(() => Object.keys(state.estimates), render.redact, state),
     close: finish,
     submit: line => {
       if (closing || pending || turnSignal.aborted) return;
@@ -154,10 +155,12 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
   const redact = (text: string) =>
     (auth?.http ?? (earlyHttp ??= new Http(new SessionStore(storage.session), signal))).redact(text);
   let render: ChatRenderer | undefined;
+  const configLoad = loadConfig(storage.configFile);
   try {
     validate(options, io);
-    const config = await loadConfig(storage.configFile);
-    render = new ChatRenderer(io, redact, options.quiet, renderEnabled(io.stdout, config.display.markdown, options));
+    const config = await configLoad;
+    render = new ChatRenderer(io, redact, options.quiet, renderEnabled(io.stdout, config.display.markdown, options),
+      config.display.theme, options.raw);
     const selected = preferences(config, options.profile, {
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: validateEffort(options.effort) } : {}),
@@ -211,7 +214,11 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     return await chatLoop(state, { auth, data, discovery, threads, refs, storage, render }, options, signal);
   } catch (cause) {
     const error = failure(cause, signal);
-    (render ?? new ChatRenderer(io, redact, options.quiet)).diagnostic('kai: ' + error.message);
+    if (!render) {
+      const config = await configLoad.catch(() => undefined);
+      render = new ChatRenderer(io, redact, options.quiet, false, config?.display.theme);
+    }
+    render.diagnostic('kai: ' + error.message, 'error');
     return error.exitCode;
   }
 }

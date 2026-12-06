@@ -168,7 +168,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     } catch (error) {
       if (!signal.aborted) {
         const problem = failure(error);
-        render.diagnostic('kai: ' + problem.message);
+        render.diagnostic('kai: ' + problem.message, 'error');
         render.note('Nothing was sent; your attachments are still staged.');
         if (problem.code === 'AUTH_REQUIRED' || problem.code === 'AUTH_BAD_CREDENTIALS') {
           state.reloadBeforeTurn = true;

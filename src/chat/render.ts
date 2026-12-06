@@ -1,9 +1,9 @@
-import { createColors } from 'picocolors';
 import type { ChatEvent } from '../api/sse.js';
 import { readObject } from '../errors.js';
 import { safeMetadata } from '../render/markdown.js';
 import { StreamRenderer } from '../render/stream.js';
-import { answerHeader, answerStyle, ellipsize, usableWidth, type Style } from '../render/width.js';
+import { hasColor, themeStyle, type Theme } from '../render/theme.js';
+import { answerHeader, ellipsize, plainStyle, usableWidth } from '../render/width.js';
 import { formatUsd, type Usage } from '../util/history.js';
 import type { ChatIO } from './input.js';
 
@@ -11,9 +11,8 @@ const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 const noControls = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
 
 export class ChatRenderer {
-  readonly style;
-  readonly terminalStyle: Style;
-  private readonly stderrStyle;
+  readonly terminalStyle;
+  readonly stderrStyle;
   private spinner: ReturnType<typeof setInterval> | undefined;
   private spinnerStatus?: string;
   private needsNewline = false;
@@ -21,11 +20,9 @@ export class ChatRenderer {
   private answerOutput = false;
 
   constructor(readonly io: ChatIO, readonly redact: (text: string) => string, readonly quiet = false,
-    readonly rendered = false) {
-    const color = process.env.NO_COLOR === undefined;
-    this.style = createColors(io.stdout.isTTY === true && color);
-    this.stderrStyle = createColors(io.stderr.isTTY === true && color);
-    this.terminalStyle = answerStyle(this.style);
+    readonly rendered = false, theme: Theme = 'default', raw = false) {
+    this.terminalStyle = raw ? plainStyle : themeStyle(theme, io.stdout);
+    this.stderrStyle = themeStyle(theme, io.stderr);
   }
 
   safeLine(text: string) {
@@ -91,14 +88,14 @@ export class ChatRenderer {
 
   startSpinner(status?: string, elapsed = false) {
     this.stopSpinner();
-    if (elapsed ? this.io.stderr.isTTY !== true : !this.stderrStyle.isColorSupported) return;
+    if (elapsed ? this.io.stderr.isTTY !== true : !hasColor(this.io.stderr)) return;
     const start = Date.now();
     const label = status === undefined ? 'thinking' : this.metadata(status);
     let frame = 0;
     const draw = () => {
       const seconds = Math.floor((Date.now() - start) / 1000);
-      this.io.stderr.write('\r' + frames[frame++ % frames.length] + ' ' + label +
-        (elapsed || status === undefined ? ' ' + seconds + 's' : ''));
+      const line = frames[frame++ % frames.length] + ' ' + label + (elapsed || status === undefined ? ' ' + seconds + 's' : '');
+      this.io.stderr.write('\r' + (this.stderrStyle.accented ? this.stderrStyle.dim(line) : line));
     };
     draw();
     this.spinnerStatus = status;
@@ -131,15 +128,16 @@ export class ChatRenderer {
     this.holdSpinner();
   }
 
-  diagnostic(text: string) {
+  diagnostic(text: string, role?: 'error' | 'warning') {
     this.endOutput();
     this.boundary();
-    this.io.stderr.write(this.metadata(text) + '\n');
+    const safe = this.metadata(text);
+    this.io.stderr.write((role ? this.stderrStyle[role](safe) : safe) + '\n');
     this.holdSpinner();
   }
 
   warn = (text: string) => {
-    if (!this.quiet) this.diagnostic('kai: ' + text);
+    if (!this.quiet) this.diagnostic('kai: ' + text, 'warning');
   };
 
   event = (event: ChatEvent) => {

@@ -7,8 +7,9 @@ import { Auth } from '../auth/session.js';
 import { checkProfileName, configFields, configKeyField, configKeys, configPath, configValues, defaults, efforts, findConfigKey, getConfig,
   loadConfig, parseConfigValue, setConfig, unsetConfig, updateConfig, type Config, type ConfigKey, type ConfigSection } from '../config.js';
 import { KaiError, readObject } from '../errors.js';
-import { json } from '../output.js';
+import { diagnostic, json } from '../output.js';
 import { paths, type Paths } from '../paths.js';
+import { themeStyle } from '../render/theme.js';
 
 const fallback = defaults();
 const footnote = '* changed from the default';
@@ -110,7 +111,7 @@ export function configHelp() {
     configFields('profiles').find(entry => entry.type === 'model')!,
     configFields('defaults').find(entry => entry.type === 'percent-or-none')!];
   return table([['Key', 'Values', 'Default', 'Description'], ...configKeys.map(entry =>
-    [entry.key, configValues[entry.type], display(entry.default, entry), entry.description])]) + '\n\n' +
+    [entry.key, configValues(entry), display(entry.default, entry), entry.description])]) + '\n\n' +
     examples.map(entry => 'kai config set ' + keyFor(entry, 'coder') + ' ' + entry.example).join('\n');
 }
 
@@ -119,15 +120,16 @@ type Change = ReturnType<typeof setConfig> & { removed?: boolean };
 async function save(
   storage: Paths, change: (config: Config) => Change, asJson: boolean, signal: AbortSignal, reset = false,
 ) {
-  const { result, oldUsername, username } = await updateConfig(storage.configFile, config => {
+  const { result, oldUsername, username, theme } = await updateConfig(storage.configFile, config => {
     // Cancellation while waiting for the lock skips this write. Once the callback returns, finish the rename.
     signal.throwIfAborted();
     const oldUsername = config.auth.username;
-    return { result: change(config), oldUsername, username: config.auth.username ?? null };
+    const result = change(config);
+    return { result, oldUsername, username: config.auth.username ?? null, theme: config.display.theme };
   });
   const { key, entry, old, value, removed } = result;
   const note = await savedCredentialNote(oldUsername, username, keychain);
-  if (note) process.stderr.write(note + '\n');
+  if (note) diagnostic(note, themeStyle(theme, process.stderr).warning);
   if (asJson) json({ ok: true, key, old: old ?? null, new: value ?? null, ...(note ? { warnings: [note] } : {}) });
   else write(oneLine(key) + (removed ? ': removed' : ': ' + display(old, entry) + ' → ' + display(value, entry) +
     (reset && entry?.default !== 'inherit' ? ' (default)' : '')));
@@ -157,8 +159,8 @@ async function edit(storage: Paths, signal: AbortSignal) {
     const inheritance: { name: string; value: typeof inherit }[] =
       profile ? [{ name: 'Inherit', value: inherit }] : [];
     let message = label(entry);
-    if (entry.type === 'effort' || entry.type === 'boolean') {
-      const values = entry.type === 'effort' ? efforts : ['on', 'off'];
+    if (entry.type === 'effort' || entry.type === 'boolean' || entry.type === 'enum') {
+      const values = entry.type === 'enum' ? entry.choices : entry.type === 'effort' ? efforts : ['on', 'off'];
       return menu<string | typeof inherit>(message, [...inheritance, ...values.map(value => ({ name: value, value }))]);
     }
     const choices: { name: string; value: string | typeof inherit | typeof typeValue }[] = [...inheritance];
@@ -177,7 +179,7 @@ async function edit(storage: Paths, signal: AbortSignal) {
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof KaiError && error.code === 'INTERRUPTED') throw error;
-        process.stderr.write(modelFallback + '\n');
+        diagnostic(modelFallback, themeStyle(config.display.theme, process.stderr).warning);
         if (profile) choices.push({ name: 'Type another id…', value: typeValue });
       }
     } else if (profile) choices.push({ name: 'Enter a value…', value: typeValue });

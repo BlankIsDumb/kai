@@ -77,9 +77,11 @@ kai models --sort cost
 ## Chats
 
 Terminal formatting wraps words, draws Markdown and tables, and hides thinking blocks in `chat`, `ask` and `show`.
-Maths written in TeX is converted to symbols where possible, and task lists show boxes.
+Maths written in TeX is converted to symbols where possible, and environments such as `cases`, `aligned` and
+matrices are drawn as aligned blocks. Task lists show boxes.
 It applies to human output in a terminal at least 21 columns wide at startup. Use `--raw` for one command or
 `kai config set display.markdown off` to turn it off. `NO_COLOR` disables styling while keeping the layout.
+Set `display.theme` to `default`, `light` or `basic` to choose the terminal colour palette.
 
 ### `chat`
 

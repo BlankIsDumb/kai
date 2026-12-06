@@ -1,4 +1,3 @@
-import { createColors } from 'picocolors';
 import { Discovery } from '../api/discovery.js';
 import { Threads, type Thread } from '../api/threads.js';
 import { keychain } from '../auth/creds.js';
@@ -8,18 +7,17 @@ import { KaiError } from '../errors.js';
 import { json, Output, type OutputOptions } from '../output.js';
 import { paths } from '../paths.js';
 import { historyJson, relativeTime, renderHistory } from '../render/history.js';
-import { answerStyle, renderEnabled, usableWidth } from '../render/width.js';
+import { themeStyle } from '../render/theme.js';
+import { plainStyle, renderEnabled, usableWidth } from '../render/width.js';
 import { ChatReferences, newChatList, parseChatRef, readListSnapshot } from '../util/chatref.js';
 
 type ListOptions = OutputOptions & { limit: number; more?: boolean; search?: string };
 type ShowOptions = OutputOptions & { history: number; all?: boolean; full?: boolean; reasoning?: boolean; raw?: boolean };
 
-const colors = () => createColors(process.stdout.isTTY === true && process.env.NO_COLOR === undefined);
-
 export async function threadClient(options: OutputOptions, signal: AbortSignal, storage = paths(), allowPassword = true) {
-  const output = new Output(options);
-  const warn = (message: string) => output.event({ type: 'warning', message: redact(message) });
   const config = await loadConfig(storage.configFile);
+  const output = new Output({ ...options, theme: config.display.theme });
+  const warn = (message: string) => output.event({ type: 'warning', message: redact(message) });
   const auth = new Auth(storage, config, keychain, signal, warn, undefined, allowPassword);
   const redact = (text: string) => auth.http.redact(text);
   const threads = new Threads(new Discovery(storage.endpoints, auth.http, warn));
@@ -88,7 +86,7 @@ export async function listCommand(options: ListOptions, signal: AbortSignal) {
     return 0;
   }
 
-  const { auth, refs, redact, warn } = await threadClient(options, signal, storage);
+  const { auth, refs, redact, warn, config } = await threadClient(options, signal, storage);
   try {
     await auth.ensure();
     const { rows, more, cacheUpdated } = await refs.pageList(state, options.limit, previous);
@@ -101,7 +99,9 @@ export async function listCommand(options: ListOptions, signal: AbortSignal) {
       if (rows.length) printRows(rows, redact);
       else process.stdout.write(options.more ? 'No more chats.\n'
         : state.mode === 'search' ? 'No chats match ' + JSON.stringify(redact(state.query)) + '.\n' : 'No chats yet.\n');
-      if (more && cacheUpdated && !options.quiet) process.stderr.write(colors().dim('More: kai list --more') + '\n');
+      if (more && cacheUpdated && !options.quiet) {
+        process.stderr.write(themeStyle(config.display.theme, process.stderr).dim('More: kai list --more') + '\n');
+      }
     }
     if (!cacheUpdated) warn('The chat list changed while loading more. The cache was not updated.');
     return 0;
@@ -122,9 +122,9 @@ export async function showCommand(ref: string, options: ShowOptions, signal: Abo
     const limit = options.all ? undefined : options.history;
     if (options.json) json(historyJson(thread, messages, limit, options.reasoning), redact);
     else {
-      const style = colors();
+      const style = options.raw ? plainStyle : themeStyle(config.display.theme, process.stdout);
       const terminal = render ? { width: usableWidth(process.stdout), hint: '--reasoning',
-        style: answerStyle(style) } : undefined;
+        style } : undefined;
       process.stdout.write(renderHistory(thread, messages, { ...options, limit, style, redact, terminal }).join('\n') + '\n');
     }
     return 0;

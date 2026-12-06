@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import lockfile from 'proper-lockfile';
 import { KaiError, readObject } from './errors.js';
 import { isMissing, writeAtomic } from './paths.js';
+import { themes, type Theme } from './render/theme.js';
 
 export const efforts = ['low', 'medium', 'high'] as const;
 export type Effort = typeof efforts[number];
@@ -12,12 +13,13 @@ export type Config = {
   profiles: Record<string, Partial<Preferences>>;
   auth: { username: string | null };
   chat: { autopull: boolean };
-  display: { markdown: boolean };
+  display: { markdown: boolean; theme: Theme };
 };
 
 export type ConfigSection = keyof Config;
+type ConfigKeyFields = { key: string; default: string | number | boolean | null; description: string; example: string };
 type KeyType = 'model' | 'effort' | 'boolean' | 'percent-or-none' | 'string-or-none';
-export type ConfigKey = { key: string; type: KeyType; default: string | number | boolean | null; description: string; example: string };
+export type ConfigKey = ConfigKeyFields & ({ type: KeyType } | { type: 'enum'; choices: readonly string[] });
 
 export const configKeys: readonly ConfigKey[] = [
   { key: 'defaults.model', type: 'model', default: 'gpt-6-1-sol', description: 'Model for chat and ask.', example: 'gpt-6-1-sol' },
@@ -33,6 +35,8 @@ export const configKeys: readonly ConfigKey[] = [
     description: 'Download the files of each new answer in kai chat automatically.', example: 'on' },
   { key: 'display.markdown', type: 'boolean', default: true,
     description: 'Format answers in the terminal: wrap words, draw tables and style markdown. Off prints the raw text.', example: 'off' },
+  { key: 'display.theme', type: 'enum', choices: themes, default: 'default',
+    description: 'Colour theme for terminal output.', example: 'light' },
   { key: 'auth.username', type: 'string-or-none', default: null,
     description: 'Saved sign-in username. kai login --save sets it.', example: 'student@example.edu' },
 ];
@@ -62,10 +66,11 @@ export function validateEffort(value: unknown): Effort {
   throw new KaiError('USAGE', 'Effort must be low, medium or high.');
 }
 
-export const configValues: Record<KeyType, string> = {
+const keyValues: Record<KeyType, string> = {
   model: 'a nonempty string', effort: 'low, medium or high', boolean: 'on or off',
   'percent-or-none': 'a number of 0 or more, or none', 'string-or-none': 'a string or none',
 };
+export const configValues = (entry: ConfigKey) => entry.type === 'enum' ? entry.choices.join(', ') : keyValues[entry.type];
 
 function validateValue(entry: ConfigKey, key: string, value: unknown) {
   const valid = {
@@ -75,7 +80,8 @@ function validateValue(entry: ConfigKey, key: string, value: unknown) {
     'percent-or-none': value === null || typeof value === 'number' && Number.isFinite(value) && value >= 0,
     'string-or-none': value === null || typeof value === 'string',
   };
-  if (!valid[entry.type]) throw new KaiError('USAGE', key + ' must be ' + configValues[entry.type] + '.');
+  const accepted = entry.type === 'enum' ? entry.choices.some(choice => choice === value) : valid[entry.type];
+  if (!accepted) throw new KaiError('USAGE', key + ' must be ' + configValues(entry) + '.');
 }
 
 function validate(config: Config): void {

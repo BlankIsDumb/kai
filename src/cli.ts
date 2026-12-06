@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
-import { Command, CommanderError, Help, InvalidArgumentError, Option } from 'commander';
+import { Command, CommanderError, InvalidArgumentError, Option } from 'commander';
 import { Http } from './api/http.js';
 import { SessionStore } from './auth/cookies.js';
+import { createHelpProgram, loadCliTheme } from './cli-help.js';
 import { chatCommand } from './commands/chat.js';
 import { configCommand, configHelp } from './commands/config.js';
 import { manageCommand } from './commands/manage.js';
@@ -11,8 +12,9 @@ import { runReview, type ReviewOptions } from './commands/review.js';
 import { listCommand, showCommand } from './commands/threads.js';
 import { filesCommand, pullCommand } from './commands/workspace.js';
 import { failure, KaiError } from './errors.js';
-import { emptyResult, Output } from './output.js';
+import { diagnostic, emptyResult, Output } from './output.js';
 import { paths } from './paths.js';
+import { themeStyle, type Theme } from './render/theme.js';
 
 function numeric(label: string, min: number, max = Number.MAX_SAFE_INTEGER, integer = false) {
   return (input: string) => {
@@ -35,21 +37,14 @@ const interrupt = () => {
 };
 process.on('SIGINT', interrupt);
 
-const program = new Command()
+const theme: { value: Theme } = { value: 'default' };
+const program = createHelpProgram(theme)
   .name('kai')
   .version(version)
   .description('Unofficial command-line client for KMITL AI chat')
   .showHelpAfterError(false)
   .exitOverride()
-  .enablePositionalOptions()
-  .configureHelp({
-    showGlobalOptions: true,
-    subcommandTerm(command) {
-      const term = Help.prototype.subcommandTerm(command);
-      return command.options.some(option => !option.hidden) ? term : term.replace(' [options]', '');
-    },
-  })
-  .configureOutput({ writeErr: () => {} });
+  .enablePositionalOptions();
 
 const outputFlags = [
   ['--json', 'print JSON'], ['--stream-json', 'stream NDJSON events for ask'], ['--quiet', 'suppress stderr diagnostics'],
@@ -81,7 +76,7 @@ function sharedOptions(command: Command) {
   for (const key of ['maxInput', 'lockWait', 'lock', 'force'] as const) {
     if (command.getOptionValueSource(key) === 'cli') Object.assign(options, { [key]: command.getOptionValue(key) });
   }
-  return options;
+  return { ...options, theme: theme.value };
 }
 
 function requestOptions(command: Command, review = false) {
@@ -259,6 +254,7 @@ function commandBeforeParseError(flags: string[]) {
 }
 
 try {
+  theme.value = await loadCliTheme(paths().configFile);
   if (args.length === 0) program.outputHelp();
   else await program.parseAsync(process.argv);
 } catch (cause) {
@@ -267,6 +263,7 @@ try {
     const flags = args.slice(0, args.includes('--') ? args.indexOf('--') : undefined);
     const output = new Output({
       json: flags.includes('--json'), streamJson: flags.includes('--stream-json'), quiet: flags.includes('--quiet'),
+      theme: theme.value,
     });
     let error = cause instanceof CommanderError ? new KaiError('USAGE', cause.message.replace(/^error: /, ''))
       : failure(cause, run.signal);
@@ -280,7 +277,7 @@ try {
     }
     if (command === 'chat') {
       // Chat usage errors are human-readable even if the rejected flags request JSON.
-      process.stderr.write('kai: ' + error.message.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') + '\n');
+      diagnostic('kai: ' + error.message, themeStyle(theme.value, process.stderr).error);
     } else if (command === 'ask' || command === 'review') {
       const result = emptyResult(command === 'review');
       result.error = { code: error.code, message: error.message };

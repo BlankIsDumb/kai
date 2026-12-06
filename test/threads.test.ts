@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createColors } from 'picocolors';
+import { basicTestStyle } from './render-style.js';
 import { fromJSON, toJSON } from 'seroval';
 import { afterEach, expect, test, vi } from 'vitest';
 import { Discovery, getCachedEndpoints } from '../src/api/discovery.js';
@@ -11,7 +12,6 @@ import { SessionStore, SITE } from '../src/auth/cookies.js';
 import { listCommand, showCommand } from '../src/commands/threads.js';
 import { paths } from '../src/paths.js';
 import { historyJson, relativeTime, renderHistory, renderMessages } from '../src/render/history.js';
-import { answerStyle } from '../src/render/width.js';
 import { ChatReferences, newChatList, readListCache } from '../src/util/chatref.js';
 import { exactUsage } from '../src/util/history.js';
 
@@ -673,8 +673,8 @@ test.each([true, false])('show strips controls and redacts before clipping, with
   Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: tty });
   try {
     const human = await capture(() => showCommand(fileChat.id, { history: 1, reasoning: true, raw: true }, signal()));
-    const plain = tty ? human.stdout.replace(/\x1b\[(?:1|2|22)m/g, '') : human.stdout;
-    if (tty) expect(human.stdout).toContain('\x1b[1m');
+    const plain = human.stdout;
+    expect(plain).not.toContain('\x1b[');
     expect(plain).toContain('ChatTitle');
     expect(plain).toContain('Visible\ttext\n');
     expect(plain).toContain('  First second\n  third');
@@ -742,7 +742,7 @@ test('formatted history limits rendered rows and clips oversized rows before sty
   const [, assistant] = await result<Message[]>('thread-messages-tools');
   const text = 'a'.repeat(3997) + '👩‍💻' + 'tail';
   const colors = createColors(true);
-  const style = answerStyle(colors);
+  const style = basicTestStyle();
   const opts = { terminal: { width: 90, hint: '--reasoning', style } };
   const history = (body: string, full = false) =>
     renderHistory(fileChat, [{ ...assistant!, parts: [{ type: 'text', text: body }] }], { ...opts, full });

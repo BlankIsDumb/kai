@@ -7,7 +7,7 @@ import { isMissing } from '../paths.js';
 import { binaryFile, checkPullPath, portablePath, pullPath, utf8Text } from './files.js';
 import { gitBytes, gitRoot, outside, runGit } from './review.js';
 
-export type Attachment = { path: string; name: string; bytes: Uint8Array; chars: number };
+export type Attachment = { path: string; name: string; bytes: Uint8Array; chars: number; mime: string };
 export type LocalAttachment = {
   absolute: string; path: string; name: string; size: number;
   folder?: { absolute: string; source: string }; recovered?: true;
@@ -42,9 +42,16 @@ export function prepareAttachment(path: string, bytes: Uint8Array, base: string,
   const name = uploadName(path, text);
   if (pullPath(base, name)?.path !== name) throw new KaiError('USAGE', 'Unsafe attachment path: ' + name);
   const mime = mimeFor(name);
-  const chars = text ? textChars ?? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8').length
-    : mime.startsWith('image/') || mime === 'application/pdf' ? 4000 : 0;
-  return { path, name, bytes, chars };
+  const chars = text ? textChars ?? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8').length : 0;
+  return { path, name, bytes, chars, mime };
+}
+
+export function attachmentSize(prompt: string, files: readonly Attachment[]) {
+  return {
+    textChars: prompt.length + files.reduce((total, file) => total + file.chars, 0),
+    attachments: files.length,
+    binaryAttachments: files.filter(file => file.mime.startsWith('image/') || file.mime === 'application/pdf').length,
+  };
 }
 
 export function uniqueAttachments(files: { name: string }[]) {

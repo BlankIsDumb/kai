@@ -4,7 +4,8 @@ import { safeMetadata } from '../render/markdown.js';
 import { StreamRenderer } from '../render/stream.js';
 import { hasColor, themeStyle, type Theme } from '../render/theme.js';
 import { answerHeader, ellipsize, plainStyle, usableWidth } from '../render/width.js';
-import { formatUsd, type Usage } from '../util/history.js';
+import type { PotSizes, spend } from '../util/estimate.js';
+import { formatPercent, formatUsd, type Usage } from '../util/history.js';
 import type { ChatIO } from './input.js';
 
 const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
@@ -163,9 +164,14 @@ export class ChatRenderer {
     }
   };
 
-  footer(model: string, usage: Usage | null, durationSec: number) {
+  footer(model: string, usage: Usage | null, durationSec: number, charge: ReturnType<typeof spend>, pots: PotSizes) {
     const usd = usage?.usd;
-    const cost = usd == null ? 'cost unknown' : formatUsd(usd) + ' (≈' + (usd * 100).toFixed(2) + '% of today)';
+    const split = [];
+    if (charge.over === 0) {
+      if (charge.daily > 0) split.push(formatPercent(charge.daily / pots.dailyUsd * 100) + ' of today');
+      if (charge.weekly > 0) split.push(formatPercent(charge.weekly / pots.weeklyUsd * 100) + ' of the week');
+    }
+    const cost = usd == null ? 'cost unknown' : formatUsd(usd) + (split.length ? ' (≈' + split.join(' + ') + ')' : '');
     const tokens = usage?.totalTokens == null ? '' : ' · ' + usage.totalTokens + ' tok';
     this.footerGap();
     this.note('— ' + model + ' · ' + cost + tokens + ' · ' + durationSec.toFixed(1) + 's');

@@ -4,15 +4,16 @@ import lockfile from 'proper-lockfile';
 import { KaiError, readObject } from './errors.js';
 import { isMissing, writeAtomic } from './paths.js';
 import { themes, type Theme } from './render/theme.js';
+import { tuning } from './util/estimate.js';
 
 export const efforts = ['low', 'medium', 'high'] as const;
 export type Effort = typeof efforts[number];
-type Preferences = { model: string; effort: Effort; maxCost: number | null; web: boolean };
+type Preferences = { model: string; effort: Effort; maxCost: number | null; weeklyCap: number | null; web: boolean };
 export type Config = {
   defaults: Preferences;
   profiles: Record<string, Partial<Preferences>>;
   auth: { username: string | null };
-  chat: { autopull: boolean };
+  chat: { autopull: boolean; confirmCost: boolean };
   display: { markdown: boolean; theme: Theme };
 };
 
@@ -25,14 +26,20 @@ export const configKeys: readonly ConfigKey[] = [
   { key: 'defaults.model', type: 'model', default: 'gpt-6-1-sol', description: 'Model for chat and ask.', example: 'gpt-6-1-sol' },
   { key: 'defaults.effort', type: 'effort', default: 'medium', description: 'Reasoning effort: low, medium or high.', example: 'high' },
   { key: 'defaults.maxCost', type: 'percent-or-none', default: null,
-    description: 'Refuse a request whose estimate is above this % of the daily budget.', example: '20' },
+    description: "Refuse a request whose estimate is above this % of a day's allowance.", example: '20' },
+  { key: 'defaults.weeklyCap', type: 'percent-or-none', default: tuning.weeklyCap,
+    description: 'Refuse ask or review above this estimated % draw on the weekly reserve.', example: '20' },
   { key: 'defaults.web', type: 'boolean', default: false, description: 'Let the model use web search.', example: 'on' },
   { key: 'profiles.<name>.model', type: 'model', default: 'inherit', description: 'Model for this profile.', example: 'gpt-6-1-sol' },
   { key: 'profiles.<name>.effort', type: 'effort', default: 'inherit', description: 'Effort for this profile.', example: 'high' },
   { key: 'profiles.<name>.maxCost', type: 'percent-or-none', default: 'inherit', description: 'Cost cap for this profile.', example: '20' },
+  { key: 'profiles.<name>.weeklyCap', type: 'percent-or-none', default: 'inherit',
+    description: 'Weekly reserve draw cap for this profile.', example: 'none' },
   { key: 'profiles.<name>.web', type: 'boolean', default: 'inherit', description: 'Web search for this profile.', example: 'on' },
   { key: 'chat.autopull', type: 'boolean', default: false,
     description: 'Download the files of each new answer in kai chat automatically.', example: 'on' },
+  { key: 'chat.confirmCost', type: 'boolean', default: true,
+    description: 'Confirm chat messages estimated at ' + tuning.chatConfirmDayPct + "% of a day's allowance or more.", example: 'off' },
   { key: 'display.markdown', type: 'boolean', default: true,
     description: 'Format answers in the terminal: wrap words, draw tables and style markdown. Off prints the raw text.', example: 'off' },
   { key: 'display.theme', type: 'enum', choices: themes, default: 'default',

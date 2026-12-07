@@ -50,7 +50,7 @@ test('a leading --force parses and request flags stay off the other help pages',
   const home = await tmp();
   const ask = kai(home, ['--force', 'ask', '--help']);
   expect(ask.status).toBe(0);
-  expect(ask.stdout).toMatch(/--force\s+skip the cost and quota guards/);
+  expect(ask.stdout).toMatch(/--force\s+override the estimated-cost and quota guards/);
   for (const command of [[], ['list'], ['show']]) {
     const help = kai(home, [...command, '--help']);
     expect(help.status).toBe(0);

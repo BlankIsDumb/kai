@@ -1,4 +1,11 @@
 import { KaiError, readObject } from '../errors.js';
+import { chatRefusal } from './refusal.js';
+
+export class EarlyChatError extends KaiError {
+  constructor(siteText: string) {
+    super('API_ERROR', 'The site failed before the model started answering (it said: "' + siteText + '").');
+  }
+}
 
 export type ToolCall = { toolCallId: string; name: string; input: unknown; output?: unknown };
 export type ChatEvent =
@@ -17,6 +24,7 @@ export class ChatStream {
   modelUsed: string | null = null;
   finishReason: string | null = null;
   accepted = false;
+  started = false;
   private readonly texts = new Map<string, string>();
   private readonly tools = new Map<string, ToolCall>();
   private readonly emitted = new Set<string>();
@@ -48,6 +56,8 @@ export class ChatStream {
       throw new KaiError('NETWORK', 'The stream contained an invalid event.');
     }
     if (!e) return false;
+    if (e.type === 'start-step' || (typeof e.type === 'string' &&
+        /^(?:text|reasoning|tool-input|tool-output)-/.test(e.type))) this.started = true;
     switch (e.type) {
       case 'start':
         this.accepted = true;
@@ -110,8 +120,14 @@ export class ChatStream {
         break;
       case 'error': {
         const errorText = typeof e.errorText === 'string' ? e.errorText : 'The chat stream reported an error.';
-        const code = /\b(?:quotas?|limits?|rate[-_ ]limit(?:ed|s)?)\b/i.test(errorText) ? 'QUOTA' : 'API_ERROR';
-        throw new KaiError(code, 'The site reported an error: ' + this.redact(errorText));
+        const safe = this.redact(errorText);
+        const message = 'The site reported an error: ' + safe;
+        const refusal = chatRefusal(e.code, message);
+        if (refusal) throw refusal;
+        if (/\bquotas?\b|\brate[-_ ]?limit(?:ed|s)?\b/i.test(errorText)) throw new KaiError('QUOTA', message);
+        if (/^Economy Mode is on, so this model/i.test(errorText)) throw chatRefusal('lite_mode:chat', message);
+        if (!this.started) throw new EarlyChatError(safe);
+        throw new KaiError('API_ERROR', message);
       }
     }
     return false;

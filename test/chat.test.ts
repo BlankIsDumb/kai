@@ -20,7 +20,8 @@ import { paths } from '../src/paths.js';
 import { renderHistory } from '../src/render/history.js';
 import { StreamRenderer } from '../src/render/stream.js';
 import { readListCache } from '../src/util/chatref.js';
-import { readHistory } from '../src/util/history.js';
+import { spend } from '../src/util/estimate.js';
+import { exactUsage, readHistory } from '../src/util/history.js';
 import { takeLock } from '../src/util/lock.js';
 import { runGit } from '../src/util/review.js';
 
@@ -478,7 +479,7 @@ test('the startup width fallback keeps the raw prompt for the whole session', as
 test('new chat adopts the stream thread, announces its title once, and uses exact usage in the footer and cost', async () => {
   const api = await setup();
   const tty = await api.open();
-  expect(tty.log.stdout.startsWith('kai chat · gpt-6-1-sol · effort medium · web off · today 16.8% left\n')).toBe(true);
+  expect(tty.log.stdout.startsWith('kai chat · gpt-6-1-sol · effort medium · web off · today 16.8% left · week 100% left\n')).toBe(true);
   expect(tty.log.stdout).not.toContain(api.thread.title);
   await tty.send('first');
   await tty.send('second');
@@ -492,7 +493,7 @@ test('new chat adopts the stream thread, announces its title once, and uses exac
   const before = api.quotaCalls;
   await tty.send('/cost');
   expect(api.quotaCalls).toBe(before + 1);
-  expect(tty.log.stdout).toContain('This session: 2 messages · $0.0043 (≈0.43% of today) · today 16.8% left (was 16.8%)');
+  expect(tty.log.stdout).toContain('This session: 2 messages · $0.0043 (≈0.43% of a day) · today 16.8% left (was 16.8%) · week 100% left (was 100%)');
   await tty.quit();
   expect(tty.log.stderr).toContain('Session: 2 messages · $0.0043 · continue with: kai chat --select ' + threadId);
 });
@@ -538,7 +539,7 @@ test('select renders show history, maps the last model and feeds assistant token
   const history = renderHistory(api.thread, api.messages, { limit: 1, full: true }).join('\n');
   expect(tty.log.stdout).toContain(history + '\n\nkai chat · gemini-3.1-flash-lite');
   await tty.send('test');
-  expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ chars: 4 + 4 * (7995 + 90) }));
+  expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ pre: expect.objectContaining({ textChars: 4, contextTokens: 8085, priorPromptTokens: 7995 }) }));
   expect(api.chats[0]).toMatchObject({ id: threadId, model: 'gemini-3.1-flash-lite' });
   await tty.quit();
 });
@@ -567,7 +568,7 @@ test('chat --select shows a compacted chat ending in a system message and resume
   expect(tty.log.stdout).toContain('Recent answer\n(site message)\n');
   expect(tty.log.stdout).not.toMatch(/Earlier prompt|Summary placeholder|Trailing system placeholder/);
   await tty.send('test');
-  expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ chars: 4 + 4 * (4000 + 20) }));
+  expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ pre: expect.objectContaining({ textChars: 4, contextTokens: 4020, priorPromptTokens: 4000 }) }));
   await tty.quit();
 });
 
@@ -613,7 +614,7 @@ test('chat records one matched turn and redacts saved assistant IDs', async () =
   const [row] = await readHistory(api.storage.history);
   expect(row?.sends).toBe(1);
   expect(row?.turns).toEqual([{
-    matched: true, messageId: 'answer-[redacted]', modelId: 'model-[redacted]', usdMicros: 2134,
+    chars: 4, matched: true, messageId: 'answer-[redacted]', modelId: 'model-[redacted]', usdMicros: 2134,
     promptTokens: 7995, completionTokens: 90, reasoningTokens: 0, noCacheTokens: 99, cacheReadTokens: 7896,
     secondsSincePreviousAnswer: null,
   }]);
@@ -773,27 +774,35 @@ test('slash settings stay local, list commands cache a generation, /select resol
 
 test('a budget rejection reports the error and a smaller next message works', async () => {
   const api = await setup();
-  api.estimates['gpt-6-1-sol'].weeklyPercentPer100kTokens = 10_000;
+  await trainChatPrice(api.storage.history, 2, 0);
   const tty = await api.open({ maxCost: 1 });
-  await tty.send('blocked');
-  expect(tty.log.stderr).toContain('kai: Estimated daily cost 5.25% exceeds the 1% limit.');
+  await tty.send('x'.repeat(16_000));
+  expect(tty.log.stderr).toContain('kai: Estimated cost 1.3% of a day exceeds the 1.0% limit.');
   expect(api.chats).toHaveLength(0);
   await tty.send('x');
   expect(api.chats).toHaveLength(1);
-  expect(await readHistory(api.storage.history)).toHaveLength(1);
+  expect(await readHistory(api.storage.history)).toHaveLength(4);
   await tty.quit();
 });
 
+async function trainChatPrice(history: string, dollarsPerMillion: number, output: number) {
+  const row = { cmd: 'chat', model: 'gpt-6-1-sol', sends: 1, turns: [{
+    matched: true, promptTokens: 100, noCacheTokens: 100, cacheReadTokens: 0,
+    completionTokens: output, usdMicros: (100 + 5 * output) * dollarsPerMillion,
+  }] };
+  await writeFile(history, (JSON.stringify(row) + '\n').repeat(3));
+}
+
 test('confirmation is per message, with no send or history on no and force skipping the question', async () => {
   const api = await setup();
-  api.estimates['gpt-6-1-sol'].weeklyPercentPer100kTokens = 100_000;
+  await trainChatPrice(api.storage.history, 10, 1000);
   const tty = await api.open();
-  const question = "This message is estimated at ≈7.5% of today's budget (chat context ≈0k tokens). Send? [y/N] ";
+  const question = 'This message is estimated at ≈$0.0750 (7.5% of a day, up to $0.1788) (chat context ≈0k tokens). Send? [y/N] ';
   await tty.send('x', question);
   await tty.send('n');
   expect(tty.log.stdout).toContain('Not sent.');
   expect(api.chats).toHaveLength(0);
-  expect(await readHistory(api.storage.history)).toEqual([]);
+  expect(await readHistory(api.storage.history)).toHaveLength(3);
   await tty.send('x', question);
   await tty.send('YES');
   expect(api.chats).toHaveLength(1);
@@ -803,6 +812,56 @@ test('confirmation is per message, with no send or history on no and force skipp
   expect(api.chats).toHaveLength(2);
   expect(forced.log.stdout).not.toContain('Send? [y/N]');
   await forced.quit();
+});
+
+test.each([false, true])('chat.confirmCost controls the daily-only question (on: %s)', async confirm => {
+  const api = await setup();
+  Object.assign(api.quota.daily, { usedPercent: 0, remainingPercent: 100, status: 'available' });
+  Object.assign(api.quota.weekly, { usedPercent: 0, remainingPercent: 100, status: 'available' });
+  Object.assign(api.quota.combined, { usedPercent: 0, remainingPercent: 100, status: 'available' });
+  await trainChatPrice(api.storage.history, 10, 1000);
+  if (!confirm) await writeFile(api.storage.configFile, '{"chat":{"confirmCost":false}}');
+  const tty = await api.open();
+  if (confirm) {
+    await tty.send('x', 'This message is estimated at ≈$0.0750 (7.5% of a day, up to $0.1788) (chat context ≈0k tokens). Send? [y/N] ');
+    expect(api.chats).toHaveLength(0);
+    await tty.send('yes');
+  } else {
+    await tty.send('x');
+    expect(tty.log.all).not.toContain('Send? [y/N]');
+  }
+  expect(api.chats).toHaveLength(1);
+  expect(tty.log.stderr).not.toContain('weekly reserve');
+  await tty.quit();
+});
+
+test.each([
+  [false, 'The sign-in changed while this message was being prepared. Send the message again.'],
+  [true, 'The sign-in changed after upload. Send the message again.'],
+] as const)('chat explains a sign-in change before sending (attached: %s)', async (attached, message) => {
+  const api = await setup();
+  const tty = await api.open({ force: true });
+  if (attached) {
+    await writeFile(join(api.storage.data, 'synthetic.txt'), 'Synthetic attachment');
+    await tty.send('/attach synthetic.txt');
+  }
+  const signedInAgain = vi.fn(async () => {
+    const session = JSON.parse(await readFile(api.storage.session, 'utf8'));
+    await writeFile(api.storage.session, JSON.stringify({ ...session, epoch: 'replacement-sign-in' }));
+  });
+  api.options.events = chatSse({ type: 'finish', finishReason: 'stop' }, '[DONE]');
+  api.options.hook = async url => {
+    if (!attached && url.pathname === '/_serverFn/' + fns.quota) await signedInAgain();
+    if (attached && url.pathname === '/api/files/upload') {
+      await signedInAgain();
+      return Response.json({ key: 'synthetic-upload' });
+    }
+  };
+  await tty.send('test message');
+  expect(signedInAgain).toHaveBeenCalledOnce();
+  expect(api.chats).toHaveLength(0);
+  expect(tty.log.stderr).toContain('kai: ' + message + '\n');
+  await tty.quit();
 });
 
 test('request lock covers the send only and the wait notice appears once when a turn is cancelled', async () => {
@@ -1039,7 +1098,7 @@ test.each(['/cost', '/exit'])('%s retries a stopped answer once its exact charge
   expect((await readHistory(api.storage.history))[0]).toMatchObject({ usage: null, errorCode: 'INTERRUPTED' });
   if (command === '/cost') {
     await tty.send(command);
-    expect(tty.log.stdout).toContain('This session: 1 message · $0.0001 (≈0.01% of today) · today 16.8% left (was 16.8%)\n');
+    expect(tty.log.stdout).toContain('This session: 1 message · $0.0001 (≈0.01% of a day) · today 16.8% left (was 16.8%) · week 100% left (was 100%)\n');
   }
   await tty.quit();
   expect(tty.log.stderr).toContain('Session: 1 message · $0.0001 · continue with: kai chat --select ' + threadId);
@@ -1057,7 +1116,7 @@ test('a stopped answer stays unknown when retries only find an unrelated assista
   const tty = await api.open();
   await stopAnswer(tty);
   await tty.send('/cost');
-  expect(tty.log.stdout).toContain('This session: 1 message · $0.0000 (≈0.00% of today) · today 16.8% left (was 16.8%) · 1 without exact cost\n');
+  expect(tty.log.stdout).toContain('This session: 1 message · $0.0000 (≈0% of a day) · today 16.8% left (was 16.8%) · week 100% left (was 100%) · 1 without exact cost\n');
   await tty.quit();
   expect(tty.log.stderr).toContain('Session: 1 message · $0.0000 · 1 without exact cost');
   expect(messageReads).toBe(3);
@@ -1286,14 +1345,176 @@ test.each([false, true])('a failed stream prints a footer only when usage was fo
     '\n\ndata: {"type":"error","errorText":"Synthetic stream failure."}\n\n';
   const tty = await api.open();
   await tty.send('first');
-  const error = 'kai: The site reported an error: Synthetic stream failure.\n';
+  const error = 'kai: The site failed before the model started answering (it said: "Synthetic stream failure.").\n';
   expect(tty.log.stderr).toContain(error);
-  if (exact) expect(tty.log.stderr).toMatch(/— .*\$0\.0021[^\n]*\n\nkai: The site reported an error: Synthetic stream failure\./);
+  if (exact) expect(tty.log.stderr).toMatch(/— .*\$0\.0021[^\n]*\n\nkai: The site failed before the model started answering/);
   else expect(tty.log.stderr).toBe(error);
   expect((await readHistory(api.storage.history))[0]).toMatchObject({
     ok: false, errorCode: 'API_ERROR', threadId, usage: exact ? { usdMicros: 2134 } : null,
   });
   await tty.quit();
+});
+
+const demoChatId = 'synthetic-image-thread';
+const demoChat = { id: demoChatId, title: 'Imaginary image chat', createdAt: 1, updatedAt: 2, isLive: false };
+const chatSse = (...values: unknown[]) => values.map(value => 'data: ' +
+  (value === '[DONE]' ? value : JSON.stringify(value)) + '\n\n').join('');
+const demoFailure = { type: 'error', errorText: 'Synthetic answer failure' };
+const imageMessage: Message = { id: 'image-user', messageId: 'image-message', role: 'user', createdAt: 1,
+  parts: [{ type: 'file', mimeType: 'image/png' }] };
+
+test.each(['saved image', 'successful read without image', 'no successful read', 'no stream ID'] as const)(
+  'chat remembers image status only for its current chat (%s)', async scenario => {
+    const api = await setup();
+    const hasId = scenario !== 'no stream ID';
+    api.options.events = chatSse(...(hasId ? [{ type: 'data-threadid', data: demoChatId }] : []), demoFailure);
+    api.options.hook = url => {
+      if (url.pathname === '/api/files/upload') return Response.json({ key: 'synthetic-image-upload' });
+      if (url.pathname === '/_serverFn/' + fns.thread) return serverFn(demoChat);
+      if (url.pathname === '/_serverFn/' + fns.messages) {
+        if (scenario === 'no successful read') throw new Error('Synthetic history unavailable');
+        return serverFn(scenario === 'saved image' ? [imageMessage] : [
+          { ...imageMessage, parts: [{ type: 'file', mimeType: 'application/pdf' }] },
+          { ...imageMessage, id: 'assistant-image', messageId: 'assistant-image', role: 'assistant' },
+        ]);
+      }
+    };
+    await writeFile(join(api.storage.data, 'fixture.png'), Buffer.from([0, 1]));
+    const tty = await api.open();
+    await tty.send('/attach fixture.png');
+    await tty.send('describe it');
+    expect(tty.log.stderr).toContain(hasId ? 'The image may already be in this chat' :
+      'This message had an image attached. Some models on the site fail on images. Try another model.');
+    const before = tty.log.stderr.length;
+    await tty.send('try again');
+    const next = tty.log.stderr.slice(before);
+    if (scenario === 'saved image') expect(next).toContain('This chat has an image in it.');
+    else if (scenario === 'no successful read') expect(next).toContain('An image was sent to this chat earlier and may still be in it.');
+    else expect(next).not.toContain('image');
+    expect(api.chats[1]?.message.parts).toEqual([{ type: 'text', text: 'try again' }]);
+    if (scenario === 'saved image') {
+      await tty.send('/new');
+      api.options.events = chatSse(demoFailure);
+      const afterNew = tty.log.stderr.length;
+      await tty.send('fresh question');
+      expect(tty.log.stderr.slice(afterNew)).not.toContain('image');
+      await tty.send('/select ' + demoChatId);
+      const afterSelect = tty.log.stderr.length;
+      await tty.send('resume');
+      expect(tty.log.stderr.slice(afterSelect)).toContain('This chat has an image in it.');
+    }
+    await tty.quit();
+  });
+
+test('the newest assistant with missing usage makes loaded context unknown even if an older answer has usage', async () => {
+  const api = await setup();
+  api.options.events = chatSse(demoFailure);
+  const older: Message = { id: 'older-assistant', messageId: 'older-assistant', role: 'assistant',
+    createdAt: 1, parts: [], metadata: { promptTokens: 500, completionTokens: 10 } };
+  const newest: Message = { ...older, id: 'newer-assistant', messageId: 'newer-assistant', createdAt: 2, parts: [], metadata: null };
+  api.options.hook = url => {
+    if (url.pathname === '/_serverFn/' + fns.thread) return serverFn(demoChat);
+    if (url.pathname === '/_serverFn/' + fns.messages) return serverFn([older, newest]);
+  };
+  const tty = await api.open({ select: demoChatId });
+  await tty.send('continue');
+  expect(tty.log.stderr).toContain("The size of this chat isn't known");
+  expect((await readHistory(api.storage.history))[0]).toMatchObject({
+    pre: { newChat: false, contextTokens: null, priorPromptTokens: null, sameModel: false },
+  });
+  await tty.quit();
+});
+
+test('switching model away and back retains cache eligibility, but web changes and failed answers clear it', async () => {
+  const api = await setup();
+  let failed = false;
+  const answerId = () => 'synthetic-answer-' + api.chats.length;
+  api.options.hook = url => {
+    if (url.pathname === '/api/chat') return stream(chatSse({ type: 'start', messageId: answerId() },
+      { type: 'data-threadid', data: demoChatId },
+      ...(failed ? [demoFailure] : [{ type: 'finish', finishReason: 'stop' }, '[DONE]'])));
+    if (url.pathname === '/_serverFn/' + fns.thread) return serverFn(demoChat);
+    if (url.pathname === '/_serverFn/' + fns.messages) return serverFn([{
+      id: answerId(), messageId: answerId(), createdAt: api.chats.length, role: 'assistant', parts: [],
+      metadata: { modelId: 'provider/gpt.6.1.sol', promptTokens: 5000, completionTokens: 30, usdMicros: 10_000 },
+    }]);
+  };
+  const tty = await api.open({ force: true });
+  await tty.send('first');
+  await tty.send('/model gpt-6-luna');
+  await tty.send('/model gpt-6-1-sol');
+  await tty.send('second');
+  await tty.send('/web on');
+  failed = true;
+  await tty.send('failed with paid usage');
+  await tty.send('after failure');
+  const rows = await readHistory(api.storage.history);
+  expect(rows[1]).toMatchObject({ pre: { sameModel: true, contextTokens: 5030, priorPromptTokens: 5000,
+    secondsSinceLastAnswer: expect.any(Number) } });
+  expect(rows[2]).toMatchObject({ pre: { sameModel: true, secondsSinceLastAnswer: null }, errorCode: 'API_ERROR',
+    usage: { usdMicros: 10_000 } });
+  expect(rows[3]).toMatchObject({ pre: { contextTokens: 5030, priorPromptTokens: null, secondsSinceLastAnswer: null,
+    sameModel: false } });
+  await tty.send('/cost');
+  expect(tty.log.stdout).toContain('4 messages · $0.0400');
+  await tty.quit();
+});
+
+test.each([
+  [0, 100, 0, 'The site reports no quota left.'],
+  [0, 1, 90, 'That is more than the $0.0500 left in both pots.'],
+  [0, 100, 90, 'It would use about 5.0% of the weekly reserve.'],
+] as const)('chat.confirmCost off still asks at %s daily, %s weekly, %s total', async (daily, weekly, total, reason) => {
+  const api = await setup();
+  const bucket = (remainingPercent: number, resetAt: number) => ({
+    usedPercent: 100 - remainingPercent, remainingPercent, resetAt, status: 'available',
+  });
+  Object.assign(api.quota, { daily: bucket(daily, 1000), weekly: bucket(weekly, 2000), combined: bucket(total, 1000) });
+  await trainChatPrice(api.storage.history, 100, 0);
+  await writeFile(api.storage.configFile, '{"chat":{"confirmCost":false}}');
+  const tty = await api.open();
+  expect(tty.log.stdout).toContain('· 0% · week ' + weekly + '%');
+  await tty.send('go', 'Send? [y/N] ');
+  expect(tty.log.all).toContain(reason);
+  await tty.send('n');
+  expect(tty.log.stdout).toContain('Not sent.');
+  expect(api.chats).toHaveLength(0);
+  expect(tty.log.stderr).not.toMatch(/it may refuse this|this will use/);
+  await tty.quit();
+});
+
+test('maxCost refuses before the weekly question and force sends with the applicable warning', async () => {
+  const api = await setup();
+  Object.assign(api.quota.daily, { usedPercent: 100, remainingPercent: 0, status: 'exhausted' });
+  Object.assign(api.quota.weekly, { usedPercent: 99, remainingPercent: 1, status: 'low' });
+  Object.assign(api.quota.combined, { usedPercent: 95, remainingPercent: 5, status: 'available' });
+  await trainChatPrice(api.storage.history, 100, 0);
+  const tty = await api.open({ maxCost: 0 });
+  await tty.send('refuse');
+  expect(tty.log.stderr).toContain('exceeds the 0% limit');
+  expect(tty.log.all).not.toContain('Send? [y/N]');
+  expect(api.chats).toHaveLength(0);
+  await tty.quit();
+  const forced = await api.open({ maxCost: 0, force: true });
+  await forced.send('send');
+  expect(forced.log.all).not.toContain('Send? [y/N]');
+  expect(forced.log.stderr).toContain('It would use all that is left of today');
+  expect(api.chats).toHaveLength(1);
+  await forced.quit();
+});
+
+test.each([
+  [.8, 2, .032, '$0.0320 (≈1.6% of today)'],
+  [0, 2, .005, '$0.0050 (≈0.10% of the week)'],
+  [.8, 2, 1.4, '$1.4000 (≈40.0% of today + 12.0% of the week)'],
+  [.1, .05, .4, '$0.4000 ·'],
+] as const)('chat footer allocates a real charge with %s USD today and %s USD weekly', (daily, weekly, usd, expected) => {
+  const tty = terminal('› ');
+  const renderer = new ChatRenderer(tty.io, text => text, false, false);
+  const usage = exactUsage([{ id: 'demo-answer', messageId: 'demo-answer', role: 'assistant', parts: [], createdAt: 1,
+    metadata: { usdMicros: usd * 1e6 } }], ['demo-answer'], 0);
+  renderer.footer('demo-model', usage, 1, spend(daily, weekly, usd), { dailyUsd: 2, weeklyUsd: 5, totalUsd: 7 });
+  expect(tty.log.stderr).toContain(expected);
 });
 
 test('discovery retries an endpoint refresh after a rejected promise', async () => {
@@ -1416,7 +1637,7 @@ test('stages, lists, completes, detaches, and uploads local mentions with their 
     { type: 'file', filename: 'src/Foo.cs.txt', mimeType: 'text/plain', data: 'fixture-key-2' },
     { type: 'text', text: prompt },
   ]);
-  expect(checked.mock.lastCall?.[0].chars).toBe(prompt.length + 4 + 14);
+  expect(checked.mock.lastCall?.[0].pre.textChars).toBe(prompt.length + 4 + 14);
   await tty.send('see @"some notes.txt"');
   expect(api.chats[1]?.message.parts).toMatchObject([
     { type: 'file', filename: 'some notes.txt' }, { type: 'text', text: 'see ' + '\u0060some notes.txt\u0060' },

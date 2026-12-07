@@ -9,7 +9,9 @@ import { renderHistory } from '../render/history.js';
 import { quotaLines } from '../render/quota.js';
 import { abortable } from '../util/abortable.js';
 import { newChatList, parseChatRef, readListSnapshot } from '../util/chatref.js';
-import { formatUsd } from '../util/history.js';
+import { historyHasImage, newestAssistant, unknownContext } from '../util/conversation.js';
+import { modelAliases } from '../util/estimate.js';
+import { formatPercent, formatUsd } from '../util/history.js';
 import { emptyAnswer, lastWrittenFiles, namedVersions, savedLine, saveWorkspace, titleForPull, workspaceLines } from '../util/workspace.js';
 import { completeAttachment, detachPaths, pathArgs, stagePaths } from './attachments.js';
 import { resolvePendingUsage, type ChatServices, type ChatState } from './turn.js';
@@ -21,7 +23,7 @@ const descriptions = {
   reasoning: "Show or hide the model's thinking.",
   web: 'Toggle web search or set it on or off.',
   quota: 'Refresh and show quota and Economy Mode.',
-  cost: 'Show session costs and refresh the remaining budget.',
+  cost: 'Show session costs and refresh both quota pots.',
   history: 'Show the last 10 messages, or specify a count.',
   attach: 'Stage local files or folders for the next message.',
   detach: 'Remove staged attachments.',
@@ -42,7 +44,7 @@ const details: Record<keyof typeof descriptions, [string, string]> = {
   reasoning: ['/reasoning [on|off] shows or sets whether to display model thinking for this session.', 'Example: /reasoning on'],
   web: ['/web [on|off] toggles web search without an argument or sets it explicitly.', 'Example: /web off'],
   quota: ['/quota refreshes the quota bars and Economy Mode. It takes no arguments.', 'Example: /quota'],
-  cost: ['/cost shows this session’s spending and refreshes the daily budget. It takes no arguments.', 'Example: /cost'],
+  cost: ['/cost shows this session’s spending and refreshes both quota pots. It takes no arguments.', 'Example: /cost'],
   history: ['/history [n] shows the last n messages (1–500, default 10).', 'Example: /history 25'],
   attach: ['/attach [paths…] stages files or tracked folders. With no paths it lists staged files and sizes.', 'Example: /attach "project notes.md" src'],
   detach: ['/detach <path> | --all removes a staged path (including its folder expansion) or clears the list.', 'Example: /detach --all'],
@@ -109,23 +111,10 @@ export function matchModel(text: string, estimates: Estimates, redact: (text: st
 }
 
 export function mapHistoryModel(model: string, estimates: Estimates) {
-  const unprefixed = model.slice(model.lastIndexOf('/') + 1);
-  return [model, unprefixed, unprefixed.replaceAll('.', '-')].find(id => Object.hasOwn(estimates, id));
+  return modelAliases(model).find(id => Object.hasOwn(estimates, id));
 }
 
-export function newestAssistant(messages: Message[]) {
-  let metadata: Message['metadata'];
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i]!;
-    if (message.role !== 'assistant') continue;
-    metadata = message.metadata;
-    break;
-  }
-  return {
-    model: metadata?.modelId ?? null,
-    contextTokens: (metadata?.promptTokens ?? 0) + (metadata?.completionTokens ?? 0),
-  };
-}
+export { newestAssistant } from '../util/conversation.js';
 
 export function showHistory(
   thread: Parameters<typeof renderHistory>[0], messages: Message[], render: ChatServices['render'],
@@ -281,17 +270,21 @@ export async function dispatchSlash(
       if (arg !== undefined) state.reasoning = arg === 'on';
       say('Reasoning: ' + (state.reasoning ? 'on' : 'off'));
       return;
-    case 'web':
+    case 'web': {
       if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/web [on|off]');
-      state.web = arg === undefined ? !state.web : arg === 'on';
+      const enabled = arg === undefined ? !state.web : arg === 'on';
+      if (state.web !== enabled) state.lastAnswerAt = null;
+      state.web = enabled;
       say('Web search: ' + (state.web ? 'on' : 'off'));
       return;
+    }
     case 'quota': {
       noArgs();
       await wait(auth.ensure(signal));
       const [quota, economy] = await wait(allSettledOrThrow([data.quota(true, signal), data.economy(signal)] as const));
       state.economy = economy;
       state.dailyRemaining = quota.daily.remainingPercent;
+      state.weeklyRemaining = quota.weekly.remainingPercent;
       for (const row of quotaLines(quota, economy)) say(row);
       return;
     }
@@ -299,10 +292,13 @@ export async function dispatchSlash(
       noArgs();
       await wait(resolvePendingUsage(state, threads, signal));
       await wait(auth.ensure(signal));
-      state.dailyRemaining = (await wait(data.quota(true, signal))).daily.remainingPercent;
-      say('This session: ' + sessionTotals(state) + ' (≈' + (state.usdMicros / 10_000).toFixed(2) +
-        '% of today) · today ' + state.dailyRemaining.toFixed(1) + '% left (was ' + state.dailyAtStart.toFixed(1) +
-        '%)' + withoutCost(state));
+      const quota = await wait(data.quota(true, signal));
+      state.dailyRemaining = quota.daily.remainingPercent;
+      state.weeklyRemaining = quota.weekly.remainingPercent;
+      say('This session: ' + sessionTotals(state) + ' (≈' + formatPercent(state.usdMicros / 1e6 / state.pots.dailyUsd * 100) +
+        ' of a day) · today ' + formatPercent(state.dailyRemaining) + ' left (was ' + formatPercent(state.dailyAtStart) +
+        ') · week ' + formatPercent(state.weeklyRemaining) + ' left (was ' + formatPercent(state.weeklyAtStart) +
+        ')' + withoutCost(state));
       return;
     }
     case 'history': {
@@ -331,9 +327,10 @@ export async function dispatchSlash(
       state.threadId = thread.id;
       state.title = thread.title;
       state.lastWritten = null;
-      state.contextTokens = last.contextTokens;
-      if (last.model) {
-        const model = mapHistoryModel(last.model, state.estimates) ?? last.model;
+      const { model: lastModelUsed, ...context } = last;
+      Object.assign(state, context, { imageStatus: historyHasImage(messages) ? 'yes' : 'no' });
+      if (lastModelUsed) {
+        const model = mapHistoryModel(lastModelUsed, state.estimates) ?? lastModelUsed;
         if (model !== state.model) render.note('(this chat last used ' + model + '; still using ' +
           state.model + ', /model to switch)');
       }
@@ -344,7 +341,7 @@ export async function dispatchSlash(
       state.threadId = null;
       state.title = '';
       state.lastWritten = null;
-      state.contextTokens = 0;
+      Object.assign(state, unknownContext, { imageStatus: 'no' });
       say('New chat.');
       return;
     case 'exit': case 'quit':

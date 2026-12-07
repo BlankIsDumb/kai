@@ -15,9 +15,10 @@ import { runReview, type ReviewOptions } from '../src/commands/review.js';
 import { KaiError } from '../src/errors.js';
 import { emptyResult, Output } from '../src/output.js';
 import * as localPaths from '../src/paths.js';
+import { tuning } from '../src/util/estimate.js';
 import { inlineFiles, portablePath } from '../src/util/files.js';
 import { takeLock } from '../src/util/lock.js';
-import { runGit } from '../src/util/review.js';
+import { assembleReview, inlineReview, runGit } from '../src/util/review.js';
 
 vi.mock('node:timers/promises', async importOriginal => ({
   ...await importOriginal<typeof import('node:timers/promises')>(),
@@ -174,6 +175,30 @@ const sse = (...events: unknown[]) => events.map(value =>
   'data: ' + (value === '[DONE]' ? value : JSON.stringify(value)) + '\n\n').join('');
 
 const savedMessages = (messages: Message[]) => Response.json(toJSON({ result: messages }).t);
+
+function quotaAt(daily: number, weekly: number, combined: number) {
+  const bucket = (remainingPercent: number, resetAt: number) =>
+    ({ usedPercent: 100 - remainingPercent, remainingPercent, resetAt, status: 'available' });
+  return { daily: bucket(daily, 1000), weekly: bucket(weekly, 2000), combined: bucket(combined, 1000) };
+}
+
+async function budgetFixture(api: Awaited<ReturnType<typeof setup>>, quota: ReturnType<typeof quotaAt>) {
+  const model = 'model-a';
+  const row = { cmd: 'ask', model, sends: 1, turns: [{ modelId: null, matched: false,
+    promptTokens: 100, completionTokens: 0, noCacheTokens: 100, cacheReadTokens: 0, usdMicros: 20_000 }] };
+  await writeFile(api.storage.history, (JSON.stringify(row) + '\n').repeat(3));
+  const transport = api.fetcher.getMockImplementation()!;
+  api.fetcher.mockImplementation(async (input, init) => {
+    switch (new URL(String(input)).pathname) {
+      case '/_serverFn/' + 'a'.repeat(64): return Response.json(toJSON({ result: quota }).t);
+      case '/_serverFn/' + 'b'.repeat(64):
+        return Response.json(toJSON({ result: { estimates: { [model]: { weeklyPercent: 0, weeklyPercentPer100kTokens: 0 } } } }).t);
+      default: return transport(input, init);
+    }
+  });
+  return model;
+}
+
 const unmatchedTurn = {
   matched: false, messageId: null, modelId: null, usdMicros: null, promptTokens: null, completionTokens: null,
   reasoningTokens: null, noCacheTokens: null, cacheReadTokens: null, secondsSincePreviousAnswer: null,
@@ -274,6 +299,15 @@ test('returns structured budget and Economy Mode failures without sending chat',
   const budget = await capture(() => runRequest(shared, { ...ask, allowSwap: true, maxCost: 0 }, ['input'], signal()));
   expect(budget.exit).toBe(3);
   expect(budget.events).toEqual([expect.objectContaining({ ok: false, error: expect.objectContaining({ code: 'BUDGET' }) })]);
+  expect(blocked.events[0].estimate).toEqual({
+    dailyPct: null, combinedPct: null, weeklyDrawPct: null, basis: null,
+    usd: { low: null, likely: null, high: null }, tokens: { fresh: null, cached: null, output: null },
+  });
+  expect(budget.events[0].estimate).toEqual({
+    dailyPct: expect.any(Number), combinedPct: expect.any(Number), weeklyDrawPct: expect.any(Number), basis: expect.any(String),
+    usd: { low: expect.any(Number), likely: expect.any(Number), high: expect.any(Number) },
+    tokens: { fresh: expect.any(Number), cached: 0, output: expect.any(Number) },
+  });
   expect(chats).toHaveLength(0);
 });
 
@@ -315,7 +349,7 @@ test.each([true, false])('resolves ask before the lock and reports exact usage a
     runRequest({ ...shared, json, quiet: false }, { ...ask, thread: '1' }, ['input'], signal()), json);
   expect(response.exit).toBe(0);
   if (json) expect(response.events[0]).toMatchObject({ ok: true, usage: { usdMicros: 2134 } });
-  else expect(response.stderr.join('')).toContain('$0.0021 · 1.2% day / 0.2% week');
+  else expect(response.stderr.join('')).toContain('$0.0021 · 1.2% of today');
   expect(checks).toEqual([fixtureThread]);
   expect(chats).toEqual([expect.objectContaining({ id: fixtureThread })]);
   expect(JSON.parse(await readFile(storage.history, 'utf8'))).toMatchObject({
@@ -385,7 +419,7 @@ test('ask records the stream-matched turn with cache fields and redacts the mode
   const jsonl = await readFile(storage.history, 'utf8');
   expect(JSON.parse(jsonl)).toMatchObject({ model: 'selected-model-[redacted]', sends: 1 });
   expect(JSON.parse(jsonl).turns).toEqual([{
-    matched: true, messageId: 'answer-[redacted]', modelId: 'model-[redacted]', usdMicros: 2100,
+    chars: 5, matched: true, messageId: 'answer-[redacted]', modelId: 'model-[redacted]', usdMicros: 2100,
     promptTokens: 9900, completionTokens: 100, reasoningTokens: 25, noCacheTokens: 100, cacheReadTokens: 9800,
     secondsSincePreviousAnswer: null,
   }]);
@@ -524,20 +558,80 @@ test('a bare ask in an interactive terminal fails fast with USAGE instead of wai
   }
 });
 
-test('budget guard: "low" is a warning, used-up or blocked buckets stop, and estimates above the remainder stop', () => {
+test('budget guard uses both pots, distinguishes unknown statuses, and puts the user cap first', () => {
   const bucket = (status: string, remainingPercent: number) =>
-    ({ usedPercent: 100 - remainingPercent, remainingPercent, resetAt: 1795485600000, status });
-  const quota = (daily: ReturnType<typeof bucket>, combined = bucket('available', 80)) =>
-    ({ daily, weekly: bucket('available', 100), combined });
-  // Live 2026-11-23: daily status turned "low" at 10.5% remaining. That must not block a 1% request.
-  expect(() => budgetGuard(quota(bucket('low', 10.5)), { dailyPct: 1 }, null)).not.toThrow();
-  expect(() => budgetGuard(quota(bucket('low', 10.5)), { dailyPct: 12 }, null)).toThrow(/exceeds the 10\.5% remaining/);
-  expect(() => budgetGuard(quota(bucket('exhausted', 0)), { dailyPct: 0.1 }, null)).toThrow(/used up/);
-  expect(() => budgetGuard(quota(bucket('available', 50), bucket('limited', 5)), { dailyPct: 0.1 }, null)).toThrow(/used up/);
-  expect(() => budgetGuard(quota(bucket('available', 50)), { dailyPct: 5 }, 2)).toThrow(/exceeds the 2% limit/);
-  const warnings: string[] = [];
-  budgetGuard(quota(bucket('mystery', 50)), { dailyPct: 1 }, null, message => warnings.push(message));
-  expect(warnings).toEqual(['Unrecognised daily quota status "mystery"; continuing.']);
+    ({ usedPercent: 100 - remainingPercent, remainingPercent, resetAt: 1000, status });
+  const defaults = { pots: { dailyUsd: 2, weeklyUsd: 4, totalUsd: 6 }, chat: false, confirmCost: true,
+    maxCost: null, weeklyCap: 20 };
+  const check = (daily: number, weekly: number, likely: number, settings = {}, status = 'available') =>
+    budgetGuard({ ...defaults, ...settings, likely,
+      quota: { daily: bucket('low', daily), weekly: bucket('UNLIMITED', weekly), combined: bucket(status, 80) } });
+  expect(check(0, 100, .25)).toMatchObject({ fired: [], weeklyDrawPct: 6.25 });
+  expect(check(10, 100, .3)).toMatchObject({ fired: [], weeklyDraw: expect.closeTo(.1) });
+  expect(check(100, 0, .3).fired).toEqual([]);
+  expect(check(0, 0, .3).fired).toEqual(['G1', 'G2']);
+  expect(check(10, 1, 1.1, { maxCost: 2 }, 'limited').fired).toEqual(['G4', 'G1', 'G2', 'G3']);
+  expect(check(0, 100, .8).fired).toEqual([]);
+  expect(check(0, 100, .801).fired).toEqual(['G3']);
+  expect(check(0, 100, .1, { weeklyCap: null }).fired).toEqual([]);
+  expect(check(0, 100, .1, { weeklyCap: 0 }).fired).toEqual(['G3']);
+  expect(check(0, 100, .2, { chat: true, confirmCost: false }).fired).toEqual(['G3']);
+  expect(check(100, 100, .1, { chat: true }).fired).toEqual(['G5']);
+  const unknown = budgetGuard({ ...defaults, likely: .1,
+    quota: { daily: bucket('mystery', 0), weekly: bucket('mystery', 50), combined: bucket('mystery', 80) } });
+  expect(unknown).toMatchObject({ fired: [], unknownStatus: ['daily', 'weekly', 'combined'] });
+  const blocked = budgetGuard({ ...defaults, likely: .1,
+    quota: { daily: bucket('blocked', 95), weekly: bucket('available', 50), combined: bucket('available', 80) } });
+  expect(blocked).toMatchObject({ fired: [], dailyLeft: 0, weeklyLeft: 2 });
+});
+
+test.each([
+  ['G1', quotaAt(100, 100, 0), 'The site reports no quota left.'],
+  ['G2', quotaAt(0, .3, 1), 'That is more than the $0.0150 left in both pots.'],
+  ['G3', quotaAt(0, 100, 80), 'It would use about 28.0% of the weekly reserve.'],
+] as const)('ask explains the estimate in a %s refusal without posting chat', async (_guard, quota, reason) => {
+  const api = await setup([]);
+  const model = await budgetFixture(api, quota);
+  const result = await capture(() => runRequest(shared, { ...ask, model }, ['x'.repeat(1964)], signal()));
+  expect(api.chats).toHaveLength(0);
+  expect(result.exit).toBe(3);
+  expect(result.events[0].error).toEqual({ code: 'BUDGET', message:
+    `This request is estimated at ≈$1.3982 (140% of a day, up to $3.0879). ${reason} Use --force to send anyway.` });
+});
+
+test('budget guard tolerates tiny rounding errors at strict caps and exact pot limits', () => {
+  const defaults = { pots: { dailyUsd: 1, weeklyUsd: 1, totalUsd: 2 }, chat: false, confirmCost: true,
+    maxCost: null, weeklyCap: null };
+  const day = { ...defaults, quota: quotaAt(100, 100, 100), maxCost: 28 };
+  expect(budgetGuard({ ...day, likely: .28 }).fired).toEqual([]);
+  expect(budgetGuard({ ...day, likely: .281 }).fired).toEqual(['G4']);
+  const total = { ...defaults, quota: quotaAt(10, 70, 40) };
+  expect(budgetGuard({ ...total, likely: .8 }).fired).toEqual([]);
+  expect(budgetGuard({ ...total, likely: .801 }).fired).toEqual(['G2']);
+  const week = { ...defaults, quota: quotaAt(0, 100, 50), weeklyCap: 28 };
+  expect(budgetGuard({ ...week, likely: .28 }).fired).toEqual([]);
+  expect(budgetGuard({ ...week, likely: .281 }).fired).toEqual(['G3']);
+});
+
+test('budget guard zeros a rounding-only weekly draw and keeps inclusive chat thresholds', () => {
+  const defaults = { pots: { dailyUsd: 1, weeklyUsd: 1, totalUsd: 2 }, chat: true, confirmCost: true,
+    maxCost: null, weeklyCap: null };
+  expect(budgetGuard({ ...defaults, quota: quotaAt(30, 100, 65), likely: .1 + .2 }))
+    .toMatchObject({ weeklyDraw: 0, weeklyDrawPct: 0 });
+  expect(budgetGuard({ ...defaults, quota: quotaAt(0, 100, 50), likely: .05 - 1e-12 }).fired).toEqual(['G3', 'G5']);
+  expect(budgetGuard({ ...defaults, quota: quotaAt(0, 100, 50), likely: .049 }).fired).toEqual([]);
+});
+
+test('ask warns with the full prompt size when its price crosses the step', async () => {
+  const { chats } = await setup(sse({ type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  // 1,090,000 characters / 4 plus the 2,500-token overhead makes 275,000 input tokens.
+  const prompt = 'x'.repeat(1_090_000);
+  const result = await withStderrTty(false, () => capture(() => runRequest(
+    { ...shared, quiet: false, maxInput: prompt.length, force: true }, ask, [prompt], signal())));
+  expect(result.exit).toBe(0);
+  expect(chats).toHaveLength(1);
+  expect(result.stderr.join('').split('\n')).toContain('kai: This message is about 275k tokens, close to or above the 272k point where ' +
+    'the price roughly doubles; the estimate assumes the higher price.');
 });
 
 test('ask uploads --file attachments with the manifest line and returns NDJSON metadata', async () => {
@@ -573,7 +667,208 @@ test('ask uploads --file attachments with the manifest line and returns NDJSON m
   const history = await readFile(storage.history, 'utf8');
   expect(history).not.toContain('fixture-key-');
   const { text } = (chats[0] as { message: { parts: { text?: string }[] } }).message.parts.at(-1)!;
-  expect(JSON.parse(history).estimatedTokens).toBe(Math.round((text!.length + 16 + 4000) / 4));
+  const expectedTokens = Math.round(tuning.overhead + (text!.length + 16 + tuning.binaryAttachmentChars) / tuning.charsPerToken.ask);
+  expect(JSON.parse(history)).toMatchObject({ pre: { textChars: text!.length + 16, binaryAttachments: 1, attachments: 2 },
+    estimatedTokens: expectedTokens });
+  expect(response.events.at(-1).estimate.tokens.fresh).toBe(expectedTokens);
+});
+
+const demoThreadId = 'synthetic-chat-thread';
+const demoThread = { id: demoThreadId, title: 'Imaginary thread', createdAt: 1, updatedAt: 2, isLive: false };
+const demoImageMessage: Message = { id: 'synthetic-user', messageId: 'synthetic-message', role: 'user', createdAt: 1,
+  parts: [{ type: 'file', mediaType: 'image/png' }] };
+
+test.each([
+  ['new thread with ID', false, true, true, false, 'The image may already be in this chat'],
+  ['new thread without ID', false, true, false, false, 'Try another model.'],
+  ['continued without ID', true, true, false, true, 'The image may already be in this chat'],
+  ['saved image', true, false, false, false, 'This chat has an image in it.'],
+  ['failed history read', true, false, false, true, null],
+] as const)('ask adds the matching early-error image hint for %s', async (_label, continued, image, id, failRead, hint) => {
+  const reply = sse(...(id ? [{ type: 'data-threadid', data: demoThreadId }] : []),
+    { type: 'error', errorText: 'Synthetic image failure' });
+  const { storage, fetcher } = await setup(reply);
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => {
+    switch (new URL(String(input)).pathname) {
+      case '/_serverFn/' + threadId: return Response.json(toJSON({ result: demoThread }).t);
+      case '/_serverFn/' + messagesId:
+        if (failRead) throw new Error('Synthetic history unavailable');
+        return savedMessages([demoImageMessage]);
+      default: return transport(input, init);
+    }
+  });
+  const file = join(storage.data, 'synthetic.png');
+  await writeFile(file, Buffer.from([0, 1]));
+  const result = await capture(() => runRequest(shared, {
+    ...ask, ...(continued ? { thread: demoThreadId } : {}), ...(image ? { file: [file] } : {}),
+  }, ['fixture question'], signal()));
+  expect(result.exit).toBe(1);
+  const message = result.events[0].error.message;
+  if (hint) expect(message).toContain(hint);
+  else expect(message).toBe('The site failed before the model started answering (it said: "Synthetic image failure").');
+});
+
+test('an attached ask --thread --no-lock stops when upload changes the sign-in', async () => {
+  const { storage, fetcher, chats } = await setup(sse('[DONE]'));
+  const transport = fetcher.getMockImplementation()!;
+  let uploads = 0;
+  vi.spyOn(Http.prototype, 'recoverSession').mockImplementation(async function (this: Http) {
+    await this.session.saveAfterRelogin();
+  });
+  fetcher.mockImplementation(async (input, init) => {
+    switch (new URL(String(input)).pathname) {
+      case '/_serverFn/' + threadId: return Response.json(toJSON({ result: demoThread }).t);
+      case '/_serverFn/' + messagesId: return savedMessages([]);
+      case '/api/files/upload':
+        if (++uploads === 1) return new Response(null, { status: 401 });
+    }
+    return transport(input, init);
+  });
+  const file = join(storage.data, 'synthetic.txt');
+  await writeFile(file, 'Synthetic text');
+  const response = await capture(() => runRequest({ ...shared, lock: false },
+    { ...ask, file: [file], thread: demoThreadId }, ['fixture'], signal()));
+  expect(uploads).toBe(2);
+  expect(chats).toHaveLength(0);
+  expect(response.events[0].error).toEqual({ code: 'AUTH_REQUIRED', message: 'The sign-in changed after upload. Run the request again.' });
+});
+
+test('ask without attachments reports a sign-in change during preparation', async () => {
+  const api = await setup([]);
+  const model = await budgetFixture(api, quotaAt(100, 10, 25));
+  const event = Output.prototype.event;
+  vi.spyOn(Output.prototype, 'event').mockImplementation(function (this: Output, value) {
+    // The deciding check has already captured its epoch when it warns about the weekly draw.
+    if (value.type === 'warning' && value.message.includes('of the weekly reserve will be used too')) {
+      vi.spyOn(SessionStore.prototype, 'loadedEpoch', 'get').mockReturnValue('replacement-sign-in');
+    }
+    event.call(this, value);
+  });
+  const result = await capture(() => runRequest(shared, { ...ask, model }, ['fixture'], signal()));
+  expect(api.chats).toHaveLength(0);
+  expect(result.exit).toBe(2);
+  expect(result.events[0].error).toEqual({ code: 'AUTH_REQUIRED',
+    message: 'The sign-in changed while this request was being prepared. Run the request again.' });
+});
+
+test('ask stops when the deciding quota read signs in again after upload', async () => {
+  const { storage, fetcher, chats, uploads } = await setup(sse({ type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const transport = fetcher.getMockImplementation()!;
+  const recover = vi.spyOn(Http.prototype, 'recoverSession').mockImplementation(async function (this: Http) {
+    await this.session.saveAfterRelogin();
+  });
+  let quotaReads = 0;
+  fetcher.mockImplementation(async (input, init) => {
+    if (new URL(String(input)).pathname === '/_serverFn/' + 'a'.repeat(64) && ++quotaReads === 2) {
+      expect(uploads).toHaveLength(1);
+      return new Response(null, { status: 401 });
+    }
+    return transport(input, init);
+  });
+  const file = join(storage.data, 'synthetic.txt');
+  await writeFile(file, 'Synthetic text');
+  const result = await capture(() => runRequest(shared, { ...ask, file: [file] }, ['fixture'], signal()));
+  expect(recover).toHaveBeenCalledOnce();
+  expect(quotaReads).toBeGreaterThanOrEqual(3);
+  expect(chats).toHaveLength(0);
+  expect(result.exit).toBe(2);
+  expect(result.events[0].error).toEqual({ code: 'AUTH_REQUIRED', message: 'The sign-in changed after upload. Run the request again.' });
+});
+
+test('ask discards positive settlement read after a sign-in change', async () => {
+  const { storage, fetcher, chats } = await setup(sse({ type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const transport = fetcher.getMockImplementation()!;
+  const recover = vi.spyOn(Http.prototype, 'recoverSession').mockImplementation(async function (this: Http) {
+    await this.session.saveAfterRelogin();
+  });
+  let quotaCalls = 0;
+  fetcher.mockImplementation(async (input, init) => {
+    if (new URL(String(input)).pathname === '/_serverFn/' + 'a'.repeat(64) && ++quotaCalls === 2) {
+      return new Response(null, { status: 401 });
+    }
+    return transport(input, init);
+  });
+  const response = await capture(() => runRequest(shared, ask, ['fixture'], signal()));
+  expect(recover).toHaveBeenCalledOnce();
+  expect(chats).toHaveLength(1);
+  expect(response.exit).toBe(0);
+  expect(response.events[0]).toMatchObject({ cost: null, warnings: expect.arrayContaining([
+    "The cost couldn't be measured: the sign-in changed or the lock was lost.",
+  ]) });
+  expect(JSON.parse(await readFile(storage.history, 'utf8')).cost).toBeNull();
+});
+
+test('ask ignores loaded context and images when preflight reauthenticates', async () => {
+  const { storage, fetcher } = await setup(sse({ type: 'error', errorText: 'Synthetic stream failure' }));
+  const transport = fetcher.getMockImplementation()!;
+  let quotaReads = 0;
+  let threadReads = 0;
+  vi.spyOn(Http.prototype, 'recoverSession').mockImplementation(async function (this: Http) {
+    await this.session.saveAfterRelogin();
+  });
+  fetcher.mockImplementation(async (input, init) => {
+    switch (new URL(String(input)).pathname) {
+      case '/_serverFn/' + threadId:
+        threadReads++;
+        return Response.json(toJSON({ result: demoThread }).t);
+      case '/_serverFn/' + messagesId: return savedMessages([demoImageMessage,
+        { id: 'synthetic-assistant', messageId: 'synthetic-answer', createdAt: 2, role: 'assistant',
+          parts: [], metadata: { modelId: 'gpt-6-1-sol', promptTokens: 5000, completionTokens: 80 } }]);
+      case '/_serverFn/' + 'a'.repeat(64):
+        if (++quotaReads === 1) return new Response(null, { status: 401 });
+    }
+    return transport(input, init);
+  });
+  const response = await capture(() => runRequest(shared, { ...ask, thread: demoThreadId }, ['fixture'], signal()));
+  expect(threadReads).toBe(2);
+  expect(response.events[0].error.message).not.toContain('image');
+  expect(response.events[0].warnings).toContain("The size of this chat isn't known; the estimate ignores its earlier messages.");
+  expect(JSON.parse(await readFile(storage.history, 'utf8')).pre).toMatchObject({
+    contextTokens: null, priorPromptTokens: null, secondsSinceLastAnswer: null, sameModel: false,
+  });
+});
+
+test.each(['second passes', 'second refuses', 'no lock'] as const)('only the deciding attachment check warns (%s)', async mode => {
+  const { storage, fetcher, chats } = await setup(sse({ type: 'finish', finishReason: 'stop' }, '[DONE]'));
+  const row = { cmd: 'ask', model: 'gpt-6-1-sol', sends: 1, turns: [{
+    matched: true, promptTokens: 100, completionTokens: 0, noCacheTokens: 100, cacheReadTokens: 0, usdMicros: 10_000,
+  }] };
+  await writeFile(storage.history, (JSON.stringify(row) + '\n').repeat(3));
+  const file = join(storage.data, 'synthetic.txt');
+  await writeFile(file, 'Fixture content');
+  const transport = fetcher.getMockImplementation()!;
+  const snapshot = (daily: number, weekly: number) => {
+    const bucket = (remainingPercent: number, resetAt: number) => ({
+      usedPercent: 100 - remainingPercent, remainingPercent, status: 'available', resetAt,
+    });
+    return Response.json(toJSON({ result: { daily: bucket(daily, 1000), weekly: bucket(weekly, 2000),
+      combined: bucket(95, 1000) } }).t);
+  };
+  let reads = 0;
+  let readsBeforeSend = 0;
+  fetcher.mockImplementation(async (input, init) => {
+    const { pathname } = new URL(String(input));
+    if (pathname === '/api/chat') readsBeforeSend = reads;
+    if (pathname === '/_serverFn/' + 'a'.repeat(64)) {
+      if (reads++ === 0) return snapshot(0, 100);
+      return snapshot(10, mode === 'second refuses' ? 1 : 90);
+    }
+    return transport(input, init);
+  });
+  const result = await capture(() => runRequest({ ...shared, lock: mode !== 'no lock' }, { ...ask, file: [file] },
+    ['fixture'], signal()));
+  const draw = result.events[0].warnings.filter((message: string) => /weekly reserve (?:\(|will be used)|above what the site/.test(message));
+  if (mode === 'second refuses') {
+    expect(result.exit).toBe(3);
+    expect(draw).toEqual([]);
+    expect(chats).toHaveLength(0);
+  } else {
+    expect(result.exit).toBe(0);
+    expect(chats).toHaveLength(1);
+    expect(readsBeforeSend).toBe(mode === 'no lock' ? 1 : 2);
+    expect(draw).toEqual([expect.stringContaining(mode === 'no lock' ? "Today's allowance is used up" : "Today's allowance has 10.0% left")]);
+  }
 });
 
 test('ask rejects 11 --file paths before making an upload or chat request', async () => {
@@ -588,24 +883,44 @@ test('ask rejects 11 --file paths before making an upload or chat request', asyn
   expect(fetcher).not.toHaveBeenCalled();
 });
 
-test('models displays the calibrated multiplier and marks missing samples in text and JSON', async () => {
+test('models displays learned input price and marks cold starts in text and JSON', async () => {
   const { storage } = await setup([]);
-  const row = (raw: number, multiplier: number) => ({
-    cmd: 'ask', model: 'gpt-6-1-sol', ok: true, estimatedCombinedPctRaw: raw, cost: { combinedPct: raw * multiplier },
-  });
-  await writeFile(storage.history, [row(0.4, 2.5), row(0.1, 20), row(0.001, 500)].map(item => JSON.stringify(item)).join('\n'));
+  const row = { cmd: 'ask', model: 'gpt-6-1-sol', sends: 1, turns: [{ usdMicros: 250, modelId: 'gpt-6-1-sol',
+    promptTokens: 100, noCacheTokens: 100, cacheReadTokens: 0, completionTokens: 0 }] };
+  await writeFile(storage.history, (JSON.stringify(row) + '\n').repeat(3));
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   expect(await manageCommand('models', {}, signal())).toBe(0);
-  expect(log).toHaveBeenCalledWith(expect.stringMatching(/^Model\s+%week\/message\s+%week\/100k\s+Multiplier$/));
-  expect(log).toHaveBeenCalledWith(expect.stringMatching(/^gpt-6-1-sol\s+0\.36\s+2\s+2\.5x$/));
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/^Model\s+%week\/message\s+%week\/100k\s+\$\/1M in$/));
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/^gpt-6-1-sol\s+0\.36\s+2\s+\$2\.5000$/));
   expect(log).toHaveBeenCalledWith(expect.stringMatching(/^claude-opus-5-5\s+2\.8\s+8\.4\s+—$/));
   // The JSON payload is an array, so read it directly from stdout.
-  const result = await capture(() => manageCommand('models', { json: true }, signal()), false);
+  const result = await capture(() => manageCommand('models', { json: true, sort: 'cost' }, signal()), false);
   expect(result.exit).toBe(0);
-  expect(JSON.parse(result.stdout)).toEqual(expect.arrayContaining([
-    expect.objectContaining({ id: 'gpt-6-1-sol', multiplier: 2.5 }),
-    expect.objectContaining({ id: 'claude-opus-5-5', multiplier: null }),
+  const rows = JSON.parse(result.stdout);
+  expect(rows).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: 'gpt-6-1-sol', inputUsdPerMTok: 2.5, priceBasis: 'learned' }),
+    expect.objectContaining({ id: 'claude-opus-5-5', inputUsdPerMTok: null, priceBasis: 'site' }),
   ]));
+  expect(rows.every((row: object) => !Object.hasOwn(row, 'multiplier'))).toBe(true);
+  expect(rows.map((row: { weeklyPercent: number }) => row.weeklyPercent)).toEqual([0.36, 2.8, 6.7]);
+});
+
+test('kai quota JSON keeps all three site buckets and the existing Economy Mode shape', async () => {
+  const api = await setup([]);
+  const transport = api.fetcher.getMockImplementation()!;
+  const quota = { daily: { usedPercent: 5, remainingPercent: 95, resetAt: 1000, status: 'available' },
+    weekly: { usedPercent: .1, remainingPercent: 99.9, resetAt: 2000, status: 'ok' },
+    combined: { usedPercent: .9, remainingPercent: 99.1, resetAt: 1000, status: 'available' } };
+  const economy = { enabled: false, allowedModelIds: ['example-model'], fallbackModelId: null };
+  api.fetcher.mockImplementation(async (input, init) => {
+    const { pathname } = new URL(String(input));
+    if (pathname === '/_serverFn/' + 'a'.repeat(64)) return Response.json(toJSON({ result: quota }).t);
+    if (pathname === '/_serverFn/' + 'c'.repeat(64)) return Response.json(toJSON({ result: economy }).t);
+    return transport(input, init);
+  });
+  const result = await capture(() => manageCommand('quota', { json: true }, signal()));
+  expect(result.exit).toBe(0);
+  expect(result.events[0]).toEqual({ ...quota, economy });
 });
 
 test('ask --inline reproduces the old prompt byte for byte', async () => {
@@ -796,6 +1111,41 @@ async function trackReviewFiles(repo: string, files: Record<string, string | Uin
   await runGit(repo, ['add', '-f', '--', ...Object.keys(files)]);
 }
 
+test('review explains the estimate in a no-quota refusal without posting chat', async () => {
+  const api = await reviewFixture([]);
+  const model = await budgetFixture(api, quotaAt(100, 100, 0));
+  const material = await assembleReview({ brief: 'brief.md', diff: 'change.patch', base: 'HEAD' }, api.repo);
+  const input = 2500 + inlineReview(material).length / 3.7;
+  const likely = .0002 * (input + 5 * 8000);
+  const high = .0002 * (1.15 * input + 5 * 24000);
+  const result = await api.run({ model, noAutoFiles: true });
+  expect(api.chats).toHaveLength(0);
+  expect(result.exit).toBe(3);
+  expect(result.events[0].error).toEqual({ code: 'BUDGET', message:
+    `This request is estimated at ≈$${likely.toFixed(4)} (${(likely * 100).toFixed(0)}% of a day, up to $${high.toFixed(4)}). ` +
+    'The site reports no quota left. Use --force to send anyway.' });
+});
+
+test.each([.0004, .0046])('a saved review and its footer show a tiny measured weekly share (%s)', async weekly => {
+  const api = await reviewFixture([reviewAnswer()]);
+  const transport = api.fetcher.getMockImplementation()!;
+  let reads = 0;
+  api.fetcher.mockImplementation(async (input, init) => {
+    if (new URL(String(input)).pathname !== '/_serverFn/' + 'a'.repeat(64)) return transport(input, init);
+    const after = reads++ > 0;
+    const bucket = (usedPercent: number, resetAt: number) =>
+      ({ usedPercent, remainingPercent: 100 - usedPercent, status: 'available', resetAt });
+    return Response.json(toJSON({ result: { daily: bucket(after ? 1.6 : 0, 1000),
+      weekly: bucket(after ? weekly : 0, 2000), combined: bucket(after ? .3 : 0, 1000) } }).t);
+  });
+  messageReads(api);
+  const result = await api.run({ out: 'fixture-report.md' }, { json: false });
+  const measured = '$0.0001 · 1.6% of today + <0.01% of the week';
+  expect(result.exit).toBe(0);
+  expect(result.stderr.join('')).toContain(measured);
+  expect(await readFile(join(api.repo, 'fixture-report.md'), 'utf8')).toContain('- Cost: ' + measured);
+});
+
 const saved = (role: Message['role'], id: string, createdAt: number, metadata?: Message['metadata'], updatedAt?: number): Message =>
   ({ id, messageId: id, role, createdAt, updatedAt, parts: [], metadata });
 
@@ -888,13 +1238,13 @@ test.each([false, true])('an uncapped large review warns once and sends the comp
   const api = await reviewFixture([reviewAnswer()]);
   const content = 'x'.repeat(5 * 1024 * 1024 + 1);
   await writeFile(join(api.repo, 'changed.txt'), content);
-  const result = await api.run({}, { json, force: true });
+  const result = await withStderrTty(false, () => api.run({}, { json, force: true }));
   expect(result.exit).toBe(0);
   expect(api.chats).toHaveLength(1);
   expect(api.uploads).toEqual([]);
   expect(api.prompt(0)).toContain('<file path="changed.txt">\n' + content + '\n</file>');
   expect(result.stderr.filter(line => line.includes('big review:'))).toEqual([
-    expect.stringMatching(/big review: about .*diff .*1 full file .*brief .*fixed overhead 8k/),
+    'kai: warning: big review: about 1420.1k tokens (1 full file 1417.0k, other prompt text 0.6k, site overhead 2.5k).\n',
   ]);
   expect(result.stderr.join('')).not.toContain('chat so far');
 });
@@ -1085,12 +1435,23 @@ test('updates a review, sends only safe tracked context and accounts for two sen
   expect(body.review.requestedFiles.at(-1)).toEqual({ path: 'again.txt', sent: false, reason: 'no more file rounds' });
   expect(api.fetcher.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/_serverFn/' + 'a'.repeat(64))).toHaveLength(2);
   expect(vi.mocked(delay).mock.calls.filter(([time]) => time === 3000)).toHaveLength(1);
-  const raw = api.prompt(0)!.length / 4 / 100_000 * 2;
-  expect(body.estimate.combinedPct).toBeCloseTo(raw * 5, 12);
+  expect(body.estimate).toMatchObject({ weeklyDrawPct: 0, basis: 'seed',
+    tokens: { fresh: Math.round(2500 + api.prompt(0)!.length / 3.7), cached: 0, output: 8000 } });
+  const input = tuning.overhead + api.prompt(0)!.length / tuning.charsPerToken.review;
+  const output = tuning.output.review;
+  const { inUsdPerMTok, cachedFactor = tuning.cachedFactor, outFactor = tuning.outFactor } = tuning.seeds['gpt-6-1-sol']!;
+  const roundOutput = output * tuning.fileRoundOutShare;
+  const firstOutput = output - roundOutput;
+  const single = input + output * outFactor;
+  const double = input + firstOutput * outFactor + tuning.fileRoundTokens +
+    (input + firstOutput) * cachedFactor + roundOutput * outFactor;
+  const expectedUsd = inUsdPerMTok / 1e6 * ((1 - tuning.fileRoundShare) * single + tuning.fileRoundShare * double);
+  expect(body.estimate.usd.likely).toBe(Number(expectedUsd.toFixed(6)));
+  expect(body.estimate.dailyPct / 6).toBeCloseTo(body.estimate.combinedPct, 12);
   expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({
-    sends: 2, promptChars: api.prompt(0)!.length + api.prompt(1)!.length, estimatedCombinedPctRaw: raw,
-    turns: [{ matched: true, messageId: firstId, usdMicros: 100 }, { matched: true, messageId: roundId,
-      usdMicros: 50, secondsSincePreviousAnswer: 5 }],
+    sends: 2, promptChars: api.prompt(0)!.length + api.prompt(1)!.length, estimatedCombinedPctRaw: null, fileRound: 'updated',
+    turns: [{ matched: true, messageId: firstId, usdMicros: 100, chars: api.prompt(0)!.length }, { matched: true, messageId: roundId,
+      usdMicros: 50, secondsSincePreviousAnswer: 5, chars: api.prompt(1)!.length }],
   });
 }, 20_000);
 
@@ -1118,6 +1479,8 @@ const roundCases: { name: string; reply?: () => string | Response; message?: Mes
   { name: 'another request', reply: () => requestAnswer(['more.txt'], { id: roundId }), exit: 1, code: 'API_ERROR', reason: 'no valid review JSON' },
   { name: 'HTTP quota error', reply: () => Response.json({ code: 'rate_limit:chat', message: 'Out of quota' }, { status: 429 }),
     exit: 4, code: 'QUOTA', reason: 'The site rejected the message (HTTP 429): Out of quota' },
+  { name: 'early stream error', reply: () => sse({ type: 'error', errorText: 'Synthetic file round failure' }),
+    exit: 1, code: 'API_ERROR', reason: 'The site failed before the model started answering (it said: "Synthetic file round failure").' },
   { name: 'disconnect with partial text', reply: () => reviewAnswer({}, { id: roundId, raw: 'partial fixture-session', disconnect: true }),
     exit: 8, code: 'NETWORK', reason: 'The connection closed before the stream finished.' },
   { name: 'different model', message: { ...roundSaved, metadata: { modelId: 'other-model' } },
@@ -1166,6 +1529,7 @@ test.each(roundCases.flatMap(item => [
     expect(body.verdict).toBe('UNKNOWN');
     if (item.name.includes('partial') || item.name === 'invalid') expect(body.text).toBe('partial [redacted]');
     if (item.name === 'HTTP quota error') expect(body.text).toBe(jsonBlock({ needFiles: ['context.txt'] }));
+    if (item.name === 'early stream error') expect(body.error.message).toBe(item.reason);
   } else {
     expect(body.error).toBeNull();
     expect(body.text).toBe(reviewReport(initial));
@@ -1421,6 +1785,19 @@ test('an authentication recovery cannot retry a file POST under another sign-in'
     "The file round wasn't completed (The sign-in changed during the review. Run the request again.); this is the first answer.",
   ]) });
   expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({ sends: 2 });
+});
+
+test('an authentication recovery cannot retry the first review POST under another sign-in', async () => {
+  const api = await reviewFixture([new Response(null, { status: 401 }), reviewAnswer()]);
+  const recover = vi.spyOn(Http.prototype, 'recoverSession').mockImplementation(async function (this: Http) {
+    await this.session.saveAfterRelogin();
+  });
+  const result = await api.run();
+  expect(recover).toHaveBeenCalledOnce();
+  expect(api.chats).toHaveLength(1);
+  expect(result.exit).toBe(2);
+  expect(result.events[0].error).toEqual({ code: 'AUTH_REQUIRED',
+    message: 'The sign-in changed during the review. Run the request again.' });
 });
 
 test.each(['epoch', 'lock'] as const)('discards the measured cost when the %s changes during measurement', async kind => {

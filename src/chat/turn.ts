@@ -6,7 +6,7 @@ import type { Discovery } from '../api/discovery.js';
 import { ChatStream } from '../api/sse.js';
 import type { Message, Threads } from '../api/threads.js';
 import type { Auth } from '../auth/session.js';
-import { preflight } from '../commands/request.js';
+import { budgetEstimateText, budgetReason, enforceBudget, historyEstimate, preflight, preflightWarnings } from '../commands/request.js';
 import type { Effort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import type { Paths } from '../paths.js';
@@ -14,7 +14,10 @@ import { unquote } from '../render/markdown.js';
 import { abortable } from '../util/abortable.js';
 import type { ChatReferences } from '../util/chatref.js';
 import { inputGuard } from '../util/files.js';
-import { uploadAttachments, type LocalAttachment } from '../util/attachments.js';
+import { attachmentSize, uploadAttachments, type LocalAttachment } from '../util/attachments.js';
+import { addImageHint, answerContext, historyHasImage, preSendContext, unknownContext,
+  type AnswerContext, type ImageStatus } from '../util/conversation.js';
+import { spend, type PotSizes } from '../util/estimate.js';
 import { appendHistory, exactUsage, historyTurn, readHistory, round, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 import { savedLine, saveWorkspace, titleForPull, writtenFiles, writtenLine } from '../util/workspace.js';
@@ -23,10 +26,11 @@ import type { ChatInput } from './input.js';
 import type { ChatRenderer } from './render.js';
 import { chatEstimates } from './slash.js';
 
-export type ChatState = {
+export type ChatState = AnswerContext & {
   model: string; effort: Effort; web: boolean; reasoning: boolean; maxCost: number | null;
-  threadId: string | null; contextTokens: number; previousStopped: Set<string>;
+  threadId: string | null; previousStopped: Set<string>; imageStatus: ImageStatus; confirmCost: boolean; budgetNotices: Set<string>;
   dailyRemaining: number; dailyAtStart: number; estimates: Estimates; economy: Economy | undefined;
+  weeklyRemaining: number; weeklyAtStart: number; pots: PotSizes;
   count: number; usdMicros: number; unknownCost: number; reloadBeforeTurn: boolean;
   pendingUsage: { threadId: string; ids: string[] }[];
   title: string; base: string; staged: LocalAttachment[]; autopull: boolean;
@@ -51,7 +55,7 @@ function applyPendingUsage(state: ChatState, threadId: string, messages: Message
     if (usage?.usd == null) return true;
     state.usdMicros += usage.usdMicros ?? 0;
     state.unknownCost--;
-    // Don't touch dailyRemaining: the site billed this answer before the next quota read, so a fresh quota
+    // Leave the remainders alone: the site billed this answer before the next quota read, so a fresh quota
     // (the next turn's preflight, or /cost) already includes it.
     return false;
   });
@@ -117,6 +121,8 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   let durationSec = 0;
   let caught: { error: unknown } | undefined;
   let attached = false;
+  let attachedImage = false;
+  let endedAt: number | null = null;
 
   input.setBusy(true, interrupt, () => sendComplete);
   try {
@@ -139,23 +145,35 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     ] as const), signal);
     signal.throwIfAborted();
     const estimates = chatEstimates(rawEstimates, render.redact);
-    Object.assign(state, { estimates, economy, dailyRemaining: quota.daily.remainingPercent });
-    const checked = preflight({ quota, estimates, economy, history, model: state.model,
-      chars: text.length + 4 * state.contextTokens + attachments.reduce((total, file) => total + file.chars, 0),
-      maxCost: state.maxCost,
-      force: deps.force, allowSwap: deps.allowSwap, warn: render.warn });
+    Object.assign(state, { estimates, economy, dailyRemaining: quota.daily.remainingPercent,
+      weeklyRemaining: quota.weekly.remainingPercent });
+    const checked = preflight({ quota, estimates, economy, history, model: state.model, command: 'chat',
+      pre: { v: 1, ...attachmentSize(text, attachments), ...preSendContext(originalThread === null, state.model, state),
+        autoFiles: null },
+      maxCost: state.maxCost, weeklyCap: null, confirmCost: state.confirmCost,
+      allowSwap: deps.allowSwap, warn: render.warn });
+    const checkedEpoch = auth.store.loadedEpoch;
+    state.pots = checked.estimated.pots;
 
-    const { dailyPct } = checked.estimated;
-    if (!deps.force && dailyPct >= 5) {
+    const question = deps.force ? undefined : checked.guard.fired[0];
+    if (question === 'G4') {
+      preflightWarnings(checked, render.warn, { goingAhead: false, seen: state.budgetNotices });
+      enforceBudget(checked, false, true);
+    }
+    if (question) {
+      const reason = question === 'G5'
+        ? ' (chat context ≈' + Math.round((state.contextTokens ?? 0) / 1000) + 'k tokens).'
+        : '. ' + budgetReason(checked, question);
       render.stopSpinner();
-      const yes = await input.confirm('This message is estimated at ≈' + dailyPct.toFixed(1) +
-        "% of today's budget (chat context ≈" + Math.round(state.contextTokens / 1000) + 'k tokens). Send? [y/N] ', signal);
+      const yes = await input.confirm('This message is estimated at ' + budgetEstimateText(checked) + reason + ' Send? [y/N] ', signal);
       if (!yes) {
+        preflightWarnings(checked, render.warn, { goingAhead: false, seen: state.budgetNotices });
         render.out('Not sent.');
         return { sent: false };
       }
       render.startSpinner();
     }
+    preflightWarnings(checked, render.warn, { goingAhead: true, question, seen: state.budgetNotices });
 
     // Keep resolved mentions available for a retry, including when upload or lock acquisition fails.
     const previouslyStaged = new Set(state.staged);
@@ -188,11 +206,13 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     signal.throwIfAborted();
     await abortable(auth.ensure(signal), signal);
     signal.throwIfAborted();
-    if (files.length && uploadEpoch !== auth.store.loadedEpoch) {
-      throw new KaiError('AUTH_REQUIRED', 'The sign-in changed after upload. Send the message again.');
+    if (checkedEpoch !== auth.store.loadedEpoch || (files.length && uploadEpoch !== auth.store.loadedEpoch)) {
+      throw new KaiError('AUTH_REQUIRED', files.length ? 'The sign-in changed after upload. Send the message again.'
+        : 'The sign-in changed while this message was being prepared. Send the message again.');
     }
     sent = { before: quota, checked, startedAt: Date.now(), timerStart: performance.now() };
     attached = files.length > 0;
+    attachedImage = files.some(file => file.mimeType.startsWith('image/'));
     render.beginAnswer(state.model, state.reasoning);
     const sending = sendChat(auth.http, stream, {
       model: state.model, effort: state.effort, prompt: text, thread: originalThread ?? undefined,
@@ -200,6 +220,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     }, deps.timeout);
     state.staged.length = 0;
     await sending;
+    endedAt = Date.now();
   } catch (error) {
     caught = { error: lockLost.signal.aborted ? lockLost.signal.reason : error };
   } finally {
@@ -249,6 +270,13 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
       if (!failed && !deps.signal.aborted) render.warn('Could not read the exact cost: ' + failure(error).message);
     }
   }
+  const previousImages = threadId === originalThread ? state.imageStatus : 'no';
+  if (threadId) {
+    state.imageStatus = messages ? historyHasImage(messages) ? 'yes' : previousImages
+      : attachedImage && previousImages !== 'yes' ? 'maybe' : previousImages;
+  }
+  addImageHint(requestError, attachedImage, threadId !== null, state.imageStatus);
+  const charged = spend(checked.guard.dailyLeft, checked.guard.weeklyLeft, usage?.usd ?? 0);
   const showAccounting = !failed || usage?.usd != null;
   const writes = writtenFiles(stream.toolOutputs);
   if (showAccounting && !deps.signal.aborted && createdThread) {
@@ -264,7 +292,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     if (actualSwap) render.warn('The site used ' + modelUsed + ' for a request to ' + state.model + '.');
     if (truncated) render.note('(cut off at the output limit)');
     if (stopped) render.stopped();
-    else render.footer(modelUsed ?? state.model, usage, durationSec);
+    else render.footer(modelUsed ?? state.model, usage, durationSec, charged, checked.estimated.pots);
     if (writes.length) {
       if (state.autopull && threadId) {
         try {
@@ -284,10 +312,10 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     await appendHistory(storage.history, {
       ts: new Date().toISOString(), cmd: 'chat', model: render.redact(state.model), effort: state.effort,
       modelUsed: safe(modelUsed), threadId: safe(threadId), promptChars: text.length,
-      estimatedCombinedPctRaw: checked.estimated.raw, estimatedCombinedPct: checked.estimated.combinedPct,
+      ...historyEstimate(checked),
       cost: null, usage: usage && { ...usage, modelId: safe(usage.modelId) }, durationSec,
       finishReason: safe(stream.finishReason), swapped: checked.swapped || actualSwap, ok: !requestError,
-      sends: 1, turns: [historyTurn(messages ?? [], ids, render.redact)],
+      sends: 1, turns: [{ ...historyTurn(messages ?? [], ids, render.redact), chars: checked.pre.textChars }],
       ...(requestError ? { errorCode: requestError.code } : {}),
     });
   } catch {
@@ -299,13 +327,15 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     state.lastWritten = writes;
   }
   if (stopped && threadId) state.previousStopped.add(threadId);
-  state.contextTokens = usage?.promptTokens != null && usage.completionTokens != null
-    ? usage.promptTokens + usage.completionTokens
-    : state.contextTokens + Math.ceil((text.length + stream.text.length) / 4);
+  const measuredContext = answerContext(usage, endedAt);
+  const contextTokens = measuredContext.contextTokens ??
+    ((state.contextTokens ?? 0) + Math.ceil((text.length + stream.text.length) / 4));
+  Object.assign(state, requestError ? unknownContext : measuredContext, { contextTokens });
   state.count++;
   state.usdMicros += usage?.usdMicros ?? 0;
   if (usage?.usd == null) state.unknownCost++;
-  state.dailyRemaining = before.daily.remainingPercent - (usage?.usd ?? 0) * 100;
+  state.dailyRemaining = Math.max(0, before.daily.remainingPercent - charged.daily / state.pots.dailyUsd * 100);
+  state.weeklyRemaining = Math.max(0, before.weekly.remainingPercent - charged.weekly / state.pots.weeklyUsd * 100);
   if (threadId && messages && state.pendingUsage.some(entry => entry.threadId === threadId)) {
     // Apply older charges after setting this turn's remaining budget.
     applyPendingUsage(state, threadId, messages);

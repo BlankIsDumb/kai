@@ -63,8 +63,8 @@ test('validates local workspace paths, bytes, binary content, and final-name col
   expect(() => uniqueAttachments([text, prepareAttachment('a.cs.txt', Buffer.from('second'), base)]))
     .toThrow('Two attachments would both be named a.cs.txt.');
   expect(() => prepareAttachment('fake.ts', new Uint8Array([0]), base)).toThrow('binary files other than images');
-  expect(prepareAttachment('image.png', new Uint8Array([0]), base).chars).toBe(4000);
-  expect(prepareAttachment('scan.pdf', new Uint8Array([0]), base).chars).toBe(4000);
+  expect(prepareAttachment('image.png', new Uint8Array([0]), base)).toMatchObject({ chars: 0, mime: 'image/png' });
+  expect(prepareAttachment('scan.pdf', new Uint8Array([0]), base)).toMatchObject({ chars: 0, mime: 'application/pdf' });
   expect(prepareAttachment('sheet.xlsx', new Uint8Array(maxUploadBytes), base).bytes.byteLength).toBe(maxUploadBytes);
   expect(() => prepareAttachment('large.txt', new Uint8Array(maxUploadBytes + 1), base))
     .toThrow("large.txt is 5.0 MB; the site's limit is 5 MB per file.");

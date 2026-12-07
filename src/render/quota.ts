@@ -13,11 +13,11 @@ export function quotaBar(name: string, quota: QuotaBucket) {
 }
 
 export function quotaLines(quota: Quota, economy: Economy | undefined) {
-  // "combined" is the figure in the site's own bar. It resets with the daily bucket.
   return [
     quotaBar('today   ', quota.daily),
-    quotaBar('site bar', quota.combined),
     quotaBar('weekly  ', quota.weekly),
+    quotaBar('total   ', quota.combined),
+    "Requests use today's allowance first, then the weekly reserve. The site's header shows the total.",
     'Economy Mode: ' + (!economy ? 'unknown' : economy.enabled ? 'on' + (economy.title ? ' — ' + economy.title : '') : 'off'),
   ];
 }

@@ -7,7 +7,8 @@ import { safeMetadata } from './render/markdown.js';
 import { StreamRenderer } from './render/stream.js';
 import { themeStyle, type Theme } from './render/theme.js';
 import { usableWidth } from './render/width.js';
-import { formatUsd, type Cost, type Usage } from './util/history.js';
+import type { PriceBasis } from './util/estimate.js';
+import { formatCost, type Cost, type Usage } from './util/history.js';
 import { emptyReview, type ReviewDetails, type Verdict } from './util/review.js';
 
 export type ReviewFields = {
@@ -18,7 +19,12 @@ export type RequestResult = {
   text: string; finishReason: string | null; truncated: boolean; toolCalls: ToolCall[]; pulled: Pulled[];
   attachments: { path: string; uploadedAs: string; bytes: number }[];
   quota: { before: Quota | null; after: Quota | null }; cost: Cost | null; usage: Usage | null;
-  estimate: { dailyPct: number | null; combinedPct: number | null }; durationSec: number; warnings: string[];
+  estimate: {
+    dailyPct: number | null; combinedPct: number | null; weeklyDrawPct: number | null;
+    usd: { low: number | null; likely: number | null; high: number | null };
+    tokens: { fresh: number | null; cached: number | null; output: number | null };
+    basis: PriceBasis | null;
+  }; durationSec: number; warnings: string[];
   error: { code: ErrorCode; message: string } | null;
 } & Partial<ReviewFields>;
 
@@ -30,7 +36,9 @@ export function emptyResult(review = false): RequestResult {
   return {
     ok: false, model: null, modelUsed: null, effort: null, threadId: null, text: '', finishReason: null,
     truncated: false, toolCalls: [], pulled: [], attachments: [], quota: { before: null, after: null },
-    cost: null, usage: null, estimate: { dailyPct: null, combinedPct: null }, durationSec: 0, warnings: [], error: null,
+    cost: null, usage: null, estimate: { dailyPct: null, combinedPct: null, weeklyDrawPct: null,
+      usd: { low: null, likely: null, high: null }, tokens: { fresh: null, cached: null, output: null }, basis: null },
+    durationSec: 0, warnings: [], error: null,
     ...(review ? { verdict: 'UNKNOWN', base: 'HEAD', files: [], out: null, outFiles: [], review: emptyReview() } : {}),
   };
 }
@@ -132,9 +140,7 @@ export class Output {
     else this.endText();
     if (!this.options.quiet) {
       if (this.human && (result.text || result.finishReason)) {
-        const cost = result.cost ? result.cost.dailyPct + '% day / ' + result.cost.combinedPct + '% week' : 'n/a';
-        const usage = result.usage?.usd;
-        const footerCost = usage == null ? 'cost ' + cost : formatUsd(usage) + ' · ' + cost;
+        const footerCost = formatCost(result.cost, result.usage?.usd);
         if (this.answerOutput) process.stderr.write('\n');
         const footer = '— ' + (result.modelUsed ?? result.model ?? 'unknown') + ' · effort ' + (result.effort ?? 'unknown') +
           ' · thread ' + (result.threadId ?? 'unknown') + ' · ' + footerCost + ' · ' + result.durationSec + 's';

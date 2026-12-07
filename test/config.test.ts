@@ -108,17 +108,24 @@ test('the registry covers defaults and every field of built-in and new profiles'
       for (const name of ['reviewer', 'coder']) {
         const key = entry.key.replace('<name>', name);
         setConfig(config, key, entry.example);
-        expect(getConfig(config, key)).toEqual({ model: 'gpt-6-1-sol', effort: 'high', 'percent-or-none': 20, boolean: true }[entry.type]);
+        expect(getConfig(config, key)).toEqual({ model: 'gpt-6-1-sol', effort: 'high', 'percent-or-none': entry.example === 'none' ? null : 20, boolean: true }[entry.type]);
       }
     } else expect(getConfig(config, entry.key)).toEqual(entry.default);
   }
-  expect(preferences(defaults(), 'reviewer', {})).toEqual({ model: 'gpt-6-1-sol', effort: 'high', maxCost: null, web: false });
+  expect(preferences(defaults(), 'reviewer', {})).toEqual({ model: 'gpt-6-1-sol', effort: 'high', maxCost: null, weeklyCap: 20, web: false });
   const inherited = defaults();
   setConfig(inherited, 'defaults.maxCost', '20');
   setConfig(inherited, 'profiles.coder', '{}');
   expect(preferences(inherited, 'coder', {}).maxCost).toBe(20);
   setConfig(inherited, 'profiles.coder.maxCost', 'none');
   expect(preferences(inherited, 'coder', {}).maxCost).toBeNull();
+  expect(preferences(inherited, 'coder', {}).weeklyCap).toBe(20);
+  setConfig(inherited, 'profiles.coder.weeklyCap', '0');
+  expect(preferences(inherited, 'coder', {}).weeklyCap).toBe(0);
+  setConfig(inherited, 'profiles.coder.weeklyCap', 'none');
+  expect(preferences(inherited, 'coder', {}).weeklyCap).toBeNull();
+  setConfig(inherited, 'chat.confirmCost', 'off');
+  expect(inherited.chat.confirmCost).toBe(false);
 });
 
 test.each([['ON', true], ['off', false], ['True', true], ['FALSE', false], ['yes', true], ['No', false]])(
@@ -200,8 +207,8 @@ test('dotted reads choose the longest legacy profile and ambiguous mutations lea
 test('the default config overview matches the displayed text and effective JSON', async () => {
   expect((await run({ action: 'overview' })).stdout).toBe([
     'Config: ' + paths().configFile, '', 'Defaults', '  model       gpt-6-1-sol', '  effort      medium',
-    '  max cost    none', '  web         off', '', 'Profiles (use with --profile <name>)',
-    '  reviewer    gpt-6-1-sol · high', '  cheap       gpt-6-luna · low', '', 'Chat', '  autopull    off', '',
+    '  max cost    none', '  weekly cap  20%', '  web         off', '', 'Profiles (use with --profile <name>)',
+    '  reviewer    gpt-6-1-sol · high', '  cheap       gpt-6-luna · low', '', 'Chat', '  autopull      off', '  confirm cost  on', '',
     'Display', '  markdown    on', '  theme       default', '', 'Sign-in', '  username    not saved', '',
     'Change a setting: kai config set <key> <value> · all keys: kai config keys · step by step: kai config edit', '',
   ].join('\n'));
@@ -217,7 +224,7 @@ test('the overview marks changes, removed built-in fields and custom overrides',
   await set('profiles.empty', '{}');
   const { stdout } = await run({ action: 'overview' });
   expect(stdout).toContain('  effort      low *');
-  expect(stdout).toContain('  autopull    on *');
+  expect(stdout).toContain('  autopull      on *');
   expect(stdout).toContain('  username    fixture-user *');
   expect(stdout).toContain('  reviewer    gpt-6-1-sol *');
   expect(stdout).toContain('  coder       fixture-model · max cost 20% · web on *');
@@ -229,7 +236,7 @@ test('list, get and keys render aligned human rows or raw JSON, and get names mi
   await set('profiles.coder', '{"maxCost":20,"web":true}');
   expect(payload(await run({ action: 'list' }, true))).toEqual(await read());
   const { stdout } = await run({ action: 'list' });
-  expect(stdout).toMatch(/^auth\.username +none\nchat\.autopull +off\ndefaults\.effort +medium\n/);
+  expect(stdout).toMatch(/^auth\.username +none\nchat\.autopull +off\nchat\.confirmCost +on\ndefaults\.effort +medium\n/);
   expect(stdout).toMatch(/profiles\.coder\.maxCost +20% \*\nprofiles\.coder\.web +on \*\n/);
   expect(stdout).toMatch(/\n\n\* changed from the default\n$/);
   expect(stdout).not.toContain('profiles.reviewer.maxCost');

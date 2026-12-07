@@ -108,10 +108,10 @@ describe('SSE', () => {
   });
 
   test('maps stream errors and keeps completed deltas', async () => {
-    const stream = new ChatStream(undefined, message => message.replace('limit', '[redacted]'));
+    const stream = new ChatStream(undefined, message => message.replace('quota', '[redacted]'));
     await expect(stream.consume(splitBytes(
       'data: {"type":"text-delta","id":"a","delta":"partial"}\n\n' +
-      'data: {"type":"error","errorText":"Weekly limit exceeded"}\n\n',
+      'data: {"type":"error","errorText":"Weekly quota exceeded"}\n\n',
     ))).rejects.toMatchObject({ code: 'QUOTA', message: 'The site reported an error: Weekly [redacted] exceeded' });
     expect(stream.text).toBe('partial');
   });
@@ -363,6 +363,66 @@ test('a 10 ms deadline stops only that caller and shared recovery survives a fai
   await expect(http.request('/fails')).rejects.toThrow('fixture failure');
   expect((await http.request('/recovers')).status).toBe(204);
   expect(recover).toHaveBeenCalledTimes(3);
+});
+
+test.each([
+  [{ code: 'rate_limit:chat', message: 'Synthetic quota' }, 'QUOTA', 'Synthetic quota'],
+  [{ error: { code: 'bad_model:api', message: 'Synthetic' } }, 'QUOTA', 'remaining quota'],
+  [{ error: 'lite_mode:chat' }, 'MODEL_SWAP', 'Economy Mode is on'],
+  [{ code: 'unknown:api', message: 'Synthetic fallback' }, 'API_ERROR', 'HTTP 400): Synthetic fallback'],
+  ['plain text quota exhausted', 'API_ERROR', 'The chat request failed (HTTP 400).'],
+  ['{ malformed', 'API_ERROR', 'The chat request failed (HTTP 400).'],
+] as const)('maps a chat refusal %# using the allowed HTTP codes', async (body, code, message) => {
+  const storage = await tmp();
+  const http = new Http(new SessionStore(storage.session), new AbortController().signal, async () =>
+    typeof body === 'string' ? new Response(body, { status: 400 }) : Response.json(body, { status: 400 }));
+  await expect(http.request('/api/chat', { chat: true })).rejects.toMatchObject({ code,
+    message: expect.stringContaining(message) });
+});
+
+test('unauthorized anywhere in a chat refusal has priority and the second refusal stops', async () => {
+  const storage = await tmp();
+  const fetcher = vi.fn(async () => Response.json({ code: 'bad_model:api', error: { code: 'unauthorized:synthetic' } },
+    { status: 403 }));
+  const http = new Http(new SessionStore(storage.session), new AbortController().signal, fetcher);
+  http.recover = vi.fn(async () => {});
+  await expect(http.request('/api/chat', { chat: true })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+  expect(http.recover).toHaveBeenCalledOnce();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  ['start-step', { type: 'start-step' }], ['text', { type: 'text-start', id: 'synthetic' }],
+  ['reasoning', { type: 'reasoning-delta', delta: 'fixture' }],
+  ['tool input start', { type: 'tool-input-start', toolCallId: 'synthetic' }],
+  ['tool only', { type: 'tool-output-available', toolCallId: 'synthetic', output: 'fixture' }],
+] as const)('a %s event makes a following error late', async (_label, event) => {
+  const stream = new ChatStream();
+  const wire = [event, { type: 'error', errorText: 'Synthetic failure' }]
+    .map(value => 'data: ' + JSON.stringify(value) + '\n\n').join('');
+  await expect(stream.consume(splitBytes(wire))).rejects.toMatchObject({
+    code: 'API_ERROR', message: 'The site reported an error: Synthetic failure',
+  });
+  expect(stream.started).toBe(true);
+});
+
+test.each([
+  [[], 'attachment size limit exceeded', undefined, 'API_ERROR', 'failed before the model started answering'],
+  [[{ type: 'data-threadid', data: 'synthetic-thread' }], 'Synthetic failure', undefined, 'API_ERROR', 'failed before the model started answering'],
+  [[{ type: 'start' }], 'Economy Mode is on, but file processing failed', undefined, 'API_ERROR', 'failed before the model started answering'],
+  [[], 'Out of quota', undefined, 'QUOTA', 'Out of quota'],
+  [[], 'Economy Mode is on, so this model is unavailable', undefined, 'MODEL_SWAP', 'Economy Mode is on'],
+  [[], 'Economy Mode is on, so this model has no quota', undefined, 'QUOTA', 'has no quota'],
+  [[], 'economy hint', 'rate_limit:chat', 'QUOTA', 'economy hint'],
+  [[], 'Synthetic refusal', 'bad_model:api', 'QUOTA', 'remaining quota'],
+  [[], 'Out of quota', 'lite_mode:chat', 'MODEL_SWAP', 'Economy Mode is on'],
+] as const)('maps an early stream event %# in precedence order', async (events, errorText, refusal, code, message) => {
+  const stream = new ChatStream();
+  const wire = [...events, { type: 'error', errorText, code: refusal }]
+    .map(value => 'data: ' + JSON.stringify(value) + '\n\n').join('');
+  await expect(stream.consume(splitBytes(wire))).rejects.toMatchObject({ code, message: expect.stringContaining(message) });
+  expect(stream.started).toBe(false);
+  expect(stream.accepted).toBe(events.some(event => event.type === 'start'));
 });
 
 test('chat omits a new thread id and sends bearer, cookies and a matching body when continuing', async () => {

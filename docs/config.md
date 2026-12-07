@@ -15,13 +15,16 @@ Set `KAI_HOME` to use one directory for both config and data. `kai status` shows
 |---|---|---|---|
 | `defaults.model` | Nonempty model ID | `gpt-6-1-sol` | Model for `chat` and `ask`. |
 | `defaults.effort` | `low`, `medium` or `high` | `medium` | Reasoning effort. |
-| `defaults.maxCost` | Number ≥ 0 or `none` | `none` | Refuse a request whose estimate is above this percentage of the daily budget. |
+| `defaults.maxCost` | Number ≥ 0 or `none` | `none` | Refuse above this estimated percentage of a day's allowance. |
+| `defaults.weeklyCap` | Number ≥ 0 or `none` | 20 | Refuse an `ask` or `review` with a weekly draw above this percentage of the weekly reserve. |
 | `defaults.web` | `on` or `off` | `off` | Let the model use web search. |
 | `profiles.<name>.model` | Nonempty model ID | inherit | Model for this profile. |
 | `profiles.<name>.effort` | `low`, `medium` or `high` | inherit | Effort for this profile. |
 | `profiles.<name>.maxCost` | Number ≥ 0 or `none` | inherit | Cost cap for this profile. |
+| `profiles.<name>.weeklyCap` | Number ≥ 0 or `none` | inherit | Weekly reserve draw cap for this profile. |
 | `profiles.<name>.web` | `on` or `off` | inherit | Web search for this profile. |
 | `chat.autopull` | `on` or `off` | `off` | Download the files of each new answer in `kai chat` automatically. |
+| `chat.confirmCost` | `on` or `off` | `on` | Confirm chat messages at 5% of a day's allowance or more. Weekly draw and quota confirmations still apply when off. |
 | `display.markdown` | `on` or `off` | `on` | Format answers in the terminal with word wrapping, tables and Markdown styling. |
 | `display.theme` | `default`, `light` or `basic` | `default` | `default` uses the accent palette on the terminal's background. `light` uses darker accents for light terminals. `basic` uses the original ANSI styling and is also the fallback at 16 colours or fewer. |
 | `auth.username` | String or `none` | `none` | Saved sign-in username. `kai login --save` sets it. |
@@ -48,7 +51,7 @@ Use `kai models` for a list from the site.
 ## Profiles
 
 Profiles override the defaults. CLI flags override the selected profile. Fields that a profile leaves out
-inherit the defaults. Setting a profile's `maxCost` to `none` explicitly clears the inherited cost cap for that profile.
+inherit the defaults. Set a profile's `maxCost` or `weeklyCap` to `none` to clear that inherited cap.
 
 | Profile | Model | Effort |
 |---|---|---|

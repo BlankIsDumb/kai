@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { allowedUrl, SessionStore, SITE, SSO } from '../auth/cookies.js';
 import { authRequired, KaiError, readObject } from '../errors.js';
+import { chatRefusal, refusalCode } from './refusal.js';
 
 type RequestOptions = RequestInit & { bearer?: boolean; chat?: boolean; recover?: false; beforeSend?: () => void };
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
@@ -141,8 +142,8 @@ export class Http {
     try {
       const data = readObject(await this.json(response));
       const nested = readObject(data?.error);
-      const code = [data?.code, nested?.code, data?.error]
-        .find(value => typeof value === 'string' && /^(?:rate_limit|unauthorized):/.test(value));
+      const codes = [data?.code, nested?.code, data?.error].filter(value => typeof value === 'string');
+      const code = codes.find(value => value.startsWith('unauthorized:')) ?? codes.find(value => refusalCode.test(value));
       const message = [data?.message, nested?.message, data?.error].find(value => typeof value === 'string');
       return { code: typeof code === 'string' ? code : undefined,
         message: typeof message === 'string' ? this.redact(message) : undefined };
@@ -224,10 +225,10 @@ export class Http {
     }
     if (result.unauthorized) throw authRequired();
     if (!response.ok && chat) {
-      const code = result.error?.code?.startsWith('rate_limit:') ? 'QUOTA' : 'API_ERROR';
       const message = result.error?.message;
-      throw new KaiError(code, message ? 'The site rejected the message (HTTP ' + response.status + '): ' + message
-        : 'The chat request failed (HTTP ' + response.status + ').');
+      const description = message ? 'The site rejected the message (HTTP ' + response.status + '): ' + message
+        : 'The chat request failed (HTTP ' + response.status + ').';
+      throw chatRefusal(result.error?.code, description) ?? new KaiError('API_ERROR', description);
     }
     return response;
   }

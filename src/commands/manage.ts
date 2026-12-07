@@ -12,7 +12,8 @@ import { diagnostic, json, Output, type OutputOptions } from '../output.js';
 import { isMissing, paths } from '../paths.js';
 import { localTime, quotaLines } from '../render/quota.js';
 import { themeStyle } from '../render/theme.js';
-import { modelMultiplier, readHistory, round } from '../util/history.js';
+import { modelPrice } from '../util/estimate.js';
+import { formatUsd, readHistory } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 
 export async function manageCommand(
@@ -218,20 +219,21 @@ export async function manageCommand(
   const [estimates, economy, history] = await allSettledOrThrow([
     data.estimates(), data.economy(), readHistory(storage.history),
   ] as const);
-  const rows = Object.entries(estimates).map(([id, estimate]) => ({
-    id, ...estimate, multiplier: modelMultiplier(history, id, estimate.weeklyPercentPer100kTokens) ?? null,
-    economyBlocked: !!economy?.enabled && !economy.allowedModelIds.includes(id),
-  }));
+  const rows = Object.entries(estimates).map(([id, estimate]) => {
+    const { basis, inRate } = modelPrice(history, id, undefined, estimate.weeklyPercentPer100kTokens);
+    return { id, ...estimate, inputUsdPerMTok: basis === 'learned' || basis === 'seed' ? inRate * 1e6 : null,
+      priceBasis: basis, economyBlocked: !!economy?.enabled && !economy.allowedModelIds.includes(id) };
+  });
   rows.sort((a, b) => (options.sort === 'cost' ? a.weeklyPercent - b.weeklyPercent : 0) || a.id.localeCompare(b.id));
   if (options.json) json(rows);
   else {
     const width = Math.max(8, ...rows.map(row => row.id.length)) + 2;
-    const row = (id: string, message: string, tokens: string, multiplier: string) =>
-      id.padEnd(width) + message.padEnd(16) + tokens.padEnd(17) + multiplier;
-    console.log(row('Model', '%week/message', '%week/100k', 'Multiplier'));
+    const row = (id: string, message: string, tokens: string, price: string) =>
+      id.padEnd(width) + message.padEnd(16) + tokens.padEnd(17) + price;
+    console.log(row('Model', '%week/message', '%week/100k', '$/1M in'));
     for (const model of rows) {
       console.log(row(model.id, String(model.weeklyPercent), String(model.weeklyPercentPer100kTokens),
-        (model.multiplier === null ? '—' : round(model.multiplier) + 'x') + (model.economyBlocked ? ' (economy blocked)' : '')));
+        (model.inputUsdPerMTok === null ? '—' : formatUsd(model.inputUsdPerMTok)) + (model.economyBlocked ? ' (economy blocked)' : '')));
     }
   }
   return 0;

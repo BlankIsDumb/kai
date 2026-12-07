@@ -3,6 +3,7 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KaiError, readObject } from '../errors.js';
 import type { RequestResult } from '../output.js';
+import { tuning } from './estimate.js';
 import { binaryFile, fileBlock, portablePath, readStdin, utf8Text } from './files.js';
 
 export function runGit(cwd: string, args: string[], signal?: AbortSignal, extraExit?: number) {
@@ -335,7 +336,6 @@ export function renderReview({ verdict, review }: Pick<ReturnType<typeof parseRe
   ].join('\n\n');
 }
 
-export const bigReviewTokens = 150_000;
 export const bigReviewNeedFiles = 'Give the complete review now. List any missing repository paths in needFiles. If kai sends them, give an updated review.';
 
 function instructions(maxFindings: number) {
@@ -715,13 +715,27 @@ export async function assembleReview(
 
 type ReviewMaterial = Awaited<ReturnType<typeof assembleReview>>;
 type ReviewParts = [string, number][];
-const roundedTokens = (tokens: number) => tokens < 100 ? '<0.1k' : Number((tokens / 1000).toFixed(1)) + 'k';
-
-export function bigReviewWarning(parts: ReviewParts) {
-  const tokens = parts.reduce((total, [, chars]) => total + chars, 0) / 4 + 8000;
-  if (tokens < bigReviewTokens) return;
-  const breakdown = parts.filter(([, size]) => size > 0).map(([label, size]) => label + ' ' + roundedTokens(Math.ceil(size / 4)));
-  return 'warning: big review: about ' + roundedTokens(tokens) + ' tokens (' + [...breakdown, 'fixed overhead 8k'].join(', ') + ').';
+export function bigReviewWarning(parts: ReviewParts, promptChars: number,
+  estimate: { input: number; overhead: number; charsPerToken: number }, table = tuning) {
+  const { input, charsPerToken } = estimate;
+  if (input < table.bigReviewTokens) return;
+  const accounted = parts.reduce((total, [, chars]) => total + chars, 0);
+  const entries: ReviewParts = [...parts, ['other prompt text', promptChars - accounted]];
+  let cumulativeChars = 0;
+  let accountedHundreds = 0;
+  const breakdown: string[] = [];
+  const thousands = (hundreds: number) => (hundreds / 10).toFixed(1) + 'k';
+  // Round the running total to hundreds so the displayed parts add up to the headline.
+  for (const [label, chars] of entries) {
+    cumulativeChars += chars;
+    const next = Math.round(cumulativeChars / charsPerToken / 100);
+    const hundreds = next - accountedHundreds;
+    if (hundreds !== 0) breakdown.push(label + ' ' + thousands(hundreds));
+    accountedHundreds = next;
+  }
+  const totalHundreds = Math.round(input / 100);
+  if (totalHundreds !== accountedHundreds) breakdown.push('site overhead ' + thousands(totalHundreds - accountedHundreds));
+  return 'warning: big review: about ' + thousands(totalHundreds) + ' tokens (' + breakdown.join(', ') + ').';
 }
 
 export function reviewParts({ brief, guide, diff, previous, files, inDiff }: ReviewMaterial): ReviewParts {

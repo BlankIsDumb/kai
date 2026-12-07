@@ -87,9 +87,9 @@ ends with `data: [DONE]`. Event types seen:
 - `finish` `{finishReason: "stop" | "length" | …}`. **`length` means the output was cut off** (seen with Opus 5.5
   high on a 70 KB prompt).
 - `message-metadata` `{messageMetadata: {incomplete: bool}}`
-- Expected but not yet seen: AI SDK `error` events `{type:"error", errorText}`, and non-2xx JSON errors. The client
-  bundle maps error codes such as `rate_limit:chat` ("You have reached your weekly usage quota"),
-  `unauthorized:auth`, `forbidden:auth`, `not_found:chat`, `forbidden:chat`.
+- AI SDK `error` events `{type:"error", errorText}` have been observed (see §2.5). Non-2xx JSON errors with codes
+  such as `rate_limit:chat` ("You have reached your weekly usage quota"), `unauthorized:auth`, `forbidden:auth`,
+  `not_found:chat` and `forbidden:chat` are still known only from the client bundle.
 - Resume a dropped stream: `GET /api/chat-stream/<streamId>` with the same headers (from bundle).
 
 Fixtures: `fixtures/sse-text.txt` (real), `fixtures/sse-tools-truncated.txt` (a real tool stream, with reasoning
@@ -182,6 +182,11 @@ This works for a new thread and for later messages in an existing thread (verifi
   `Server function not found: workspaceFiles`. Its probe probably ran on threads with no files. The id prefix in
   §3.2 is `706740198c`. The step that adds files has to fix the probe.
 
+**2026-12-07.** Image attachments to `gemini-4-argon` failed with PNG, JPEG and GIF. The stream sent
+`start`, thread and stream IDs and a model name, then an error before any `start-step`. Later text-only sends
+in that chat also failed on Argon. Another model could see the saved image. PDF and text attachments worked on
+Argon. The same failure was confirmed on the site's own page on 2026-12-07.
+
 ## 3. Server functions (verified)
 
 ### 3.1 Calling convention
@@ -231,25 +236,28 @@ estimates are found.
 4. Call each with no payload and classify it by the result keys (table 3.2). Functions that need arguments or admin
    rights fail harmlessly. Only GET functions are probed, never POST.
 
-## 4. Quota semantics (measured 2026-11-23)
-- **`combined` is the figure shown in the site's own top-left bar** (it read 99%, then 88% after the Opus test).
-  Its `resetAt` equals the daily reset. `weekly` is a separate bucket that stayed at 0% used.
-- `daily` resets at 02:00 UTC. `weekly.resetAt` was Sun 2026-11-29 17:00 UTC. `weekly.usedPercent` stayed 0
-  all day while `daily` and `combined` moved, so `combined` behaves like the real weekly budget.
-- `combined` moves about 1/6 as much as `daily`, so the daily cap is about 1/6 of the weekly budget.
-- While a request is running the server **reserves** budget: daily went 3.8%→28.8% during an Opus run, and settled
-  at 73.1% after it.
-- Accounting settles within a few seconds after the stream ends.
-- The site's estimates are rough lower bounds. Measured vs the `per100kTokens × input tokens` estimate:
-  - GPT 6.1 Sol high: about 4× the estimate (20k-token input cost 1.68% combined).
-  - Opus 5.5 high: about 7× the estimate (11.5% combined).
-- Measured runs on the same ~20k-token review prompt:
+## 4. Quota semantics (measured 2026-12-07)
 
-  | Model | Effort | Time | Daily | Combined | finishReason |
-  |---|---|---|---|---|---|
-  | Opus 5.5 | high | 229 s | +69% | +11.5% | `length` |
-  | GPT 6.1 Sol | high | 141 s | +10.1% | +1.68% | `stop` |
-- Failed or aborted requests are not charged (per the site's own onboarding text).
+Requests draw from today's allowance first and spill into the weekly reserve. On the measured account the pots
+held $1 and $5 respectively. The weekly reserve can be set per user. `combined` is the weighted consumption
+of the two pots and matches the site's header. The quota response supplies each bucket's `resetAt`.
+
+The site holds a fixed amount while a request runs and replaces it with the real charge within about 3 seconds
+of the answer ending. Observed holds were:
+
+| Model | Hold |
+|---|---|
+| GPT 6 Luna | $0.01 |
+| GPT 6.1 Sol | $0.05 |
+| Opus | $0.25 |
+
+On GPT 6.1 Sol, a 180,827-token prompt used the normal rate. At 284,812 tokens, input cost 2× and output 1.5×.
+A 292,632-token follow-up had the same step on fresh and cached input. kai uses 272,000 tokens as the nominal
+step and a margin for counting input approximately. The step was measured on Sol.
+
+The site bundle names `rate_limit:chat` for weekly quota, `bad_model:api` for unavailable or unaffordable models,
+and `lite_mode:chat` for Economy Mode. These codes came from the bundle. Their live responses and behavior with
+an empty weekly reserve are unverified.
 
 ## 5. Economy Mode
 When `enabled`, the **web UI** silently swaps any model not in `allowedModelIds` to `fallbackModelId`, and Image

@@ -120,9 +120,21 @@ test('keeps a new file as a full file when it is included or the patch does not 
 }, 20_000);
 
 test('lists the big-review breakdown at the estimated 150k threshold', () => {
-  expect(bigReviewWarning([['diff', 567_999]])).toBeUndefined();
-  expect(bigReviewWarning([['diff (with 2 new files)', 368_000], ['5 full files', 160_000], ['brief and guide', 40_000]]))
-    .toBe('warning: big review: about 150k tokens (diff (with 2 new files) 92k, 5 full files 40k, brief and guide 10k, fixed overhead 8k).');
+  const model = { overhead: 2000, charsPerToken: 3 };
+  expect(bigReviewWarning([['diff', 443_999]], 443_999, { ...model, input: 149_999.667 })).toBeUndefined();
+  expect(bigReviewWarning([['diff (with 2 new files)', 300_000], ['5 full files', 120_000], ['brief and guide', 12_000]],
+    444_000, { ...model, input: 150_000 }))
+    .toBe('warning: big review: about 150.0k tokens (diff (with 2 new files) 100.0k, 5 full files 40.0k, brief and guide 4.0k, other prompt text 4.0k, site overhead 2.0k).');
+});
+
+test('big-review sizes round cumulatively and omit parts that display as zero', () => {
+  const warning = bigReviewWarning([['diff (with 7 new files)', 184_047], ['17 full files', 192_747],
+    ['brief and guide', 75_603], ['previous review', 0]], 455_007,
+    { input: 154_150, overhead: 2481, charsPerToken: 3 });
+  expect(warning).toBe('warning: big review: about 154.2k tokens (diff (with 7 new files) 61.3k, ' +
+    '17 full files 64.3k, brief and guide 25.2k, other prompt text 0.9k, site overhead 2.5k).');
+  const [headline, ...parts] = [...warning!.matchAll(/(\d+\.\d)k/g)].map(([, value]) => Math.round(Number(value) * 10));
+  expect(parts.reduce((sum, part) => sum + part, 0)).toBe(headline);
 });
 
 test('repeated briefs combine in their original order', async () => {

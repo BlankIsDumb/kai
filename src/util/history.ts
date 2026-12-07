@@ -5,7 +5,14 @@ import type { Effort } from '../config.js';
 import { readObject, type ErrorCode } from '../errors.js';
 import { isMissing } from '../paths.js';
 
-export type Cost = { dailyPct: number; combinedPct: number };
+export type Cost = { dailyPct: number; combinedPct: number; weeklyPct: number; split: 'daily' | 'weekly' | 'both' };
+export type PreSend = {
+  v: 1; textChars: number; attachments: number; binaryAttachments: number; newChat: boolean;
+  contextTokens: number | null; priorPromptTokens: number | null; secondsSinceLastAnswer: number | null;
+  sameModel: boolean | null; autoFiles: boolean | null; siteRate: number; historyRows: number;
+};
+export type RecordedEstimate = { lowUsd: number; likelyUsd: number; highUsd: number;
+  basis: import('./estimate.js').PriceBasis };
 export type Usage = {
   usdMicros: number | null; usd: number | null; promptTokens: number | null; completionTokens: number | null;
   reasoningTokens: number | null; totalTokens: number | null; incomplete: boolean | null;
@@ -15,14 +22,16 @@ export type Turn = {
   matched: boolean; messageId: string | null; modelId: string | null; usdMicros: number | null;
   promptTokens: number | null; completionTokens: number | null; reasoningTokens: number | null;
   noCacheTokens: number | null; cacheReadTokens: number | null; secondsSincePreviousAnswer: number | null;
+  chars: number;
 };
 export type HistoryRow = {
-  ts: string; cmd: 'ask' | 'review' | 'chat'; model: string; effort: Effort; modelUsed: string | null; threadId: string | null;
-  promptChars: number; estimatedTokens?: number; estimatedCombinedPctRaw: number | null;
+  ts: string; model: string; effort: Effort; modelUsed: string | null; threadId: string | null;
+  promptChars: number; estimatedTokens: number; estimatedCombinedPctRaw: null;
   estimatedCombinedPct: number | null; cost: Cost | null;
   usage: Usage | null; durationSec: number; finishReason: string | null; swapped: boolean; ok: boolean; errorCode?: ErrorCode;
   sends: number; turns: Turn[];
-};
+  pre: PreSend; estimate: RecordedEstimate;
+} & ({ cmd: 'ask' | 'chat' } | { cmd: 'review'; fileRound: import('./review.js').FileRound });
 
 export function exactUsage(messages: Message[], ids: (string | null)[], startedAt: number, { fallback = true } = {}): Usage | null {
   const assistants = messages.filter(message => message.role === 'assistant').reverse();
@@ -40,7 +49,7 @@ export function exactUsage(messages: Message[], ids: (string | null)[], startedA
   };
 }
 
-export function historyTurn(messages: Message[], ids: (string | null)[], redact: (text: string) => string): Turn {
+export function historyTurn(messages: Message[], ids: (string | null)[], redact: (text: string) => string): Omit<Turn, 'chars'> {
   // Try IDs in stream/proposed order. A nearby timestamp may belong to an unrelated send.
   let index = -1;
   for (const id of ids) {
@@ -103,6 +112,23 @@ export function totalUsage(turns: (Usage | null)[]): Usage | null {
 
 export const formatUsd = (value: number) => '$' + value.toFixed(4);
 
+export function formatPercent(value: number) {
+  if (value === 0) return '0%';
+  if (value > 0 && value < 0.005) return '<0.01%';
+  return value.toFixed(value < 1 ? 2 : value < 99.95 ? 1 : 0) + '%';
+}
+
+export function formatCost(cost: Cost | null, usd?: number | null) {
+  const money = usd == null ? undefined : formatUsd(usd);
+  if (!cost) return money ?? 'cost n/a';
+  const charged = (value: number) => value === 0 ? '<0.01%' : formatPercent(value);
+  const day = charged(cost.dailyPct) + ' of today';
+  const week = charged(cost.weeklyPct) + ' of the week';
+  const measured = cost.split === 'both' ? day + ' + ' + week :
+    cost.split === 'weekly' ? week + ' (today is used up)' : day;
+  return money ? money + ' · ' + measured : measured;
+}
+
 export async function appendHistory(path: string, row: HistoryRow) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await appendFile(path, JSON.stringify(row) + '\n', { encoding: 'utf8', mode: 0o600 });
@@ -124,47 +150,70 @@ export async function readHistory(path: string) {
   });
 }
 
+const finite = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : null;
+const nonnegative = (value: unknown, max = Infinity) => {
+  const number = finite(value);
+  return number !== null && number >= 0 && number <= max ? number : null;
+};
+const string = (value: unknown) => typeof value === 'string' ? value : null;
+const maxHistoryUsd = 1_000_000;
+const maxHistorySiteRate = 1_000_000;
+
+function historyCount(value: unknown) {
+  const count = nonnegative(value, 1_000_000_000);
+  return count !== null && Number.isInteger(count) ? count : null;
+}
+
+function normalisePre(value: unknown): PreSend | null {
+  const pre = readObject(value);
+  if (!pre || pre.v !== 1 || typeof pre.newChat !== 'boolean') return null;
+  const textChars = historyCount(pre.textChars);
+  const attachments = historyCount(pre.attachments);
+  const binaryAttachments = historyCount(pre.binaryAttachments);
+  const siteRate = nonnegative(pre.siteRate, maxHistorySiteRate);
+  const historyRows = nonnegative(pre.historyRows);
+  if (textChars === null || attachments === null || binaryAttachments === null || binaryAttachments > attachments ||
+      siteRate === null || historyRows === null || !Number.isSafeInteger(historyRows)) return null;
+  return { v: 1, textChars, attachments, binaryAttachments, siteRate, historyRows, newChat: pre.newChat,
+    contextTokens: historyCount(pre.contextTokens), priorPromptTokens: historyCount(pre.priorPromptTokens),
+    secondsSinceLastAnswer: finite(pre.secondsSinceLastAnswer),
+    sameModel: typeof pre.sameModel === 'boolean' ? pre.sameModel : null,
+    autoFiles: typeof pre.autoFiles === 'boolean' ? pre.autoFiles : null };
+}
+
+// The log predates several fields and may include interrupted or manually edited rows.
+// Preserve array slots so a malformed turn cannot make a partly measured request look complete.
+export function normaliseHistory(history: readonly unknown[]) {
+  return history.map(value => {
+    const row = readObject(value);
+    const cost = readObject(row?.cost);
+    const cmd = row?.cmd === 'ask' || row?.cmd === 'chat' || row?.cmd === 'review' ? row.cmd : null;
+    return {
+      cmd, model: string(row?.model), date: string(row?.ts), swapped: row?.swapped === true,
+      sends: finite(row?.sends), errorCode: row?.errorCode == null ? null : string(row.errorCode) ?? '',
+      realUsd: nonnegative(readObject(row?.usage)?.usd, maxHistoryUsd), pre: normalisePre(row?.pre), hasPre: row?.pre !== undefined,
+      promptChars: historyCount(row?.promptChars), recordedPct: nonnegative(row?.estimatedCombinedPct),
+      recordedUsd: nonnegative(readObject(row?.estimate)?.likelyUsd, maxHistoryUsd),
+      cost: cost ? { dailyPct: nonnegative(cost.dailyPct), combinedPct: nonnegative(cost.combinedPct), split: cost.split } : null,
+      turns: Array.isArray(row?.turns) ? row.turns.map(value => {
+        const turn = readObject(value);
+        return {
+          modelId: turn?.modelId == null ? null : string(turn.modelId) ?? undefined, matched: turn?.matched === true,
+          usdMicros: nonnegative(turn?.usdMicros, maxHistoryUsd * 1_000_000), promptTokens: historyCount(turn?.promptTokens),
+          completionTokens: historyCount(turn?.completionTokens), noCacheTokens: historyCount(turn?.noCacheTokens),
+          cacheReadTokens: historyCount(turn?.cacheReadTokens),
+          secondsSincePreviousAnswer: nonnegative(turn?.secondsSincePreviousAnswer),
+        };
+      }) : null,
+    };
+  });
+}
+
 export function median(values: number[]) {
   if (!values.length) return undefined;
   values = [...values].sort((a, b) => a - b);
   const mid = Math.floor(values.length / 2);
   return values.length % 2 ? values[mid]! : (values[mid - 1]! + values[mid]!) / 2;
-}
-
-function positive(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0;
-}
-
-type History = Awaited<ReturnType<typeof readHistory>>;
-
-export function modelMultiplier(history: History, model: string, weeklyPer100k?: number) {
-  const samples: number[] = [];
-  for (let i = history.length - 1; i >= 0 && samples.length < 10; i--) {
-    const row = history[i]!;
-    if (row.cmd === 'chat' || row.ok !== true || row.swapped === true || row.model !== model) continue;
-    if (typeof row.sends === 'number' && row.sends > 1) continue;
-    const actual = readObject(row.cost)?.combinedPct;
-    const raw = row.estimatedCombinedPctRaw;
-    if (!positive(actual) || !positive(raw) || !positive(actual / raw)) continue;
-    // Small inputs mostly measure per-message overhead, which doesn't scale with input size.
-    const tokens = Object.hasOwn(row, 'estimatedTokens') ? row.estimatedTokens
-      : positive(weeklyPer100k) ? raw / weeklyPer100k * 100_000 : undefined;
-    if (positive(tokens) && tokens >= 20_000) samples.push(actual / raw);
-  }
-  return median(samples);
-}
-
-export function estimateCost(chars: number, weeklyPer100k: number, history: History, model: string) {
-  const tokens = chars / 4;
-  const raw = tokens / 100_000 * weeklyPer100k;
-  const combinedPct = raw * (modelMultiplier(history, model, weeklyPer100k) ?? 5);
-  const dailyPerCombined = median(history.flatMap(row => {
-    const cost = readObject(row.cost);
-    return row.cmd !== 'chat' && row.ok === true && row.swapped !== true && positive(cost?.dailyPct) &&
-        positive(cost.combinedPct) && cost.combinedPct >= 0.05 && positive(cost.dailyPct / cost.combinedPct)
-      ? [cost.dailyPct / cost.combinedPct] : [];
-  })) ?? 6;
-  return { raw, tokens, combinedPct, dailyPct: combinedPct * dailyPerCombined };
 }
 
 export const round = (value: number) => Number(value.toFixed(3));

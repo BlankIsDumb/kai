@@ -142,29 +142,10 @@ kai refuses a previous report that:
 
 ## Cost and time
 
-kai checks the cost once, before the first message. The budget guard refuses a review whose estimate is above what's
-left of the daily budget, or above `--max-cost`. Nothing is sent then. [Limits](limits.md#quota)
-
-**kai's estimate reads low for reviews.** It doesn't price the model's output, and a review writes a lot of it. Two
-measured reviews cost about twice the estimate: 28.7% of the day against an estimated 14.7%, and 54% against
-26.7% with a file round. Plan for about twice the estimate.
-
-GPT 6.1 Sol, the `reviewer` profile's model, charges:
-- $2 per million uncached input tokens;
-- $0.10 per million cached input tokens;
-- $10 per million output tokens, reasoning included.
-
-The daily budget behaves like about $1. Measured Sol reviews at `high` effort:
-
-| Review | Cost | Share of the day |
-|---|---|---|
-| A few small files | $0.01–0.02 | 1–2% |
-| About 70k tokens of input | about $0.29 | about 29% |
-| About 155k tokens of input, first message | about $0.42 | about 42% |
-| Its file round, seconds later | about $0.12 | about 12% |
-
-A file round sent seconds after the first answer reads most of the chat from cache. A round 2 is a new chat, so it
-costs about as much as the first round. [API notes](API-NOTES.md#6-threads-and-message-history-verified-live-2026-11-23)
+kai estimates the whole review before the first send. The estimate uses the assembled prompt, expected output and
+both scenarios for the possible file round. `--no-auto-files` removes the file-round scenario. The guard checks
+`--max-cost` as a percentage of a day's allowance, the reported balance in both pots and the profile's weekly draw
+cap. `--force` overrides these local checks. [Limits](limits.md#quota)
 
 **A review usually takes 2–8 minutes,** longer with a file round. `--timeout` applies to each message. The default is
 900 seconds.
@@ -176,7 +157,7 @@ costs about as much as the first round. [API notes](API-NOTES.md#6-threads-and-m
 | `-m, --model <id>` | Set the requested model ID. |
 | `-e, --effort <level>` | Set `low`, `medium` or `high` reasoning effort. |
 | `-p, --profile <name>` | Select a profile. The default is `reviewer`. |
-| `--max-cost <pct>` | Cap the first message's estimated share of the daily budget. |
+| `--max-cost <pct>` | Cap the whole review's estimated cost as a percentage of a day's allowance. |
 | `--allow-swap` | Permit an Economy Mode model swap. |
 | `--force` | Skip kai's cost and quota guards. Site limits still apply. |
 | `--max-input <chars>` | Refuse if the message would be longer than this. There's no limit by default. |
@@ -191,8 +172,8 @@ Web search is off for reviews.
 ## Big changes
 
 There's no size limit. At 150,000 estimated tokens or more, kai warns before sending, with a breakdown: the diff, the
-full files, the brief and guide, the previous report, and 8,000 tokens of fixed overhead. kai sends the material in
-full or refuses it with `--max-input`; it never trims it.
+full files, the brief and guide, the previous report, other prompt text and the model's estimated site overhead.
+The warning uses the estimator's first-send token count. kai sends the material in full or refuses it with `--max-input`.
 
 ## Reports
 
@@ -202,16 +183,17 @@ kai renders an accepted review as Markdown on stdout. With `--json`, the result 
 - `text`: the redacted raw answer. If no review was accepted, it holds the latest answer instead, and human mode
   prints it before the error;
 - `usage`: the tokens and USD of both messages together. `usage.usd` is `null` if either message's charge is unknown;
-- `cost`: the measured share of the daily (`dailyPct`) and site-bar (`combinedPct`) budgets, or `null` if kai couldn't
-  measure it;
-- `estimate`: kai's estimate for the first message;
+- `cost` holds the measured `dailyPct`, `weeklyPct`, `combinedPct` and `split` (`daily`, `weekly` or `both`).
+  It is `null` if kai couldn't measure it.
+- `estimate` holds the likely `dailyPct`, `combinedPct` and `weeklyDrawPct`, a USD range in `usd` (`low`, `likely`,
+  `high`), first-send `tokens` (`fresh`, `cached`, `output`) and the pricing `basis`.
 - `threadId`, `warnings`, `error`, `out` and `outFiles`.
 
 `--out review.md` writes `review.json` first, then `review.md`. Each write is independent, so one can succeed when
 the other fails. `--out review.json` writes only the JSON file. `outFiles` lists every file written, and `out` is set
 when the path you gave was written. The JSON file holds the review fields, `verdict`, `model`, `threadId`, `usage`,
 `error` and any `warnings`, plus `text` when there's no review. Without a review, the Markdown file shows the error
-and the answer.
+and the answer. The `Cost:` line shows exact USD when available and the measured share of each charged pot.
 
 ## Exit codes
 
@@ -226,7 +208,7 @@ review already accepted. The default `--fail-on fail` returns 10 for `FAIL`. Use
 | 2 | Sign-in failed, or the sign-in changed during the run. |
 | 3 | The budget guard refused the review before sending. |
 | 4 | The site reported quota exhaustion before a review arrived. |
-| 5 | A model swap was refused before sending, or the file round's answer came from a different model and there was no first review. |
+| 5 | A model swap was refused before sending, the file round's answer came from a different model and there was no first review, or the site refused the model in Economy Mode before a review arrived. |
 | 6 | The answer was cut off, and there was no review. |
 | 7 | The site's protocol changed, or the file round's answer couldn't be verified and there was no first review. |
 | 8 | A connection error stopped the run before a review arrived. |

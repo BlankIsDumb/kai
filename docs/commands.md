@@ -59,7 +59,7 @@ kai doctor --rediscover
 
 ### `quota`
 
-Show the daily, site-bar and weekly quota, reset times and Economy Mode. [Limits](limits.md)
+Show today's allowance, the weekly reserve, the combined total, reset times and Economy Mode. [Limits](limits.md)
 
 ```sh
 kai quota
@@ -67,8 +67,10 @@ kai quota
 
 ### `models`
 
-List model IDs, estimated costs and multipliers from past requests. `--sort name` is the default.
-Use `--sort cost` to sort by estimated weekly cost per message.
+List model IDs, the site's cost figures and the learned or seed input price in USD per million tokens.
+`--sort name` is the default. Use `--sort cost` to sort by the site's estimated weekly cost per message.
+`models --json` replaces `multiplier` with `inputUsdPerMTok` and `priceBasis`. This is a breaking JSON change.
+`inputUsdPerMTok` is `null` for a cold start. `priceBasis` is `learned`, `seed`, `site` or `default`.
 
 ```sh
 kai models --sort cost
@@ -107,9 +109,9 @@ kai chat --select CHAT_ID --history 4 --full
 | `-e, --effort <level>` | Set `low`, `medium` or `high` reasoning effort. |
 | `-p, --profile <name>` | Use a config profile. |
 | `--web` / `--no-web` | Enable or disable web search. |
-| `--max-cost <pct>` | Cap the estimated percentage of daily budget per message. |
+| `--max-cost <pct>` | Cap the estimated percentage of a day's allowance per message. |
 | `--allow-swap` | Permit an Economy Mode model swap. |
-| `--force` | Skip the budget guard and cost confirmation. Site limits still apply. |
+| `--force` | Skip local quota and cost refusals, including `--max-cost`, and all cost questions. Site limits still apply. |
 | `--lock-wait <sec>` | Set the request lock wait. The default is 600 seconds. |
 | `--timeout <sec>` | Set the stream timeout per message. The default is 900 seconds. |
 
@@ -127,8 +129,8 @@ kai chat --select CHAT_ID --history 4 --full
 | `/effort [low\|medium\|high]` | Show or change reasoning effort. |
 | `/reasoning [on\|off]` | Show or set whether to display thinking and history reasoning for this session. |
 | `/web [on\|off]` | Toggle or set web search. |
-| `/quota` | Refresh quota and show Economy Mode. |
-| `/cost` | Show session spending and refresh the remaining daily budget. |
+| `/quota` | Refresh today's allowance and the weekly reserve, and show the total and Economy Mode. |
+| `/cost` | Show session spending and refresh both quota pots. |
 | `/history [n]` | Show the last n messages. The default is 10 and the range is 1–500. |
 | `/list`, `/list --more`, `/list --search <text>` | List, page through or search chats. |
 | `/select <chat>` | Switch chats by ID or recent list number. |
@@ -173,9 +175,9 @@ echo "Explain how recursion works" | kai ask -
 | `-m, --model <id>` | Set the requested model ID. |
 | `-e, --effort <level>` | Set `low`, `medium` or `high` reasoning effort. |
 | `-p, --profile <name>` | Use a config profile. |
-| `--max-cost <pct>` | Cap the estimated percentage of daily budget. |
+| `--max-cost <pct>` | Cap the estimated percentage of a day's allowance. |
 | `--allow-swap` | Permit an Economy Mode model swap. |
-| `--force` | Skip kai's estimated cost guard and local quota check. Site limits still apply. |
+| `--force` | Override local quota and cost refusals, including `--max-cost` and the weekly draw cap. Site limits still apply. |
 | `--max-input <chars>` | Cap the assembled prompt. The default is 600,000 characters. |
 | `--lock-wait <sec>` | Set the request lock wait. The default is 600 seconds. |
 | `--no-lock` | Skip the request lock. |
@@ -309,9 +311,9 @@ kai review --brief docs/spec.md --base HEAD --out review.md
 | 0 | The command succeeded. |
 | 1 | Usage, API or internal error. |
 | 2 | Sign-in or authentication failed. |
-| 3 | The local budget guard blocked the request. |
-| 4 | The site reported that the quota was exhausted. |
-| 5 | The request encountered a model swap. |
+| 3 | The local guard refused the estimated cost or the site reports no quota left. |
+| 4 | The site refused the request because of a quota or model-availability problem. |
+| 5 | Economy Mode would swap the model or the site refused it in Economy Mode. |
 | 6 | The model response was truncated. |
 | 7 | The site no longer matches the expected protocol. |
 | 8 | A network error stopped the request. |

@@ -14,11 +14,13 @@ import { emptyResult, Output, type RequestResult, type ReviewFields } from '../o
 import { paths, writeAtomic } from '../paths.js';
 import { reviewRequestedAttachment } from '../util/attachments.js';
 import { fileBlock, inputGuard, portablePath } from '../util/files.js';
-import { appendHistory, exactUsage, historyTurn, readHistory, round, totalUsage, type Turn, type Usage } from '../util/history.js';
+import { preSendContext } from '../util/conversation.js';
+import { appendHistory, exactUsage, formatCost, historyTurn, readHistory, round, totalUsage, type Turn, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
 import { assembleReview, bigReviewWarning, inlineReview, outside, parseReview, renderReview, reviewParts, reviewSidecar,
   type FileRound, type RequestedFile, type ReviewInput } from '../util/review.js';
-import { isTerminal, measure, preflight, PreflightBudgetError, type AskOptions, type SharedOptions } from './request.js';
+import { enforceBudget, historyEstimate, isTerminal, measure, preflight, preflightWarnings, resultEstimate,
+  type AskOptions, type SharedOptions } from './request.js';
 
 export type ReviewOptions = Pick<AskOptions, 'model' | 'effort' | 'profile' | 'maxCost' | 'timeout' | 'allowSwap'> & ReviewInput & {
   out?: string; maxFindings?: number; noAutoFiles?: boolean;
@@ -28,7 +30,7 @@ export type ReviewOptions = Pick<AskOptions, 'model' | 'effort' | 'profile' | 'm
 type ReviewResult = RequestResult & ReviewFields;
 type Material = Awaited<ReturnType<typeof assembleReview>>;
 type Parsed = ReturnType<typeof parseReview>;
-type Sent = { stream: ChatStream; startedAt: number; match?: Turn; usage?: Usage | null };
+type Sent = { stream: ChatStream; startedAt: number; chars: number; match?: Omit<Turn, 'chars'>; usage?: Usage | null };
 type ReviewStart = { user: Pick<Message, 'messageId' | 'createdAt'>; answerId: string | null };
 type Answer = { sent: Sent; parsed: Parsed } & (
   { kind: 'review' | 'request' | 'invalid' | 'cut off' } | { kind: 'send error'; error: KaiError }
@@ -112,7 +114,7 @@ async function saveReview(
   const jsonOnly = extension.toLowerCase() === '.json';
   await write(jsonOnly ? path : path.slice(0, path.length - extension.length) + '.json', reviewSidecar(result, redact));
   if (jsonOnly) return;
-  const cost = result.cost ? result.cost.dailyPct + '% day / ' + result.cost.combinedPct + '% week' : 'n/a';
+  const cost = formatCost(result.cost, result.usage?.usd);
   const requested = result.review.requestedFiles.map(({ path, sent, reason }) => path + ' (' + (sent ? 'sent' : reason) + ')');
   const fields = {
     Date: new Date().toISOString(), Model: result.model, 'Model used': result.modelUsed, Effort: result.effort,
@@ -191,7 +193,7 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
 
   let data: SiteData | undefined;
   let quota: Quota | undefined;
-  let estimate: ReturnType<typeof preflight>['estimated'] | undefined;
+  let estimate: ReturnType<typeof preflight> | undefined;
   let epoch: Auth['store']['loadedEpoch'];
   let material: Material | undefined;
   let chars = 0;
@@ -252,13 +254,9 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
     const prompt = inlineReview(material, options.maxFindings);
     chars = prompt.length;
     if (shared.maxInput !== undefined) inputGuard(prompt, shared.maxInput, false);
-    const sizeWarning = bigReviewWarning(reviewParts(material));
-    if (sizeWarning) warn(sizeWarning);
-
     if (shared.lock) release = await takeLock(storage.lock, shared.lockWait, signal, error => lockLost.abort(error));
     await auth.reload();
     await auth.ensure();
-    epoch = store.loadedEpoch;
     const discovery = new Discovery(storage.endpoints, http, warn);
     const threads = new Threads(discovery);
     data = new SiteData(discovery);
@@ -266,13 +264,21 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
       data.quota(), data.estimates(), data.economy(), readHistory(storage.history),
     ] as const);
     quota = result.quota.before = before;
-    const checked = preflight({
-      quota, estimates, economy, history, model: selected.model, chars,
-      maxCost: selected.maxCost, force: !!shared.force, allowSwap: !!options.allowSwap, warn,
+    const checked = estimate = preflight({
+      quota, estimates, economy, history, model: selected.model, command: 'review',
+      pre: { v: 1, textChars: chars, attachments: 0, binaryAttachments: 0,
+        ...preSendContext(true, selected.model), autoFiles: !options.noAutoFiles },
+      maxCost: selected.maxCost, weeklyCap: selected.weeklyCap, allowSwap: !!options.allowSwap, warn,
+      onEstimate: estimated => {
+        const sizeWarning = bigReviewWarning(reviewParts(material!), chars, estimated);
+        if (sizeWarning) warn(sizeWarning);
+      },
     });
-    estimate = checked.estimated;
+    epoch = store.loadedEpoch;
     swapped = checked.swapped;
-    result.estimate = { dailyPct: estimate.dailyPct, combinedPct: estimate.combinedPct };
+    result.estimate = resultEstimate(checked);
+    preflightWarnings(checked, warn, { goingAhead: !!shared.force || checked.guard.fired.length === 0 });
+    enforceBudget(checked, !!shared.force);
 
     const beforeSend = () => {
       signal.throwIfAborted();
@@ -283,7 +289,7 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
         if (event.type === 'tool') progress?.stopSpinner();
         if (event.type !== 'text') output.event(event);
       }, redact);
-      const sent = { stream, startedAt: Date.now() };
+      const sent = { stream, startedAt: Date.now(), chars: text.length };
       let error: KaiError | undefined;
       try {
         beforeSend();
@@ -292,7 +298,9 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
         sentMessages.push(sent);
         sentChars += text.length;
         await sendChat(http, stream, {
-          model: selected.model, effort: selected.effort, prompt: text, thread, web: false, requireAccepted: true, signal, beforeSend,
+          model: selected.model, effort: selected.effort, prompt: text, thread, web: false, requireAccepted: true, signal,
+          // Both sends belong to the review's original sign-in, including HTTP retries.
+          beforeSend,
         }, options.timeout);
       } catch (cause) {
         error = requestFailure(cause);
@@ -403,10 +411,6 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
       }
     }
   } catch (cause) {
-    if (cause instanceof PreflightBudgetError) {
-      const { dailyPct, combinedPct } = cause.estimated;
-      result.estimate = { dailyPct, combinedPct };
-    }
     const error = requestFailure(cause);
     if (accepted) warn(error.message);
     else stop = error;
@@ -449,7 +453,7 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
     if (sentMessages.length && data && quota) {
       if (!runSignal.aborted) {
         let measurementError: unknown;
-        try { await measure(data, quota, result, signal); }
+        try { await measure(data, quota, result, signal, warn); }
         catch (error) { measurementError = error; }
         if (auth?.store.loadedEpoch !== epoch || lockLost.signal.aborted) {
           result.cost = null;
@@ -471,18 +475,19 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
         }
         if (result.usage.modelId !== null) result.usage.modelId = redact(result.usage.modelId);
       }
-      const turns = sentMessages.map(({ match }) => match ? {
-        ...match, messageId: match.messageId === null ? null : redact(match.messageId),
-        modelId: match.modelId === null ? null : redact(match.modelId),
-      } : historyTurn([], [], redact));
+      const turns = sentMessages.map(({ match, chars }) => ({
+        ...(match ? {
+          ...match, messageId: match.messageId === null ? null : redact(match.messageId),
+          modelId: match.modelId === null ? null : redact(match.modelId),
+        } : historyTurn([], [], redact)), chars,
+      }));
       result.durationSec = round((performance.now() - start) / 1000);
       const error = exitError();
       try {
         await appendHistory(storage.history, {
           ts: new Date().toISOString(), cmd: 'review', model: redact(result.model!), effort: result.effort!,
           modelUsed: result.modelUsed, threadId: result.threadId, promptChars: sentChars,
-          estimatedCombinedPctRaw: estimate!.raw, estimatedTokens: Math.round(estimate!.tokens),
-          estimatedCombinedPct: result.estimate.combinedPct, cost: result.cost, usage: result.usage, durationSec: result.durationSec,
+          ...historyEstimate(estimate!), fileRound, cost: result.cost, usage: result.usage, durationSec: result.durationSec,
           finishReason: result.finishReason, swapped, ok: !error, sends: turns.length, turns,
           ...(error ? { errorCode: error.code } : {}),
         });

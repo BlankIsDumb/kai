@@ -2,10 +2,9 @@
 
 ## Quota
 
-`kai quota` shows the daily bucket, the site-bar (combined) bucket, the separate weekly bucket and reset times.
-The site bar is the figure shown on the website. In measurements on 2026-11-23 the daily cap behaved like
-about $1 USD and the site bar like about $6 USD. The separate weekly bucket stayed flat during those measurements.
-The site reserves budget during a request and can take a few seconds to settle the charge. [API notes](API-NOTES.md#4-quota-semantics-measured-2026-11-23)
+`kai quota` shows today's allowance, the weekly reserve and their combined total, which is the figure in the
+site's header. Requests draw from today first, then the reserve. Each quota bucket has its own reported reset time.
+The site reserves some quota during a request and can take a few seconds to settle the final charge. [API notes](API-NOTES.md#4-quota-semantics-measured-2026-12-07)
 
 ```sh
 kai quota
@@ -13,17 +12,28 @@ kai models --sort cost
 kai config set defaults.maxCost 20
 ```
 
-kai estimates the cost before it sends: once for `ask`, once for each `kai chat` message, and once for a review,
-before its first message. The budget guard refuses the request if the daily or site-bar quota is used up, or if the
-estimate exceeds what's left of the daily budget. In `kai chat`, a message estimated at 5% of the daily budget or
-more asks you to confirm first.
+kai estimates input, cache and output costs before sending. A review estimate covers the possible file round.
+The likely estimate drives the guard. With attached `ask` requests under the lock, kai checks again after upload.
 
-- **Set your own cap** with `defaults.maxCost`, a profile's `maxCost` or `--max-cost <pct>`, as a percentage of the
-  daily budget.
-- **Estimates are rough and can read low.** kai prices the input only, adjusted by recent measured costs. It doesn't
-  price the model's output. Reviews write a lot of output, and measured reviews cost about twice kai's estimate.
-  [Cost and time](reviews.md#cost-and-time)
-- **`--force` skips kai's guard.** The site's own limits still apply.
+- `--max-cost <pct>`, `defaults.maxCost` and a profile's `maxCost` all cap the estimate as a percentage of a day's
+  allowance. This cap refuses the request in every mode.
+- When the site reports no quota left or the estimate exceeds the balance of both pots, `ask` and `review`
+  refuse and `chat` asks whether to send.
+- `ask` and `review` refuse a weekly draw above `weeklyCap`. The default is 20%. Set it to `none` to disable
+  that check, or 0 to refuse any draw on the reserve. `chat` asks at a draw of 5% of the week or more.
+- `chat` also asks at 5% of a day's allowance or more. Set `chat.confirmCost` to `off` to disable this question.
+- `--force` skips all budget refusals and cost questions. Economy Mode checks, model validation, secret-file
+  confirmation and server limits still apply.
+
+kai warns when it expects to use the weekly reserve, when quota is low, and when the estimate uses the long-prompt
+price step or has little pricing history. A forced send above the reported balance warns that the site may refuse or
+cut it off. [Configuration](config.md#keys)
+
+## Tuning the estimate
+
+The tuning table in `src/util/estimate.ts` holds the seed prices, learner windows and assumptions. Replay a local
+history export with `npm run backtest -- history.jsonl`. Add `--tuning tuning.json` to compare a partial JSON
+override against the built-in table. The replay prints prices and errors without chat IDs or message text.
 
 ## Site upload limits
 
@@ -53,6 +63,9 @@ kai doctor --rediscover
 - Start with `kai doctor`. It checks the local setup, session, token and site protocol.
 - If sign-in expires or the site rejects a saved password, sign in again with `kai login --save`.
   Use the browser fallback with Chrome, Edge or Playwright Chromium if the SSO page changed.
+- If the site fails before answering in a chat with an image, switch models and ask again. On 2026-12-07,
+  `gemini-4-argon` failed with image attachments and on later messages in the same chat. Another model could
+  use the saved image. Try reattaching only if it can't see it.
 - If kai reports that the site changed, try `kai doctor --rediscover`. Site updates can break the unofficial interface.
   Report kai issues in this project.
 - `kai status` shows local paths. Request metadata and usage are in `history.jsonl` under the data directory.

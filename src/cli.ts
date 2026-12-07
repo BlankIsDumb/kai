@@ -63,7 +63,7 @@ function requestCompatibilityOptions(command: Command, hidden = false, review = 
     lockWait.default(600);
   }
   for (const option of [maxInput, lockWait, new Option('--no-lock', 'skip the request lock'),
-    new Option('--force', 'skip the cost and quota guards')]) {
+    new Option('--force', 'override the estimated-cost and quota guards')]) {
     command.addOption(hidden ? option.hideHelp() : option);
   }
   return command;
@@ -84,8 +84,8 @@ function requestOptions(command: Command, review = false) {
     .option('-m, --model <id>', 'requested model')
     .addOption(new Option('-e, --effort <level>', 'reasoning effort').choices(['low', 'medium', 'high']))
     .option('-p, --profile <name>', 'use a config profile')
-    .option('--max-cost <pct>', review ? 'maximum estimated percent of the daily budget for the first message'
-      : 'maximum estimated percent of the daily budget', numeric('Max cost', 0))
+    .option('--max-cost <pct>', review ? "cap the whole review's estimated cost as a percent of a day's allowance"
+      : "cap the estimated cost as a percent of a day's allowance", numeric('Max cost', 0))
     .option('--allow-swap', 'permit an Economy Mode swap')
     .option('--timeout <sec>', 'chat stream timeout', numeric('Timeout', 1, 2_147_483, true), 900);
 }
@@ -142,7 +142,7 @@ program.command('chat').description('Open an interactive chat (new, or --select 
   .option('-p, --profile <name>', 'use a config profile')
   .option('--web', 'enable the web_search tool')
   .option('--no-web', 'disable web search from the selected config')
-  .option('--max-cost <pct>', 'maximum estimated percent of the daily budget per message', numeric('Max cost', 0))
+  .option('--max-cost <pct>', "cap the estimated cost per message as a percent of a day's allowance", numeric('Max cost', 0))
   .option('--allow-swap', 'permit an Economy Mode swap')
   .option('--force', 'skip the budget guard and cost confirmation')
   .addOption(lockWaitOption().default(600))
@@ -206,7 +206,7 @@ manage(program.command('logout').description('Clear local session cookies')
   .addOption(lockWaitOption('seconds to wait for the request lock (default: 600)'))
   .option('--forget', 'also remove saved credentials'));
 manage(program.command('status').description('Check your session and show local paths'));
-manage(program.command('quota').description('Show the remaining daily, site-bar and weekly quota'));
+manage(program.command('quota').description("Show today's allowance, weekly reserve and combined quota"));
 manage(program.command('models').description('List model costs')
   .addOption(new Option('--sort <order>', 'sort rows').choices(['cost', 'name']).default('name')));
 manage(program.command('doctor').description('Check local setup and site compatibility')

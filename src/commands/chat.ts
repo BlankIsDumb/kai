@@ -20,6 +20,9 @@ import { paths } from '../paths.js';
 import { renderEnabled } from '../render/width.js';
 import { abortable } from '../util/abortable.js';
 import { ChatReferences, parseChatRef } from '../util/chatref.js';
+import { historyHasImage } from '../util/conversation.js';
+import { potSizes, tuning } from '../util/estimate.js';
+import { formatPercent, readHistory } from '../util/history.js';
 import type { AskOptions, SharedOptions } from './request.js';
 
 type ChatOptions = Pick<AskOptions, 'model' | 'effort' | 'profile' | 'maxCost' | 'timeout' | 'allowSwap' | 'web' | 'raw' | 'reasoning'> &
@@ -51,7 +54,8 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
 
   const status = (model = state.model) => model + ' · ' + state.effort +
     (state.web ? ' · web' : '') + (state.staged.length ? ' · +' + stagedCount(state.staged.length) : '') +
-    (Number.isFinite(state.dailyRemaining) ? ' · ' + Math.round(state.dailyRemaining) + '%' : '');
+    (Number.isFinite(state.dailyRemaining) ? ' · ' + Math.round(state.dailyRemaining) + '%' : '') +
+    (state.dailyRemaining < tuning.dailyLowPct ? ' · week ' + Math.round(state.weeklyRemaining) + '%' : '');
   const prompt = () => render.rendered ? render.terminalStyle.user('▌') + ' '
     : render.terminalStyle.dim(status(render.safeLine(state.model)) + ' ') + render.terminalStyle.bold('› ');
   const complete = async (error?: Error) => {
@@ -180,7 +184,8 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
 
     let threadId: string | null = null;
     let title = '';
-    let last = { model: null as string | null, contextTokens: 0 };
+    let last = newestAssistant([]);
+    let imageStatus: ChatState['imageStatus'] = 'no';
     if (options.select !== undefined) {
       const thread = await refs.resolveChat(options.select);
       const messages = await threads.getMessages(thread.id);
@@ -188,8 +193,11 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
       threadId = thread.id;
       title = thread.title;
       last = newestAssistant(messages);
+      imageStatus = historyHasImage(messages) ? 'yes' : 'no';
     }
-    const [quota, rawEstimates, economy] = await allSettledOrThrow([data.quota(true), data.estimates(), data.economy()] as const);
+    const [quota, rawEstimates, economy, history] = await allSettledOrThrow([
+      data.quota(true), data.estimates(), data.economy(), readHistory(storage.history),
+    ] as const);
     signal.throwIfAborted();
     const estimates = chatEstimates(rawEstimates, redact);
     let model = selected.model;
@@ -200,16 +208,20 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     }
     model = matchModel(model, estimates, redact, true);
 
+    const { model: _lastUsed, ...context } = last;
     const dailyRemaining = quota.daily.remainingPercent;
+    const weeklyRemaining = quota.weekly.remainingPercent;
     const state: ChatState = {
-      ...selected, model, threadId, contextTokens: last.contextTokens, previousStopped: new Set(), reasoning: !!options.reasoning,
+      ...selected, ...context, model, threadId, imageStatus, previousStopped: new Set(), reasoning: !!options.reasoning,
       dailyRemaining, dailyAtStart: dailyRemaining, estimates, economy, count: 0, usdMicros: 0,
+      weeklyRemaining, weeklyAtStart: weeklyRemaining, pots: potSizes(history),
+      confirmCost: config.chat.confirmCost, budgetNotices: new Set(),
       unknownCost: 0, reloadBeforeTurn: false, pendingUsage: [],
       base, title, staged: [], autopull: config.chat.autopull, lastWritten: null,
     };
     if (options.select !== undefined) render.out('');
     render.out('kai chat · ' + render.safeLine(model) + ' · effort ' + selected.effort + ' · web ' +
-      (selected.web ? 'on' : 'off') + ' · today ' + dailyRemaining.toFixed(1) + '% left' +
+      (selected.web ? 'on' : 'off') + ' · today ' + formatPercent(dailyRemaining) + ' left · week ' + formatPercent(weeklyRemaining) + ' left' +
       '\n/help for commands · Enter sends · \\ + Enter for a new line · Ctrl-C stops an answer · Ctrl-D exits\n');
     return await chatLoop(state, { auth, data, discovery, threads, refs, storage, render }, options, signal);
   } catch (cause) {

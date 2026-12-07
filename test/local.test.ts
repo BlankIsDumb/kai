@@ -6,7 +6,9 @@ import { getConfig, loadConfig, preferences, saveConfig, setConfig } from '../sr
 import { KaiError, type ErrorCode } from '../src/errors.js';
 import { paths, writeAtomic } from '../src/paths.js';
 import { inlineFiles, portablePath, pullPath } from '../src/util/files.js';
-import { estimateCost, historyTurn, modelMultiplier } from '../src/util/history.js';
+import { historyTurn } from '../src/util/history.js';
+import { estimate, modelPrice, potSizes, tuning } from '../src/util/estimate.js';
+import type { PreSend } from '../src/util/history.js';
 import { assembleReview, diffPaths, inlineReview, runGit, verdict } from '../src/util/review.js';
 import { takeLock } from '../src/util/lock.js';
 
@@ -42,7 +44,7 @@ test('config get/set/list, built-in profiles, precedence and effort validation',
   await saveConfig(configFile, config);
   expect(JSON.parse(await readFile(configFile, 'utf8'))).toEqual(config);
   expect(preferences(await loadConfig(configFile), 'reviewer', { effort: 'low', web: false })).toEqual({
-    model: 'another', effort: 'low', maxCost: 2, web: false,
+    model: 'another', effort: 'low', maxCost: 2, weeklyCap: 20, web: false,
   });
   expect(() => setConfig(config, 'profiles.reviewer.effort', 'max')).toThrow(KaiError);
   expect(() => setConfig(config, 'auth.password', 'fake')).toThrow(KaiError);
@@ -93,74 +95,60 @@ test('rejects workspace path escapes on Windows and macOS', async () => {
   });
 });
 
+const priceTable = { ...tuning, seeds: {}, rateWindow: 10, rateMinSamples: 3 };
+const rated = (usdMicros: number, model = 'demo-a') => ({
+  cmd: 'ask', model, sends: 1, turns: [{
+    matched: true, usdMicros, promptTokens: 100, noCacheTokens: 100, cacheReadTokens: 0, completionTokens: 10,
+  }],
+});
+const pre: PreSend = { v: 1, textChars: 400_000, attachments: 0, binaryAttachments: 0, newChat: true,
+  contextTokens: null, priorPromptTokens: null, secondsSinceLastAnswer: null,
+  sameModel: null, autoFiles: null, siteRate: 0, historyRows: 0 };
+
 test('models and budgets use fallback values and historical medians', () => {
-  expect(estimateCost(400000, 2, [], 'm')).toEqual({ raw: 2, tokens: 100000, combinedPct: 10, dailyPct: 60 });
-  const row = (combinedPct: number, dailyPct: number, model = 'm', ok = true) => ({
-    model, ok, estimatedCombinedPctRaw: 1, cost: { dailyPct, combinedPct },
-  });
-  const history = Array.from({ length: 10 }, (_, i) => row(i + 1, (i + 1) * 7));
-  expect(estimateCost(400000, 2, [row(1, 7), ...history, row(99, 693, 'other'), row(9999, 1, 'm', false)], 'm'))
-    .toEqual({ raw: 2, tokens: 100000, combinedPct: 11, dailyPct: 77 });
-  expect(estimateCost(400000, 2, [row(0, 0)], 'm')).toEqual({ raw: 2, tokens: 100000, combinedPct: 10, dailyPct: 60 });
+  expect(modelPrice([], 'demo-a', priceTable)).toMatchObject({ basis: 'default', inRate: 1e-6 });
+  expect(modelPrice([rated(150), rated(450), rated(300)], 'demo-a', priceTable))
+    .toMatchObject({ basis: 'learned', inRate: 2e-6 });
+  expect(estimate({ ...pre, siteRate: 2 }, { command: 'ask', model: 'demo-a', history: [], tuning: priceTable }))
+    .toMatchObject({ basis: 'site' });
 });
 
-test('cheap swapped and failed runs cannot lower the next estimate', () => {
-  const successful = { model: 'm', ok: true, estimatedCombinedPctRaw: 1, cost: { dailyPct: 40, combinedPct: 5 } };
-  const cheap = { ...successful, cost: { dailyPct: 0.1, combinedPct: 0.1 } };
-  const history = [successful, { ...cheap, swapped: true }, { ...cheap, swapped: false, ok: false }];
-  expect(estimateCost(400000, 2, history, 'm')).toEqual({ raw: 2, tokens: 100000, combinedPct: 10, dailyPct: 80 });
+test('swapped turns cannot lower the next price and failed output cannot train the output learner', () => {
+  const row = rated(300);
+  const history = [...Array(3).fill(row), ...Array(10).fill({ ...rated(3), swapped: true }),
+    { ...row, errorCode: 'API_ERROR', turns: [{ ...row.turns[0], completionTokens: 8000 }] }];
+  expect(estimate(pre, { command: 'ask', model: 'demo-a', history, tuning: priceTable }))
+    .toMatchObject({ basis: 'learned', tokens: { output: 10 } });
 });
 
-test('chat rows do not displace measured costs or contribute to calibration', () => {
-  const ask = { cmd: 'ask', model: 'm', ok: true, estimatedCombinedPctRaw: 1, cost: { combinedPct: 2, dailyPct: 14 } };
-  const chat = { ...ask, cmd: 'chat', cost: null };
-  const history = [ask, ...Array.from({ length: 10 }, () => chat)];
-  expect(modelMultiplier(history, 'm', 2)).toBe(2);
-  expect(estimateCost(400000, 2, [...history, { ...chat, cost: { combinedPct: 8, dailyPct: 8 } }], 'm'))
-    .toEqual({ raw: 2, tokens: 100000, combinedPct: 4, dailyPct: 28 });
+test('chat rows do not displace pot-size samples but can train prices', () => {
+  const row = { ...rated(300), cost: { dailyPct: 20, combinedPct: 5, split: 'daily' }, usage: { usd: .4 } };
+  const history = [...Array(5).fill(row), ...Array(20).fill({ ...row, cmd: 'chat', cost: null })];
+  expect(potSizes(history, priceTable)).toEqual({ dailyUsd: 2, weeklyUsd: 6, totalUsd: 8 });
+  expect(modelPrice(history, 'demo-a', priceTable)).toMatchObject({ basis: 'learned', samples: 10 });
 });
 
-test('cost calibration ignores tiny asks and derives legacy token counts from each model rate', () => {
-  const sol = 'gpt-6-1-sol';
-  const luna = 'gpt-6-luna';
-  const row = (model: string, raw: number, actual: number) => ({
-    cmd: 'ask', model, ok: true, estimatedCombinedPctRaw: raw, cost: { combinedPct: actual },
-  });
-  const history = [row(luna, 0.0000095, 0.004), ...[
-    [0.012, 13], [0.1, 6.6], [0.733, 2.0], [1.587, 2.5], [1.398, 3.38],
-  ].map(([raw, multiplier]) => row(sol, raw!, raw! * multiplier!))];
-  expect(modelMultiplier(history, sol, 1.9)).toBe(2.5);
-  expect(modelMultiplier(history, luna, 0.2)).toBeUndefined();
-  expect(modelMultiplier(history, sol)).toBeUndefined();
-  expect(estimateCost(400000, 1.9, history, sol).combinedPct).toBe(4.75);
-  expect(estimateCost(400000, 0.2, history, luna).combinedPct).toBe(1);
+test('rate calibration skips missing usage and the stepped regime, but accepts short billed turns', () => {
+  const row = rated(300);
+  const history = [row, row, row, { ...row, turns: undefined }, { ...row, turns: [{ ...row.turns[0],
+    promptTokens: 300_000, noCacheTokens: 300_000 }] }, rated(8, 'demo-b')];
+  expect(modelPrice(history, 'demo-a', priceTable)).toMatchObject({ basis: 'learned', samples: 3, inRate: 2e-6 });
+  expect(modelPrice(history, 'demo-b', priceTable)).toMatchObject({ basis: 'default', samples: 1 });
 });
 
-test('takes the last ten qualifying samples and prefers stored token estimates', () => {
-  const sample = (multiplier: number, estimatedTokens = 20_000) => ({
-    cmd: 'review', model: 'm', ok: true, estimatedTokens, estimatedCombinedPctRaw: 1, cost: { combinedPct: multiplier },
-  });
-  const recent = Array.from({ length: 10 }, (_, i) => sample(i + 1));
-  const tiny = Array.from({ length: 12 }, () => sample(900, 19_999));
-  const history = [sample(100), ...recent, ...tiny, { ...sample(800), cost: null }];
-  expect(modelMultiplier(history, 'm', 10)).toBe(5.5);
-  expect(modelMultiplier([sample(2)], 'm', 0)).toBe(2);
-  expect(modelMultiplier(tiny, 'm', 1)).toBeUndefined();
+test('takes the last ten qualifying turns and skips incoherent token splits', () => {
+  const recent = Array.from({ length: 10 }, (_, i) => rated((i + 1) * 150));
+  const invalid = { ...rated(900), turns: [{ ...rated(900).turns[0], cacheReadTokens: 50 }] };
+  const history = [rated(150_000), ...recent, ...Array(12).fill(invalid)];
+  expect(modelPrice(history, 'demo-a', priceTable).inRate).toBeCloseTo(5.5e-6, 14);
 });
 
-test('multiplier training skips multi-send rows but counts legacy rows inside the ten-sample window', () => {
-  const row = (combinedPct: number) => ({
-    cmd: 'review', model: 'm', ok: true, estimatedTokens: 20_000, estimatedCombinedPctRaw: 1,
-    cost: { combinedPct, dailyPct: combinedPct * 7 },
-  });
-  const single = Array.from({ length: 9 }, (_, i) => ({ ...row(i + 2), sends: 1 }));
-  const multi = { ...row(100), sends: 2, usage: null, cost: { combinedPct: 100, dailyPct: 800 } };
-  const history = [row(50), row(1), ...single.flatMap(sample => [multi, sample]), multi];
-  expect(modelMultiplier(history, 'm')).toBe(5.5);
-  expect(modelMultiplier([multi], 'm')).toBeUndefined();
-  expect(estimateCost(400_000, 2, [multi], 'm')).toEqual({ raw: 2, tokens: 100_000, combinedPct: 10, dailyPct: 80 });
+test('price training handles separate billed turns in multi-send rows and skips older rows without turns', () => {
+  const row = rated(300);
+  const second = { ...rated(600).turns[0], modelId: 'provider/demo.a' };
+  const history = [{ ...row, turns: undefined }, { ...row, cmd: 'review', sends: 2, turns: [...row.turns, second] }, row];
+  expect(modelPrice(history, 'demo-a', priceTable)).toMatchObject({ basis: 'learned', samples: 3, inRate: 2e-6 });
 });
-
 test('recorded turns match the proposed ID and treat malformed or missing usage fields as null', () => {
   const malformed = { modelId: 5, usdMicros: '55', promptTokens: NaN, completionTokens: Infinity, reasoningTokens: 0 };
   const assistant: Message = {
@@ -196,13 +184,15 @@ test('recorded turn gaps use the nearest prior assistant finish in list order', 
   expect(gap([user, system, answer])).toBeNull();
 });
 
-test('daily to combined ratio ignores rounded costs below 0.05 percent', () => {
-  const row = (combinedPct: number, dailyPct: number) => ({ cmd: 'ask', model: 'm', ok: true, cost: { combinedPct, dailyPct } });
-  const tiny = [row(0.04, 2), row(0.001, 0.5)];
-  expect(estimateCost(400000, 2, tiny, 'm').dailyPct).toBe(60);
-  expect(estimateCost(400000, 2, [...tiny, row(0.05, 0.4)], 'm').dailyPct).toBe(80);
+test('pot size learners ignore below-floor percentage changes', () => {
+  const row = (combinedPct: number, dailyPct: number) => ({
+    cmd: 'ask', cost: { combinedPct, dailyPct, split: 'daily' }, usage: { usd: 0.05 },
+  });
+  const tiny = Array(7).fill(row(.09, .49));
+  expect(potSizes(tiny, priceTable)).toEqual({ dailyUsd: 1, weeklyUsd: 5, totalUsd: 6 });
+  expect(potSizes([...tiny, ...Array(5).fill(row(.5, 2.5))], priceTable))
+    .toEqual({ dailyUsd: 2, weeklyUsd: 8, totalUsd: 10 });
 });
-
 test.each([
   ['VERDICT: PASS', 'PASS'], ['preamble\n**Verdict:** pass with issues\nVERDICT: FAIL', 'PASS WITH ISSUES'],
   ['**VERDICT**: FAIL', 'FAIL'], ['No verdict here.', 'UNKNOWN'],

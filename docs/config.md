@@ -27,6 +27,7 @@ Set `KAI_HOME` to use one directory for both config and data. `kai status` shows
 | `chat.confirmCost` | `on` or `off` | `on` | Confirm chat messages at 5% of a day's allowance or more. Weekly draw and quota confirmations still apply when off. |
 | `display.markdown` | `on` or `off` | `on` | Format answers in the terminal with word wrapping, tables and Markdown styling. |
 | `display.theme` | `default`, `light` or `basic` | `default` | `default` uses the accent palette on the terminal's background. `light` uses darker accents for light terminals. `basic` uses the original ANSI styling and is also the fallback at 16 colours or fewer. |
+| `display.longWords` | `keep` or `break` | `keep` | `keep` leaves words wider than the window whole, so long URLs stay clickable and copyable in one piece. `break` splits them at the window edge. |
 | `auth.username` | String or `none` | `none` | Saved sign-in username. `kai login --save` sets it. |
 
 Boolean values also accept `true`, `false`, `yes` and `no`. Boolean and effort words are case-insensitive.

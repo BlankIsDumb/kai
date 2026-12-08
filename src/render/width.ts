@@ -148,7 +148,51 @@ export function rowBreakTokens(row: Row, text = rowText(row)) {
   return breakTokens(breakable);
 }
 
-export function wrap(row: Row, width: number): Row[] {
+// A newline span is an inline break introduced by the scanner. Source
+// newlines have already been consumed by the block parser.
+export function inlineRows(row: Row): Row[] {
+  if (!row.some(piece => piece.text === '\n')) return [row];
+  const rows: Row[] = [[]];
+  for (const piece of row) {
+    if (piece.text === '\n') rows.push([]);
+    else rows.at(-1)!.push(piece);
+  }
+  const trim = (pieces: Row, fromStart: boolean) => {
+    let index = fromStart ? 0 : pieces.length - 1;
+    while (pieces[index]) {
+      const piece = pieces[index]!;
+      const text = fromStart ? piece.text.trimStart() : piece.text.trimEnd();
+      if (text) {
+        if (text !== piece.text) pieces[index] = { ...piece, text };
+        break;
+      }
+      index += fromStart ? 1 : -1;
+    }
+    return fromStart ? pieces.slice(index) : pieces.slice(0, index + 1);
+  };
+  for (let i = 0; i < rows.length; i++) {
+    if (i) rows[i] = trim(rows[i]!, true);
+    if (i < rows.length - 1) rows[i] = trim(rows[i]!, false);
+  }
+  let start = 0;
+  let end = rows.length;
+  while (start < end && !rows[start]!.length) start++;
+  while (end > start && !rows[end - 1]!.length) end--;
+  return start === end ? [[]] : rows.slice(start, end);
+}
+
+export type LongWords = 'keep' | 'break';
+
+export function wrap(row: Row, width: number, longWords: LongWords = 'keep'): Row[] {
+  // A single ASCII token has no dictionary breaks, and each byte occupies
+  // one column. This is common for short prose and replayed literal lines.
+  const piece = row[0];
+  if (row.length === 1 && piece && /^[\x21-\x7e]+$/.test(piece.text) &&
+    (longWords === 'keep' || piece.text.length <= width)) return [[{ ...piece }]];
+  return inlineRows(row).flatMap(part => wrapLine(part, width, longWords));
+}
+
+function wrapLine(row: Row, width: number, longWords: LongWords): Row[] {
   const text = rowText(row);
   const tokens = rowBreakTokens(row, text);
   if (!tokens.length) return [[]];
@@ -169,16 +213,43 @@ export function wrap(row: Row, width: number): Row[] {
     }
     rows.push(result);
   };
-  let { start, end, width: used } = tokens[0]!;
-  for (let index = 1; index < tokens.length; index++) {
-    const token = tokens[index]!;
-    const next = used + displayWidth(text.slice(end, token.start)) + token.width;
-    if (next > width) {
+  let start = tokens[0]!.start;
+  let end = start;
+  let used = 0;
+  for (const token of tokens) {
+    const gap = displayWidth(text.slice(end, token.start));
+    const next = used + gap + token.width;
+    if (end > start && next > width) {
       emit(start, end);
       start = token.start;
       used = token.width;
     } else used = next;
     end = token.end;
+    if (longWords !== 'break' || token.width <= width) continue;
+
+    // Advance through the token once. The emit cursor preserves styles even
+    // when a grapheme crosses a span boundary, and the last piece stays open.
+    const word = text.slice(token.start, end);
+    if (/^[\x20-\x7e]+$/.test(word)) {
+      const size = Math.max(1, Math.floor(width));
+      while (end - start > size) {
+        emit(start, start + size);
+        start += size;
+      }
+      used = end - start;
+    } else {
+      used = 0;
+      for (const { index, segment } of segments(word)) {
+        const at = token.start + index;
+        const cells = graphemeWidth(segment);
+        if (at > start && (used + cells > width || used > width)) {
+          emit(start, at);
+          start = at;
+          used = 0;
+        }
+        used += cells;
+      }
+    }
   }
   emit(start, end);
   return rows;

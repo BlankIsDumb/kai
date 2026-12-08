@@ -6,7 +6,7 @@ import { readObject, type KaiError, type ErrorCode } from './errors.js';
 import { safeMetadata } from './render/markdown.js';
 import { StreamRenderer } from './render/stream.js';
 import { themeStyle, type Theme } from './render/theme.js';
-import { usableWidth } from './render/width.js';
+import { usableWidth, type LongWords } from './render/width.js';
 import type { PriceBasis } from './util/estimate.js';
 import { formatCost, type Cost, type Usage } from './util/history.js';
 import { emptyReview, type ReviewDetails, type Verdict } from './util/review.js';
@@ -60,14 +60,14 @@ export class Output {
 
   private readonly stderrStyle;
 
-  constructor(readonly options: OutputOptions & { render?: { reasoning: boolean }; theme?: Theme },
+  constructor(readonly options: OutputOptions & { render?: { reasoning: boolean }; theme?: Theme; longWords?: LongWords },
     private readonly redact = (text: string) => text) {
     const theme = options.theme ?? 'default';
     this.stderrStyle = themeStyle(theme, process.stderr);
     if (this.human && options.render) {
       this.answer = new StreamRenderer({ width: () => usableWidth(process.stdout), redact,
         style: themeStyle(theme, process.stdout),
-        reasoning: options.render.reasoning, hint: '--reasoning',
+        reasoning: options.render.reasoning, hint: '--reasoning', longWords: options.longWords,
       });
     }
   }

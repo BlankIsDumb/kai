@@ -1,4 +1,4 @@
-import { displayWidth, rowBreakTokens, rowText, span, wrap, type Row, type StyleName } from './width.js';
+import { displayWidth, inlineRows, rowBreakTokens, rowText, span, wrap, type LongWords, type Row, type StyleName } from './width.js';
 
 export type Alignment = 'left' | 'center' | 'right';
 
@@ -85,35 +85,43 @@ function columnWidths(natural: number[], minimum: number[], available: number) {
 
 const styled = (row: Row, style: StyleName): Row => row.map(piece => span(piece.text, style, ...(piece.styles ?? [])));
 
-function records(header: Row[], body: Row[][], width: number) {
+function records(header: Row[], body: Row[][], width: number, longWords: LongWords) {
   const rows: Row[] = [];
   if (!body.length) {
-    for (const label of header) rows.push(...wrap(styled(label, 'bold'), width));
+    for (const label of header) {
+      for (const line of wrap(styled(label, 'bold'), width, longWords)) rows.push(line);
+    }
     return rows;
   }
-  const labels = header.slice(1);
-  const labelWidth = labels.reduce((longest, label) => Math.max(longest, displayWidth(rowText(label))), 0);
+  const labels = header.slice(1).map(inlineRows);
+  let labelWidth = 0;
+  for (const label of labels) for (const part of label) labelWidth = Math.max(labelWidth, displayWidth(rowText(part)));
   for (const record of body) {
-    rows.push(...wrap(styled(record[0] ?? [], 'bold'), width));
+    for (const line of wrap(styled(record[0] ?? [], 'bold'), width, longWords)) rows.push(line);
     labels.forEach((label, index) => {
       const value = record[index + 1] ?? [];
       if (labelWidth > width / 2) {
-        for (const line of wrap(styled(label, 'dim'), width - 2)) rows.push([span('  '), ...line]);
-        if (value.length) for (const line of wrap(value, width - 4)) rows.push([span('    '), ...line]);
+        for (const part of label) {
+          for (const line of wrap(styled(part, 'dim'), width - 2, longWords)) rows.push([span('  '), ...line]);
+        }
+        if (value.length) for (const line of wrap(value, width - 4, longWords)) rows.push([span('    '), ...line]);
       } else {
         const indent = ' '.repeat(labelWidth + 3);
-        const padding = ' '.repeat(labelWidth - displayWidth(rowText(label)) + 1);
         const available = width - indent.length;
-        const wrapped = wrap(value, available);
-        const labelRow = [span('  '), ...styled(label, 'dim')];
+        const wrapped = wrap(value, available, longWords);
+        const labelRows = label.map(part => [span('  '), ...styled(part, 'dim')]);
         // Give an indivisible value its own row so its label does not soft-wrap with it.
         if (displayWidth(rowText(wrapped[0]!)) > available) {
-          rows.push(labelRow);
+          for (const line of labelRows) rows.push(line);
           for (const line of wrapped) rows.push([span(indent), ...line]);
         } else {
-          wrapped.forEach((line, lineIndex) => rows.push([
-            ...(lineIndex ? [span(indent)] : [...labelRow, span(padding)]), ...line,
-          ]));
+          const height = Math.max(label.length, wrapped.length);
+          for (let line = 0; line < height; line++) {
+            const part = label[line];
+            const left = part ? [...labelRows[line]!, span(' '.repeat(labelWidth - displayWidth(rowText(part)) + 1))]
+              : [span(indent)];
+            rows.push([...left, ...(wrapped[line] ?? [])]);
+          }
         }
       }
     });
@@ -121,23 +129,25 @@ function records(header: Row[], body: Row[][], width: number) {
   return rows;
 }
 
-export function drawTable(header: Row[], align: Alignment[], body: Row[][], width: number) {
+export function drawTable(header: Row[], align: Alignment[], body: Row[][], width: number, longWords: LongWords = 'keep') {
   const natural = header.map(() => 0);
   const minimum = header.map(() => 0);
   for (const row of [header, ...body]) {
     row.forEach((cell, index) => {
-      const text = rowText(cell);
-      natural[index] = Math.max(natural[index]!, displayWidth(text));
-      for (const token of rowBreakTokens(cell, text)) minimum[index] = Math.max(minimum[index]!, token.width);
+      for (const part of inlineRows(cell)) {
+        const text = rowText(part);
+        natural[index] = Math.max(natural[index]!, displayWidth(text));
+        for (const token of rowBreakTokens(part, text)) minimum[index] = Math.max(minimum[index]!, token.width);
+      }
     });
   }
   const widths = columnWidths(natural, minimum, width - 3 * header.length - 1);
-  if (!widths) return records(header, body, width);
-  const wrapCells = (cells: Row[]) => widths.map((column, index) => wrap(cells[index] ?? [], column));
+  if (!widths) return records(header, body, width, longWords);
+  const wrapCells = (cells: Row[]) => widths.map((column, index) => wrap(cells[index] ?? [], column, longWords));
   const wrappedBody: Row[][][] = [];
   for (const cells of body) {
     const wrapped = wrapCells(cells);
-    if (wrapped.some(cell => cell.length > 6)) return records(header, body, width);
+    if (wrapped.some(cell => cell.length > 6)) return records(header, body, width, longWords);
     wrappedBody.push(wrapped);
   }
   const border = (left: string, joint: string, right: string) =>

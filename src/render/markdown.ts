@@ -1,6 +1,8 @@
 import { codeRanges, drawTable, escaped, splitCells, tableAlignment, type Alignment } from './table.js';
-import { texToLines, textCommands } from './tex.js';
-import { displayWidth, ellipsize, paint, rowText, span, wrap, type Row, type Style, type StyleName } from './width.js';
+import { angleTokens, decodeEntities, inlineTags, onlyAngles, pairTags, tagHref, tagStyles, type Angle, type Range } from './html.js';
+import { scriptText, texToLines, textCommands } from './tex.js';
+import { displayWidth, ellipsize, inlineRows, paint, rowText, span, wrap,
+  type LongWords, type Row, type Style, type StyleName } from './width.js';
 
 export type Redact = (text: string) => string;
 const identity: Redact = text => text;
@@ -15,20 +17,74 @@ export const safeMetadata = (text: string, redact: Redact = identity) =>
   redact(stripControls(redact(text).replace(/\r\n?/g, '\n')).replace(/[\n\t\u2028\u2029]/g, ' '));
 export const unquote = (title: string) => title.replace(/^(?:"([\s\S]*)"|“([\s\S]*)”)$/, (_match, straight, curly) => straight ?? curly);
 
-type Inline = { start: number; end: number; row: Row };
-type Emphasis = Inline & { styles: StyleName[]; close?: boolean };
+type Inline = { start: number; end: number; row: Row; label?: { text: string; start: number; sameAsDestination: boolean } };
+type InlineResult = { row: Row; hasAngles: boolean };
+type Emphasis = Range & { styles: StyleName[]; pair: number; close?: boolean; matched?: boolean };
 type Delimiter = { start: number; token: string; codeIndex: number; close?: number; group?: number; chained?: boolean };
 const wordCharacter = /[\p{L}\p{N}\p{M}]/u;
 const textCommand = /\\([A-Za-z]+)\s*\{/y;
+const bareUrl = /(?<![\w<])https?:\/\/[^\s<>()]+/gu;
+
+function* ordered<A extends Range, B extends Range>(first: A[], second: B[]): Generator<A | B> {
+  let i = 0;
+  let j = 0;
+  while (i < first.length || j < second.length) {
+    if (j === second.length || i < first.length && first[i]!.start <= second[j]!.start) yield first[i++]!;
+    else yield second[j++]!;
+  }
+}
+
+class InlineStyles {
+  private readonly markdown = new Map<number, StyleName[]>();
+  private readonly markdownCounts = new Map<StyleName, number>();
+  private readonly html = new Map<StyleName, Set<number>>();
+  private cached?: StyleName[];
+
+  changeMarkdown({ pair, styles, close }: Emphasis, origin: number) {
+    if (close) this.markdown.delete(origin + pair);
+    else this.markdown.set(origin + pair, styles);
+    for (const style of styles) this.markdownCounts.set(style, (this.markdownCounts.get(style) ?? 0) + (close ? -1 : 1));
+    this.cached = undefined;
+  }
+
+  changeHtml(pair: number, style: StyleName, close: boolean) {
+    let opens = this.html.get(style);
+    if (!opens) this.html.set(style, opens = new Set());
+    const first = opens.values().next().value;
+    if (close) opens.delete(pair);
+    else opens.add(pair);
+    if (first !== opens.values().next().value) this.cached = undefined;
+  }
+
+  get current(): StyleName[] {
+    if (this.cached) return this.cached;
+    // Only one HTML entry per style can contribute. Markdown entries keep
+    // their order and duplicates, even when a crossing HTML pair closes.
+    const html: { pair: number; style: StyleName }[] = [];
+    for (const [style, opens] of this.html) {
+      const pair = opens.values().next().value;
+      if (pair !== undefined && !this.markdownCounts.get(style)) html.push({ pair, style });
+    }
+    html.sort((a, b) => a.pair - b.pair);
+    const styles: StyleName[] = [];
+    let next = 0;
+    for (const [pair, markdown] of this.markdown) {
+      while (html[next] && html[next]!.pair < pair) styles.push(html[next++]!.style);
+      styles.push(...markdown);
+    }
+    while (html[next]) styles.push(html[next++]!.style);
+    return this.cached = styles;
+  }
+}
 
 // The brace groups of text commands (\text{…}, \mbox{…}, …) outside code, as nested ranges
 // in order of their opening brace. Maths delimiters inside them belong to the text, so an
 // outer span never takes one as its closer.
-function textGroups(text: string, code: { start: number; end: number }[], includeOpen: boolean) {
+function textGroups(text: string, code: Range[], includeOpen: boolean, start: number) {
   const groups: { start: number; end: number }[] = [];
   const open: number[] = [];
   let codeIndex = 0;
-  for (let index = 0; index < text.length; index++) {
+  for (let index = start; index < text.length; index++) {
     const range = code[codeIndex];
     if (range && index >= range.start) {
       index = range.end - 1;
@@ -57,25 +113,50 @@ function textGroups(text: string, code: { start: number; end: number }[], includ
 type InlineOpener = { start: number; token: string };
 type InlineProbe = { opener?: InlineOpener; seek?: InlineOpener; seen?: boolean; closed?: boolean; matched?: boolean };
 
-function inlineSpans(text: string, links = true, probe?: InlineProbe): Row {
-  const code = codeRanges(text);
+function inlineSpans(text: string, links = true, probe?: InlineProbe, paragraph = false,
+  inherited?: InlineStyles, origin = 0): InlineResult {
+  // Ordinary text and lone comment openers need no delimiter state. This
+  // also keeps replay of a released comment cheap when every line is plain.
+  if (!/[`\\$[*_~&]/u.test(text) && !text.includes('://') && !(text.includes('<') && text.includes('>'))) {
+    return { row: [span(text, ...(inherited?.current ?? []))], hasAngles: false };
+  }
+  const definition = paragraph ? /^ *(\[[^\]]+\]:)/.exec(text) : undefined;
+  const first = definition?.[0].length ?? 0;
+  const code = codeRanges(text.slice(first)).map(range => ({
+    ...range, start: range.start + first, end: range.end + first,
+  }));
+  const angles = angleTokens(text, code, first, inlineTags);
+  const hasAngles = angles.length > 0;
+  // A line made entirely of adjacent tag tokens has no other delimiters
+  // to scan. Keep a run of literal tags together for wrapping and painting.
+  const angleOnly = !first && angles.at(-1)?.end === text.length && angles.every((token, index) =>
+    token.kind === 'tag' && token.name !== 'br' && token.start === (angles[index - 1]?.end ?? 0));
+  const anglePairs = angleOnly ? pairTags(angles) : undefined;
+  if (anglePairs?.size === 0) return { row: [span(text, ...(inherited?.current ?? []))], hasAngles };
   const delimiters: Delimiter[] = [];
-  let offset = 0;
-  // Scan only the gaps between code spans. Brackets and math delimiters in
-  // code never become candidates, even for openers earlier on the line.
-  for (let codeIndex = 0; codeIndex <= code.length; codeIndex++) {
-    const range = code[codeIndex];
-    for (const match of text.slice(offset, range?.start).matchAll(/\\[()]|\$\$?|\[|\]|\\[!-\/:-@[-`{-~]/g)) {
+  const opaque: Range[] = [];
+  let offset = first;
+  let codeIndex = 0;
+  const scan = (end: number) => {
+    for (const match of text.slice(offset, end).matchAll(/\\[()]|\$\$?|\[|\]|\\[!-\/:-@[-`{-~]/g)) {
       delimiters.push({ start: offset + match.index, token: match[0], codeIndex });
     }
-    if (range) {
-      delimiters.push({ start: range.start, token: '`', codeIndex });
+  };
+  // Comments can contain code spans. Skip those spans without losing the
+  // original code indices used when an enclosing maths span stays literal.
+  for (const range of ordered(angles, code)) {
+    if (range.start >= offset) {
+      scan(range.start);
+      opaque.push(range);
       offset = range.end;
+      if ('length' in range) delimiters.push({ start: range.start, token: '`', codeIndex });
     }
+    if ('length' in range) codeIndex++;
   }
+  scan(text.length);
   // Each delimiter belongs to its innermost text group, or to none (-1).
   if (text.includes('\\')) {
-    const groups = textGroups(text, code, probe !== undefined);
+    const groups = textGroups(text, opaque, probe !== undefined, first);
     const stack: number[] = [];
     let next = 0;
     for (const item of delimiters) {
@@ -133,6 +214,7 @@ function inlineSpans(text: string, links = true, probe?: InlineProbe): Row {
   const shell = /[A-Z]{2}[A-Z0-9]*_/y;
   const command = /[\\^{]/g;
   let nextCommand = -1;
+  let urlRange = 0;
   for (const { start, token, codeIndex, close, chained } of delimiters) {
     if (start < (atoms.at(-1)?.end ?? 0)) continue;
     // The second half of a four-dollar run opens only when the first half closed a span.
@@ -191,12 +273,13 @@ function inlineSpans(text: string, links = true, probe?: InlineProbe): Row {
     } else if (token === '[' && links) {
       if (close === undefined || text[close + 1] !== '(') continue;
       const label = close;
-      let urlCode = codeIndex;
-      while (code[urlCode] && code[urlCode]!.end <= label) urlCode++;
+      // Destinations advance with the delimiter scan, so the opaque range
+      // cursor never has to revisit the source of an earlier link.
+      while (opaque[urlRange] && opaque[urlRange]!.end <= label) urlRange++;
       let level = 1;
       let end = label + 2;
       for (; end < text.length && level; end++) {
-        if (end === code[urlCode]?.start) end = code[urlCode++]!.end - 1;
+        if (end === opaque[urlRange]?.start) end = opaque[urlRange++]!.end - 1;
         else if (text[end] === '(') level++;
         else if (text[end] === ')') level--;
       }
@@ -209,77 +292,249 @@ function inlineSpans(text: string, links = true, probe?: InlineProbe): Row {
       const image = text[start - 1] === '!' && !escaped(text, start - 1);
       const destination = literal(label + 2, end - 1, codeIndex)
         .map(piece => span(piece.text, 'link', ...(piece.styles ?? [])));
-      const title = image ? literal(start, label + 1, codeIndex) : inlineSpans(name, false);
-      atoms.push({ start: image ? start - 1 : start, end, row: !image && name === url ? destination
-        : [...title, span(' ('), ...destination, span(')')] });
+      const sameAsDestination = name === url;
+      if (!image && sameAsDestination && !/[&<]/.test(name)) atoms.push({ start, end, row: destination });
+      else {
+        const title = image ? literal(start, label + 1, codeIndex) : [];
+        atoms.push({ start: image ? start - 1 : start, end,
+          label: image ? undefined : { text: name, start: after, sameAsDestination },
+          row: [...title, span(' ('), ...destination, span(')')],
+        });
+      }
     } else if (token.startsWith('\\')) {
       atoms.push({ start, end: after, row: [span(token.slice(1))] });
     }
   }
 
-  // Pair emphasis only outside code, maths, links and escapes. Unmatched markers are left in the source.
+  // An enclosing link or maths span owns its source. A link label will be
+  // scanned again in its own inline scope when emitted.
+  const freeAngles: Angle[] = [];
+  let taken = 0;
+  for (const angle of angles) {
+    while (atoms[taken] && atoms[taken]!.end <= angle.start) taken++;
+    if (atoms[taken] && atoms[taken]!.start < angle.end) continue;
+    freeAngles.push(angle);
+  }
+  const constructs = [...ordered(atoms, freeAngles)];
+  const urls: Range[] = [];
+  const findUrls = (start: number, end: number) => {
+    const source = text.slice(start, end);
+    if (!source.includes('://')) return;
+    for (const match of source.matchAll(bareUrl)) {
+      let length = match[0].length;
+      while (length && !/[A-Za-z0-9/]/.test(match[0][length - 1]!)) length--;
+      if (length) urls.push({ start: start + match.index, end: start + match.index + length });
+    }
+  };
+  offset = first;
+  for (const item of constructs) {
+    findUrls(offset, item.start);
+    offset = item.end;
+  }
+  findUrls(offset, text.length);
+
   const markers: Emphasis[] = [];
-  const open: { token: string; index: number }[] = [];
+  const open: { token: string; marker: Emphasis }[] = [];
+  const protectedRanges = [...ordered(constructs, urls)];
   let atom = 0;
   for (const match of text.matchAll(/\*+|_+|~+/g)) {
     const token = match[0];
     const start = match.index;
     const end = start + token.length;
-    while (atoms[atom] && atoms[atom]!.end <= start) atom++;
+    if (start < first) continue;
+    while (protectedRanges[atom] && protectedRanges[atom]!.end <= start) atom++;
     // A run may start at an escaped marker and still have a valid delimiter after it.
-    const claimed = atoms[atom];
-    const first = claimed && claimed.start <= start ? claimed.end : start;
-    const marker = text.slice(first, end);
-    if (!marker || escaped(text, first) || !/^(?:\*{1,3}|_{1,3}|~~)$/.test(marker)) continue;
-    const before = text[first - 1] ?? ' ';
+    const claimed = protectedRanges[atom];
+    const from = claimed && claimed.start <= start ? claimed.end : start;
+    const marker = text.slice(from, end);
+    if (!marker || escaped(text, from) || !/^(?:\*{1,3}|_{1,3}|~~)$/.test(marker)) continue;
+    const before = text[from - 1] ?? ' ';
     const after = text[end] ?? ' ';
     if (marker[0] === '_' && wordCharacter.test(before) && wordCharacter.test(after)) continue;
     const styles: StyleName[] = marker === '~~' ? ['strikethrough']
       : marker.length === 3 ? ['bold', 'italic'] : marker.length === 2 ? ['bold'] : ['italic'];
     const previous = open.at(-1);
-    if (previous?.token === marker && previous.index + marker.length < first && !/\s/u.test(before)) {
+    if (previous?.token === marker && previous.marker.end < from && !/\s/u.test(before)) {
       open.pop();
-      markers.push({ start: previous.index, end: previous.index + marker.length, row: [], styles },
-        { start: first, end, row: [], styles, close: true });
-    } else if (!/\s/u.test(after)) open.push({ token: marker, index: first });
+      previous.marker.matched = true;
+      markers.push({ start: from, end, styles, pair: previous.marker.pair, close: true, matched: true });
+    } else if (!/\s/u.test(after)) {
+      const item = { start: from, end, styles, pair: from };
+      markers.push(item);
+      open.push({ token: marker, marker: item });
+    }
   }
   const row: Row = [];
-  const active: StyleName[] = [];
-  const definition = /^ *\[[^\]]+\]:/.test(text);
+  const active = inherited ?? new InlineStyles();
+  const pairs = anglePairs ?? pairTags(freeAngles);
+  let length = 0;
+  let linksPrinted = 0;
+  let continuesText = false;
+  // Track the edges of visible text while an anchor is open. Nested anchors
+  // can check their trimmed length without rescanning each other's content.
+  const visible: { index: number; offset: number; start: number; end: number }[] = [];
+  type Capture = { at: number; length: number; links: number; visible: number };
+  const capture = (): Capture => ({ at: row.length, length, links: linksPrinted, visible: visible.length });
+  const rewind = (saved: Capture) => {
+    row.length = saved.at;
+    length = saved.length;
+    linksPrinted = saved.links;
+    visible.length = saved.visible;
+    continuesText = false;
+  };
+  const anchors = new Map<number, Capture & { url: string }>();
+  let script: (Capture & { pair: number; mark: '^' | '_'; styles: StyleName[] }) | undefined;
+  const measure = (value: string) => {
+    if (anchors.size) {
+      const leading = value.length - value.trimStart().length;
+      if (leading < value.length) {
+        const index = row.length - 1;
+        const offset = length + value.length - row[index]!.text.length;
+        visible.push({ index, offset, start: length + leading, end: length + value.trimEnd().length });
+      }
+    }
+    length += value.length;
+  };
+  const append = (value: string, styles: readonly StyleName[] = active.current) => {
+    if (!value) return;
+    continuesText = false;
+    row.push(span(value, ...styles));
+    measure(value);
+    if (styles.includes('link')) linksPrinted++;
+  };
+  const appendText = (value: string) => {
+    if (!value) return;
+    // An opaque literal or a removed comment does not create a style
+    // boundary in the surrounding text. Keep the existing ANSI span intact.
+    if (continuesText) {
+      row.at(-1)!.text += value;
+      measure(value);
+    } else append(value);
+    continuesText = true;
+  };
+  const handleAngle = (angle: Angle) => {
+    if (angle.kind !== 'tag') {
+      if (angle.kind === 'autolink') append(text.slice(angle.start + 1, angle.end - 1), [...active.current, 'link']);
+      return;
+    }
+    if (angle.name === 'br') {
+      append('\n');
+      return;
+    }
+    const opening = pairs.get(angle.start);
+    if (!opening) {
+      appendText(text.slice(angle.start, angle.end));
+      return;
+    }
+    const { name, start } = opening;
+    const style = tagStyles.get(name);
+    if (style) {
+      continuesText = false;
+      active.changeHtml(origin + start, style, angle.closing);
+    } else if (name === 'sup' || name === 'sub') {
+      continuesText = false;
+      if (!angle.closing && !script) {
+        script = { ...capture(), pair: start, mark: name === 'sup' ? '^' : '_', styles: active.current };
+      } else if (angle.closing && script?.pair === start) {
+        if (script.links === linksPrinted) {
+          const value = inlineRows(row.slice(script.at)).map(rowText).join('');
+          rewind(script);
+          if (value) append(scriptText(value, script.mark), script.styles);
+        }
+        script = undefined;
+      }
+    } else if (name === 'a') {
+      if (!angle.closing) {
+        const url = tagHref(opening.attributes);
+        if (url) {
+          continuesText = false;
+          anchors.set(start, { ...capture(), url });
+        }
+      } else {
+        const anchor = anchors.get(start);
+        if (!anchor) return;
+        continuesText = false;
+        anchors.delete(start);
+        const first = visible[anchor.visible];
+        const last = visible.at(-1);
+        let label: Row | undefined;
+        if (first && last && last.end - first.start === anchor.url.length) {
+          const trimmed = row.slice(first.index, last.index + 1).map((piece, index) => {
+            const at = first.index + index;
+            const from = at === first.index ? first.start - first.offset : 0;
+            const to = at === last.index ? last.end - last.offset : piece.text.length;
+            return { ...piece, text: piece.text.slice(from, to) };
+          });
+          if (rowText(trimmed) === anchor.url) label = trimmed;
+        }
+        if (!first || label) {
+          rewind(anchor);
+          if (!label) append(anchor.url, [...active.current, 'link']);
+          else for (const piece of label) {
+            const styles = piece.styles ?? [];
+            append(piece.text, styles.includes('link') ? styles : [...styles, 'link']);
+          }
+        } else {
+          append(' (');
+          append(anchor.url, [...active.current, 'link']);
+          append(')');
+        }
+        if (!anchors.size) visible.length = 0;
+      }
+    }
+  };
   const addText = (start: number, end: number) => {
     const source = text.slice(start, end);
-    // Angle-bracket autolinks and reference definitions still use the old literal treatment.
-    if (!definition && source.includes('://')) {
+    if (source.includes('://')) {
       let from = 0;
-      for (const match of source.matchAll(/(?<![\w<])https?:\/\/[^\s<>()]+/gu)) {
+      for (const match of source.matchAll(bareUrl)) {
         const sourceUrl = match[0];
         let end = sourceUrl.length;
         while (end > 0 && /[.,;:!?]/u.test(sourceUrl[end - 1]!)) end--;
         const url = sourceUrl.slice(0, end);
-        row.push(span(source.slice(from, match.index), ...active), span(url, ...active, 'link'));
+        appendText(decodeEntities(source.slice(from, match.index)));
+        append(url, [...active.current, 'link']);
         from = match.index + url.length;
       }
-      if (from < source.length) row.push(span(source.slice(from), ...active));
-    } else row.push(span(source, ...active));
+      if (from < source.length) appendText(decodeEntities(source.slice(from)));
+    } else appendText(decodeEntities(source));
   };
-  offset = 0;
-  const inlineParts: (Inline | Emphasis)[] = [...atoms, ...markers];
-  for (const item of inlineParts.sort((a, b) => a.start - b.start)) {
+  if (definition) {
+    const marker = definition[1]!;
+    row.push(span(text.slice(0, first - marker.length)), span(marker, 'dim'));
+  }
+  offset = first;
+  for (const item of ordered(constructs, markers.filter(marker => marker.matched))) {
     if (item.start > offset) addText(offset, item.start);
     if ('styles' in item) {
-      if (item.close) active.splice(-item.styles.length);
-      else active.push(...item.styles);
-    } else {
-      for (const piece of item.row) row.push(span(piece.text, ...active, ...(piece.styles ?? [])));
+      continuesText = false;
+      active.changeMarkdown(item, origin);
+    } else if ('kind' in item) handleAngle(item);
+    else {
+      continuesText = false;
+      let pieces = item.row;
+      if (item.label) {
+        // Pairing stops at the label boundary, but the label's styles still
+        // combine with the pairs already open around the whole link.
+        const { row: label } = inlineSpans(item.label.text, false, undefined, false, active, origin + item.label.start);
+        if (item.label.sameAsDestination && rowText(label) === item.label.text) {
+          // Omit the parentheses when the scanned label is still the URL.
+          pieces = pieces.slice(1, -1);
+        } else for (const piece of label) {
+          append(piece.text, piece.styles ?? []);
+        }
+      }
+      for (const piece of pieces) append(piece.text, [...active.current, ...(piece.styles ?? [])]);
     }
     offset = item.end;
   }
   if (offset < text.length || !row.length && !text) addText(offset, text.length);
-  return row;
+  return { row, hasAngles };
 }
 
 export function inline(text: string, redact: Redact = identity): Row {
-  return redactRow(inlineSpans(text), redact);
+  return inlineRows(inlineSpans(text).row).flatMap((part, index) =>
+    index ? [span('\n'), ...redactRow(part, redact)] : redactRow(part, redact));
 }
 
 function redactRow(row: Row, redact: Redact = identity): Row {
@@ -288,7 +543,9 @@ function redactRow(row: Row, redact: Redact = identity): Row {
   return safe === visible ? row : [span(safe)];
 }
 
-export type MarkdownOptions = { width: number; style: Style; reasoning: boolean; hint: string; redact?: Redact };
+export type MarkdownOptions = {
+  width: number; style: Style; reasoning: boolean; hint: string; redact?: Redact; longWords?: LongWords;
+};
 type ParserOptions = Omit<MarkdownOptions, 'width' | 'style'> & { width: () => number };
 type Table = { header: Row[]; align: Alignment[]; body: Row[][]; chars: number; headingChars: number; drawn: boolean; owner?: ListLevel };
 const tableStart = /^ {0,3}\|/;
@@ -298,9 +555,42 @@ const rootLine = /^(?: {0,3})(?![ >])/u;
 const listStart = /^( *)([-*+]|\d+[.)])\s+(.*)$/u;
 const atxStart = /^ {0,3}#{1,6}\s+(.*)$/u;
 const quoteStart = /^ *> ?/u;
+const innerQuoteStart = /^ {0,3}> ?/u;
 const ruleLine = /^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/u;
 const setextLine = /^ {0,3}(=+|-+)\s*$/u;
+const breakTags = new Set(['br']);
+const invisibleTags = new Set(['details', 'div', 'p', 'center']);
+const invisibleStart = /^(?:<!--|<\/?(?:details|div|p|center)[\s>])/iu;
+const lineTags = new Set(['summary', 'details', 'hr']);
 const leadingSpaces = (text: string) => /^ */u.exec(text)![0].length;
+
+function quotedInner(text: string) {
+  let prefix = quoteStart.exec(text)?.[0];
+  if (!prefix) return text;
+  for (let depth = 1; prefix && depth <= 8; depth++) {
+    text = text.slice(prefix.length);
+    prefix = innerQuoteStart.exec(text)?.[0];
+  }
+  const indent = leadingSpaces(text);
+  return indent < 4 ? text.slice(indent) : '';
+}
+
+function wholeTag(text: string): { summary: string } | { rule: true } | undefined {
+  if (!/^<(?:details|summary|hr)[\s/>]/iu.test(text)) return;
+  const source = text.trimEnd();
+  const tokens = angleTokens(source, undefined, 0, lineTags);
+  const first = tokens[0];
+  if (first?.kind !== 'tag' || first.start || first.closing) return;
+  if (first.name === 'hr' && first.end === source.length) return { rule: true };
+  const summary = first.name === 'details' ? tokens[1] : first;
+  if (summary?.kind !== 'tag' || summary.name !== 'summary' || summary.closing ||
+    source.slice(first.end, summary.start).trim()) return;
+  const close = tokens.find(token => token.start >= summary.end && token.kind === 'tag' &&
+    token.name === 'summary' && token.closing);
+  if (close?.end === source.length) {
+    return { summary: source.slice(summary.end, close.start) };
+  }
+}
 function headingTitle(text: string) {
   let end = text.length;
   while (end > 0 && /\s/u.test(text[end - 1]!)) end--;
@@ -318,6 +608,7 @@ type ListLevel = {
 };
 type ParagraphLine = { text: string; prefix: Row; hang: number; owner?: ListLevel; sourceBreak: boolean };
 type InlineHold = { lines: ParagraphLine[]; text: string; opener: InlineOpener };
+type SourceLine = { text: string; chars: number; sourceBreak: boolean };
 const displayOpen = /^( *)(\\\[|\$\$)\s*$/u;
 const displayLine = /^( *)(\\\[|\$\$)(.*)(\\\]|\$\$)([.,;:]?)\s*$/u;
 const closers: Record<string, string> = { '\\[': '\\]', $$: '$$' };
@@ -357,6 +648,7 @@ export class MarkdownParser {
   private paragraph?: { owner?: ListLevel; width: number };
   private code?: { column: number; hang: number; blanks: number };
   private hold?: InlineHold;
+  private comment?: { lines: SourceLine[]; chars: number };
   private hasRows = false;
   private lastBlank = false;
   private ended = false;
@@ -386,6 +678,7 @@ export class MarkdownParser {
   }
 
   private beginThinking(tag: string) {
+    this.releaseComment();
     this.closeQuote();
     this.closeCode();
     this.endParagraph();
@@ -398,7 +691,7 @@ export class MarkdownParser {
     if (!this.options.reasoning && !this.thinkingHint) {
       this.thinkingHint = true;
       for (const row of wrap([span('· thinking hidden (use ' + this.options.hint + ' to show it)', 'dim')],
-        this.options.width())) this.emit(row);
+        this.options.width(), this.options.longWords)) this.emit(row);
     }
   }
 
@@ -538,6 +831,7 @@ export class MarkdownParser {
   textEnd() {
     if (this.pendingCR || this.chunks.length || this.hiddenOnLine) this.complete(this.pendingCR);
     this.pendingCR = false;
+    this.releaseComment();
     if (this.quote) this.quoteRows(this.quote.child.textEnd());
     this.releaseHold();
     this.flushTable();
@@ -553,7 +847,7 @@ export class MarkdownParser {
     if (this.thinking) {
       const note = this.options.reasoning ? "(the model's thinking wasn't closed)"
         : "· the model's thinking wasn't closed; it stays hidden (" + this.options.hint + ' shows it)';
-      for (const row of wrap([span(note, 'dim')], this.options.width())) this.emit(row);
+      for (const row of wrap([span(note, 'dim')], this.options.width(), this.options.longWords)) this.emit(row);
     }
     return rows.concat(this.takeRows());
   }
@@ -571,7 +865,9 @@ export class MarkdownParser {
       const close = root ? text.indexOf(this.thinking) : -1;
       const value = close < 0 ? text : text.slice(0, close);
       if (this.options.reasoning && value.trim()) {
-        for (const row of wrap([span(value, 'dim')], this.options.width() - 2)) this.emit([span('  '), ...row]);
+        for (const row of wrap([span(value, 'dim')], this.options.width() - 2, this.options.longWords)) {
+          this.emit([span('  '), ...row]);
+        }
       }
       if (close < 0) return;
       text = text.slice(close + this.thinking.length);
@@ -660,6 +956,7 @@ export class MarkdownParser {
 
   private displayBoundary(text: string) {
     const trimmed = text.trim();
+    if (!trimmed.startsWith('\\') && !trimmed.startsWith('$')) return false;
     const opener = bareOpen.exec(text)?.[2];
     return trimmed === '\\]' || trimmed.startsWith('\\[') || displayOpen.test(text) ||
       trimmed.startsWith('$$') && displayLine.test(text) ||
@@ -668,7 +965,8 @@ export class MarkdownParser {
 
   private lazyQuoteLine(text: string): boolean {
     if (quoteStart.test(text) || listStart.test(text) || fenceStart.test(text) || atxStart.test(text) ||
-      setextLine.test(text) || ruleLine.test(text) || tableStart.test(text) || this.displayBoundary(text)) return false;
+      setextLine.test(text) || ruleLine.test(text) || tableStart.test(text) || this.displayBoundary(text) ||
+      /^ {0,3}</u.test(text) && wholeTag(text.trimStart())) return false;
     return this.quote?.child.lazyQuoteLine(text) ?? !!this.paragraph;
   }
 
@@ -676,11 +974,17 @@ export class MarkdownParser {
     return this.depth < 8 && this.options.width() >= 12 ? quoteStart.exec(text)?.[0] : undefined;
   }
 
+  private hasQuotedBlock() {
+    let child = this.quote?.child;
+    while (child?.quote) child = child.quote.child;
+    return !!(child?.fence || child?.display);
+  }
+
   private feedQuote(text: string, chars: number, sourceBreak: boolean, unmarkedBlank = false) {
     const quote = this.quote!;
     const { child } = quote;
     quote.blank = !text.trim();
-    child.classify(text, chars, sourceBreak);
+    if (child.classify(text, chars, sourceBreak)) quote.blank = true;
     this.quoteRows(child.takeRows(), unmarkedBlank);
   }
 
@@ -703,14 +1007,16 @@ export class MarkdownParser {
     for (const line of lines) {
       const text = redact(line.text);
       if (!line.wrap) emit([span(pad), span(text, 'math')]);
-      else for (const row of wrap([span(text, 'math')], available)) emit([span(pad), ...row]);
+      else for (const row of wrap([span(text, 'math')], available, this.options.longWords)) emit([span(pad), ...row]);
     }
   }
 
   private tableBatch() {
     const table = this.table!;
     if (table.drawn && !table.body.length) return;
-    for (const row of drawTable(table.header, table.align, table.body, this.options.width())) this.emit(row);
+    for (const row of drawTable(table.header, table.align, table.body, this.options.width(), this.options.longWords)) {
+      this.emit(row);
+    }
     table.drawn = true;
     table.body = [];
     table.chars = table.headingChars;
@@ -735,7 +1041,31 @@ export class MarkdownParser {
     return false;
   }
 
-  private classify(text: string, chars: number, sourceBreak: boolean) {
+  private releaseComment() {
+    const held = this.comment;
+    if (!held) return;
+    this.comment = undefined;
+    // Replay source lines through quote routing with their original markers
+    // and source breaks. Only opening another held comment is suppressed.
+    for (const { text, chars, sourceBreak } of held.lines) this.classify(text, chars, sourceBreak, false);
+  }
+
+  private holdComment(line: SourceLine) {
+    const held = this.comment ??= { lines: [], chars: 0 };
+    const closer = held.lines.length ? line.text.indexOf('-->') : -1;
+    held.lines.push(line);
+    held.chars += line.chars;
+    if (closer >= 0 && held.lines.length <= 50 && held.chars <= 4000) {
+      this.comment = undefined;
+      const rest = line.text.slice(closer + 3).trimStart();
+      if (rest) {
+        const prefix = /^[ >]*/u.exec(line.text)![0];
+        this.classify(cleanLine(prefix + rest, this.options.redact), line.chars, line.sourceBreak);
+      }
+    } else if (held.lines.length >= 50 || held.chars >= 4000) this.releaseComment();
+  }
+
+  private classify(text: string, chars: number, sourceBreak: boolean, allowComment = true): boolean | void {
     if (this.fence) {
       const closing = fenceStart.exec(text);
       const { marker, indent } = this.fence;
@@ -749,7 +1079,7 @@ export class MarkdownParser {
     }
 
     const indent = leadingSpaces(text);
-    const bare = text.slice(indent).trimEnd();
+    let bare = text.slice(indent).trimEnd();
     if (this.display) {
       const display = this.display;
       if (display.opener === undefined ? bare === display.closer : bareCloser.exec(bare)?.[1] === display.closer) {
@@ -769,8 +1099,35 @@ export class MarkdownParser {
       return;
     }
 
+    if (this.comment) {
+      if (/^[ >]*(?:`{3}|~{3})/u.test(text)) {
+        this.releaseComment();
+        return this.classify(text, chars, sourceBreak);
+      }
+      this.holdComment({ text, chars, sourceBreak });
+      return;
+    }
+
+    const inner = !this.depth && bare.startsWith('>') ? quotedInner(bare) : bare;
+    const maybeBreak = /^<br[\s/>]/iu.test(bare);
+    const maybeInvisible = !this.depth && invisibleStart.test(inner) && (allowComment || inner.includes('>'));
+    let breakBlank = false;
+    if ((maybeBreak || maybeInvisible) && !this.hasQuotedBlock() &&
+      indent < (this.listAt(indent)?.contentColumn ?? 0) + 4) {
+      if (maybeBreak && onlyAngles(bare, angleTokens(bare, undefined, 0, breakTags), false)) {
+        breakBlank = true;
+        text = bare = '';
+      } else if (maybeInvisible) {
+        const tokens = angleTokens(inner, undefined, 0, invisibleTags);
+        if (onlyAngles(inner, tokens, true)) return;
+        if (allowComment && inner.startsWith('<!--') && tokens[0]?.start !== 0) {
+          this.holdComment({ text, chars, sourceBreak });
+          return;
+        }
+      }
+    }
     const blank = !bare;
-    const quote = this.quotePrefix(text);
+    const quote = bare.startsWith('>') ? this.quotePrefix(text) : undefined;
     const activeQuote = this.quote;
     if (activeQuote) {
       // Either kind of blank ends quote prose. Check code in this container
@@ -782,7 +1139,7 @@ export class MarkdownParser {
       const relative = text.slice(Math.min(indent, column));
       if (!startsCode && (marked || blank || activeQuote.child.lazyQuoteLine(relative))) {
         this.feedQuote(marked ? text.slice(quote.length) : relative, chars, sourceBreak, !marked && blank);
-        return;
+        return breakBlank;
       }
       this.closeQuote();
     }
@@ -811,11 +1168,11 @@ export class MarkdownParser {
     }
     this.flushTable();
 
-    if (this.indentedCode(text, indent)) return;
+    if (this.indentedCode(text, indent)) return breakBlank;
     if (blank) {
       this.endParagraph();
       if (!this.lastBlank) this.emit([]);
-      return;
+      return breakBlank;
     }
 
     const fence = fenceStart.exec(text);
@@ -839,12 +1196,13 @@ export class MarkdownParser {
       }
     }
 
-    const late = bareCloser.exec(bare);
-    const begin = bareOpen.exec(text);
-    const oneLine = bareLine.exec(text);
+    const mathStart = bare.startsWith('\\') || bare.startsWith('$');
+    const late = mathStart ? bareCloser.exec(bare) : null;
+    const begin = mathStart ? bareOpen.exec(text) : null;
+    const oneLine = mathStart ? bareLine.exec(text) : null;
     const owner = late || begin || oneLine ? this.listAt(indent) : undefined;
     const pendingBare = owner ? owner.lateClosers : this.lateBareClosers;
-    if (late ? pendingBare?.delete(late[1]!) : this.lateClosers.delete(bare)) {
+    if (late ? pendingBare?.delete(late[1]!) : mathStart && this.lateClosers.delete(bare)) {
       this.endParagraph();
       if (late) this.dedent(indent);
       return;
@@ -867,6 +1225,10 @@ export class MarkdownParser {
       return;
     }
 
+    if (!mathStart) {
+      this.prose(text, indent, sourceBreak);
+      return;
+    }
     const open = displayOpen.exec(text);
     const one = displayLine.exec(text);
     const content = one?.[3] ?? '';
@@ -908,15 +1270,17 @@ export class MarkdownParser {
     return { text, prefix: hang ? [span(' '.repeat(hang))] : [], hang, sourceBreak };
   }
 
-  private drawParagraph(line: ParagraphLine, parsed?: Row) {
+  private drawParagraph(line: ParagraphLine, parsed?: InlineResult) {
     const { hang, prefix, owner, text, sourceBreak } = line;
     const content = sourceHardBreak(text, sourceBreak) && text.endsWith('\\') ? text.slice(0, -1) : text;
-    const row = redactRow(parsed ?? inlineSpans(content), this.options.redact);
-    const wrapped = wrap(row, this.options.width() - hang);
+    const { row, hasAngles } = parsed ?? inlineSpans(content, true, undefined, true);
+    const wrapped = inlineRows(row).flatMap(part =>
+      wrap(redactRow(part, this.options.redact), this.options.width() - hang, this.options.longWords));
+    if (hasAngles && !wrapped.some(part => part.length) && !prefix.some(piece => piece.styles?.includes('bullet'))) return;
     let widest = 0;
     wrapped.forEach((part, index) => {
       widest = Math.max(widest, displayWidth(rowText(part)));
-      const assembled = index && hang ? [span(' '.repeat(hang)), ...part] : [...prefix, ...part];
+      const assembled = !index ? [...prefix, ...part] : part.length && hang ? [span(' '.repeat(hang)), ...part] : part;
       // The hanging indent can complete a secret that was absent before wrapping.
       this.emit(this.options.redact ? redactRow(assembled, this.options.redact) : assembled);
     });
@@ -941,7 +1305,7 @@ export class MarkdownParser {
       const joined = hold.text + ' ' + text;
       if (!interrupt && !hardBreak && owner === hold.lines[0]!.owner && joined.length <= 2000) {
         const probe: InlineProbe = { seek: hold.opener };
-        const parsed = inlineSpans(joined, true, probe);
+        const parsed = inlineSpans(joined, true, probe, true);
         hold.lines.push(line);
         if (probe.matched) {
           this.hold = undefined;
@@ -954,7 +1318,7 @@ export class MarkdownParser {
     }
     if (sourceBreak && !hardBreak && !interrupt && text.length < 2000 && /(?:\$\$|\\\()/u.test(text)) {
       const probe: InlineProbe = {};
-      const parsed = inlineSpans(text, true, probe);
+      const parsed = inlineSpans(text, true, probe, true);
       if (probe.opener) {
         this.hold = { lines: [line], text, opener: probe.opener };
         this.paragraph = { owner, width: 0 };
@@ -998,10 +1362,11 @@ export class MarkdownParser {
     const unindented = text.slice(indent);
     const underline = setextLine.exec(unindented);
     const heading = atxStart.exec(unindented);
-    const rule = ruleLine.test(unindented);
+    const html = wholeTag(unindented);
+    const rule = ruleLine.test(unindented) || !!html && 'rule' in html;
     // Only a possible block start needs a column lookup. Ordinary lazy lines
     // already have their owner, even if they carry no indentation at all.
-    const owner = underline || heading || rule ? this.listAt(indent) : undefined;
+    const owner = underline || heading || rule || html ? this.listAt(indent) : undefined;
     const blockIndent = indent - (owner?.contentColumn ?? 0) <= 3;
     if (blockIndent && underline && this.paragraph && this.paragraph.owner === owner) {
       this.releaseHold();
@@ -1015,15 +1380,24 @@ export class MarkdownParser {
 
     // Block starts within a list are relative to its content column, including
     // when they interrupt an open inline maths span.
-    if (blockIndent && (rule || heading)) {
+    if (blockIndent && (rule || heading || html)) {
       this.endParagraph();
       this.dedent(indent);
       if (heading) {
         if (this.hasRows && !this.lastBlank) this.emit([]);
         const title = headingTitle(heading[1]!);
-        for (const row of wrap(inline(title, this.options.redact), width)) {
+        for (const row of wrap(inline(title, this.options.redact), width, this.options.longWords)) {
           this.emit(row.map(piece => span(piece.text, 'heading', ...(piece.styles ?? []))));
         }
+      } else if (html && 'summary' in html) {
+        const title = inline(html.summary, this.options.redact);
+        const styled = title.map(piece => span(piece.text, 'bold', ...(piece.styles ?? [])));
+        const wrapped = wrap(styled, width - 2, this.options.longWords);
+        if (!wrapped.some(row => row.length)) return;
+        wrapped.forEach((row, index) => {
+          const assembled = !index ? [span('▸ '), ...row] : row.length ? [span('  '), ...row] : row;
+          this.emit(redactRow(assembled, this.options.redact));
+        });
       } else this.emit([span('─'.repeat(Math.min(width, 40)), 'rule')]);
       return;
     }

@@ -81,9 +81,11 @@ kai models --sort cost
 Terminal formatting wraps words, draws Markdown and tables, and hides thinking blocks in `chat`, `ask` and `show`.
 Maths written in TeX is converted to symbols where possible, and environments such as `cases`, `aligned` and
 matrices are drawn as aligned blocks. Task lists show boxes.
+Simple HTML such as `<br>`, `<b>`, `<kbd>`, `<sup>` and `<details>` is drawn, entities are decoded, and comments are hidden.
 It applies to human output in a terminal at least 21 columns wide at startup. Use `--raw` for one command or
 `kai config set display.markdown off` to turn it off. `NO_COLOR` disables styling while keeping the layout.
 Set `display.theme` to `default`, `light` or `basic` to choose the terminal colour palette.
+Set `display.longWords` to `break` to split words and URLs that are wider than the window, or use the default `keep` to leave them whole.
 
 ### `chat`
 
@@ -208,6 +210,7 @@ kai list --search physics
 Print a chat's history. Use `--history <n>` for 1–500 recent messages (default 10) or `--all` for the whole chat.
 Use `--full` to show full text, `--reasoning` to include available reasoning, and `--raw` to turn off terminal formatting.
 When the site has summarized earlier messages of a long chat, the summary appears as one line, and `--json` includes its text.
+An attached file appears as `· attached <name>`, and `--json` lists it under `attachments`.
 
 ```sh
 kai show 2

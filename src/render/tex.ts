@@ -194,7 +194,7 @@ function scripted(text: string, map: Map<string, string>) {
   return result;
 }
 
-function scriptText(text: string, mark: '^' | '_') {
+export function scriptText(text: string, mark: '^' | '_') {
   if (mark === '^' && text === '∘') return '°';
   return scripted(text.replace(/\s/gu, ''), mark === '^' ? superscripts : subscripts) ??
     mark + (graphemes(text) > 1 ? '(' + text + ')' : text);

@@ -3,7 +3,7 @@ import { readObject } from '../errors.js';
 import { formatUsd } from '../util/history.js';
 import { cleanLine, MarkdownParser, safeMetadata, sourceLines, stripControls, unquote } from './markdown.js';
 import { answerHeader, ellipsize, paint, plainStyle, rowText, segments, span, wrap,
-  type Row, type Style as TerminalStyle } from './width.js';
+  type LongWords, type Row, type Style as TerminalStyle } from './width.js';
 
 type Style = { bold(text: string): string; dim(text: string): string };
 type RenderOptions = { full?: boolean; reasoning?: boolean; now?: Date; style?: Style; redact?: (text: string) => string };
@@ -86,6 +86,16 @@ function toolLine(part: MessagePart, redact: RenderOptions['redact'], rendered =
   return rendered ? safeMetadata(line, redact) : oneLine(cleanContent(line, redact));
 }
 
+function attachmentLine(part: MessagePart, redact: RenderOptions['redact'], rendered = false) {
+  const clean = rendered ? (text: string) => safeMetadata(text, redact) : (text: string) => {
+    const line = oneLine(cleanContent(text, redact));
+    return redact?.(line) ?? line;
+  };
+  const prefix = '· attached';
+  const line = clean(prefix + ' ' + (typeof part.filename === 'string' ? part.filename : 'file'));
+  return line.trimEnd() === clean(prefix).trimEnd() ? clean(prefix + ' file') : line;
+}
+
 export function renderMessages(messages: Message[], options: RenderOptions = {}): string[] {
   const now = options.now ?? new Date();
   const { bold, dim } = options.style ?? plain;
@@ -110,6 +120,8 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
     for (const part of message.parts) {
       if (part.type === 'text' && typeof part.text === 'string' && part.text) {
         lines.push(...visibleText(cleanContent(part.text, options.redact), options.full, dim));
+      } else if (user && part.type === 'file') {
+        lines.push(dim(attachmentLine(part, options.redact)));
       } else if (!user && part.type.startsWith('tool-')) {
         lines.push(dim(toolLine(part, options.redact)));
       } else if (!user && options.reasoning && part.type === 'reasoning' && typeof part.text === 'string') {
@@ -122,9 +134,11 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
   return lines;
 }
 
-type HistoryOptions = RenderOptions & { limit?: number; terminal?: { width: number; style?: TerminalStyle; hint: string } };
+type HistoryOptions = RenderOptions & {
+  limit?: number; longWords?: LongWords; terminal?: { width: number; style?: TerminalStyle; hint: string };
+};
 
-function preview(rows: Row[], full: boolean | undefined, width: number): Row[] {
+function preview(rows: Row[], full: boolean | undefined, width: number, longWords?: LongWords): Row[] {
   if (full) return rows;
   const counts = rows.map(row => {
     const text = rowText(row);
@@ -163,25 +177,25 @@ function preview(rows: Row[], full: boolean | undefined, width: number): Row[] {
   const moreRows = rows.length - index + Number(partial > 0);
   const moreChars = partial + counts.slice(index).reduce((a, b) => a + b, 0);
   const note = '[… ' + moreRows + ' more lines' + (partial ? ', ' + moreChars + ' more characters' : '') + ': use --full]';
-  return shown.concat(wrap([span(note, 'dim')], width));
+  return shown.concat(wrap([span(note, 'dim')], width, longWords));
 }
 
 function renderTerminalHistory(thread: Thread, total: number, shown: number, messages: Message[], options: HistoryOptions) {
   const { width, style = plainStyle, hint } = options.terminal!;
-  const { redact, reasoning, full } = options;
+  const { redact, reasoning, full, longWords } = options;
   const now = options.now ?? new Date();
   const title = unquote(safeMetadata(thread.title, redact));
   const id = safeMetadata(thread.id, redact);
   const lines: string[] = [];
   const append = (rows: Row[]) => { for (const row of rows) lines.push(paint(row, style)); };
   append(wrap([span(title + ' · ' + id + ' · ' + total + ' ' + messageCount(total) +
-    ' · updated ' + relativeTime(thread.updatedAt, now), 'bold')], width));
+    ' · updated ' + relativeTime(thread.updatedAt, now), 'bold')], width, longWords));
   if (total > shown) append(wrap([span('… ' + (total - shown) + ' earlier ' + messageCount(total - shown) +
-    ' hidden (use --history or --all)', 'dim')], width));
+    ' hidden (use --history or --all)', 'dim')], width, longWords));
   messages.forEach((message, index) => {
     if (index) lines.push('');
     if (message.role === 'system') {
-      append(renderMessages([message]).flatMap(line => wrap([span(line, 'dim')], width)));
+      append(renderMessages([message]).flatMap(line => wrap([span(line, 'dim')], width, longWords)));
       return;
     }
     const date = new Date(message.createdAt);
@@ -192,9 +206,15 @@ function renderTerminalHistory(thread: Thread, total: number, shown: number, mes
     if (user) {
       lines.push(style.user('▌') + style.dim(' ' + ellipsize('you · ' + time, width - 2)));
       for (const part of message.parts) {
+        if (part.type === 'file') {
+          for (const row of wrap([span(attachmentLine(part, redact, true), 'dim')], width - 2, longWords)) {
+            rows.push([span('▌', 'user'), span(' '), ...row]);
+          }
+          continue;
+        }
         if (part.type !== 'text' || typeof part.text !== 'string' || !part.text) continue;
         for (const line of sourceLines(redact?.(part.text) ?? part.text)) {
-          for (const row of wrap([span(cleanLine(line, redact))], width - 2)) {
+          for (const row of wrap([span(cleanLine(line, redact))], width - 2, longWords)) {
             rows.push([span('▌', 'user'), span(' '), ...row]);
           }
         }
@@ -204,26 +224,26 @@ function renderTerminalHistory(thread: Thread, total: number, shown: number, mes
       const tokens = message.metadata?.totalTokens;
       lines.push(style.dim(answerHeader(width, safeMetadata(model(message) ?? 'assistant', redact), time,
         amount === null ? undefined : formatUsd(amount), tokens == null ? undefined : tokens + ' tok')));
-      const parser = new MarkdownParser({ width: () => width, reasoning: !!reasoning, hint, redact });
+      const parser = new MarkdownParser({ width: () => width, reasoning: !!reasoning, hint, redact, longWords });
       for (const part of message.parts) {
         if (part.type === 'text' && typeof part.text === 'string' && part.text) {
           add(parser.push(redact?.(part.text) ?? part.text));
           add(parser.textEnd());
         } else if (part.type.startsWith('tool-')) {
-          add(wrap([span(toolLine(part, redact, true), 'dim')], width));
+          add(wrap([span(toolLine(part, redact, true), 'dim')], width, longWords));
         } else if (reasoning && part.type === 'reasoning' && typeof part.text === 'string') {
           for (const line of sourceLines(redact?.(part.text) ?? part.text)) {
             const text = cleanLine(line, redact);
             if (!text.trim()) continue;
-            for (const row of wrap([span(text, 'dim')], width - 2)) rows.push([span('  '), ...row]);
+            for (const row of wrap([span(text, 'dim')], width - 2, longWords)) rows.push([span('  '), ...row]);
           }
         }
       }
       add(parser.end());
     }
-    append(preview(rows, full, width));
+    append(preview(rows, full, width, longWords));
     if (!user && message.metadata?.incomplete === true) {
-      append(wrap([span('(cut off at the output limit)', 'dim')], width));
+      append(wrap([span('(cut off at the output limit)', 'dim')], width, longWords));
     }
   });
   return lines;
@@ -257,6 +277,11 @@ export function historyJson(thread: Thread, messages: Message[], limit?: number,
           reasoning: metadata?.reasoningTokens ?? null, total: metadata?.totalTokens ?? null,
         },
         incomplete: metadata?.incomplete === true, text: partText(message.parts, 'text'),
+        attachments: system ? [] : message.parts.filter(part => part.type === 'file').map(part => ({
+          filename: typeof part.filename === 'string' ? part.filename : null,
+          mimeType: typeof part.mimeType === 'string' ? part.mimeType
+            : typeof part.mediaType === 'string' ? part.mediaType : null,
+        })),
         tools: system ? [] : message.parts.filter(part => part.type.startsWith('tool-')).map(part => ({
           name: part.type.slice('tool-'.length), input: part.input ?? null, state: part.state ?? null,
         })),

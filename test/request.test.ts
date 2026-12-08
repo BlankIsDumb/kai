@@ -992,6 +992,18 @@ test('ask keeps piped and machine bytes, drops the internal SSE marker, and hono
   expect(shown.stderr).toEqual([]);
 });
 
+test('ask reads display.longWords from config and only breaks words in formatted output', async () => {
+  vi.stubEnv('NO_COLOR', '1');
+  const url = 'https://example.com/' + 'x'.repeat(110);
+  const delta = '<b>' + url + '</b>';
+  const { storage } = await setup(sse({ type: 'text-delta', id: 'text', delta }, '[DONE]'));
+  await writeFile(storage.configFile, '{"display":{"longWords":"break"}}');
+  const run = (raw: boolean) => capture(() => runRequest({ ...shared, json: false }, { ...ask, raw }, ['question'], signal()), false);
+  expect((await withStdoutTty(true, () => run(false))).stdout).toBe(url.slice(0, 99) + '\n' + url.slice(99) + '\n');
+  expect((await withStdoutTty(true, () => run(true))).stdout).toBe(delta + '\n');
+  expect((await withStdoutTty(false, () => run(false))).stdout).toBe(delta + '\n');
+});
+
 test.each([
   ['FAIL', 'fail', 10], ['FAIL', 'never', 0], ['PASS WITH ISSUES', 'fail', 0], ['PASS WITH ISSUES', 'issues', 10],
 ] as const)('preserves exit status for a %s verdict and --fail-on %s', async (verdict, failOn, exit) => {

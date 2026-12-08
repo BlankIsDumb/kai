@@ -227,6 +227,23 @@ async function setup() {
     searches, textEvents, toolEvents, messageId, fetcher, get quotaCalls() { return quotaCalls; } };
 }
 
+test('chat uses display.longWords for answers and slash history', async () => {
+  const api = await setup();
+  const url = 'https://example.com/' + 'x'.repeat(60);
+  const rows = (width: number) => url.match(new RegExp('.{1,' + width + '}', 'g'))!;
+  api.options.events = 'data: ' + JSON.stringify({ type: 'text-delta', id: 'text', delta: url }) + '\n\ndata: [DONE]\n\n';
+  api.messages[0]!.parts = [{ type: 'text', text: url }];
+  await writeFile(api.storage.configFile, '{"display":{"longWords":"break"}}');
+  const tty = await api.open({ raw: false, select: threadId }, 41);
+  const from = tty.log.stdout.length;
+  await tty.send('/history 2');
+  expect(tty.log.stdout.slice(from)).toContain(rows(38).map(part => '▌ ' + part).join('\n') + '\n');
+  const beforeAnswer = tty.log.stdout.length;
+  await tty.send('question');
+  expect(tty.log.stdout.slice(beforeAnswer)).toContain(rows(40).join('\n') + '\n');
+  await tty.quit();
+});
+
 test('formatted chat prints a status and continuation bar and keeps slash commands off the answer path', async () => {
   const api = await setup();
   const tty = await api.open({ raw: false });

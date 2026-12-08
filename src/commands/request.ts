@@ -297,7 +297,7 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
     if (shared.json && shared.streamJson) throw new KaiError('USAGE', 'Choose either --json or --stream-json.');
     const config = await loadConfig(storage.configFile);
     const render = renderEnabled(process.stdout, config.display.markdown, { ...shared, raw: options.raw });
-    output = new Output({ ...shared, theme: config.display.theme,
+    output = new Output({ ...shared, theme: config.display.theme, longWords: config.display.longWords,
       render: render ? { reasoning: !!options.reasoning } : undefined }, redact);
     const selected = preferences(config, options.profile, {
       ...(options.model !== undefined ? { model: options.model } : {}),

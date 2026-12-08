@@ -209,7 +209,7 @@ test('the default config overview matches the displayed text and effective JSON'
     'Config: ' + paths().configFile, '', 'Defaults', '  model       gpt-6-1-sol', '  effort      medium',
     '  max cost    none', '  weekly cap  20%', '  web         off', '', 'Profiles (use with --profile <name>)',
     '  reviewer    gpt-6-1-sol · high', '  cheap       gpt-6-luna · low', '', 'Chat', '  autopull      off', '  confirm cost  on', '',
-    'Display', '  markdown    on', '  theme       default', '', 'Sign-in', '  username    not saved', '',
+    'Display', '  markdown    on', '  theme       default', '  long words  keep', '', 'Sign-in', '  username    not saved', '',
     'Change a setting: kai config set <key> <value> · all keys: kai config keys · step by step: kai config edit', '',
   ].join('\n'));
   expect(payload(await run({ action: 'overview' }, true))).toEqual(defaults());
@@ -256,7 +256,7 @@ test('list, get and keys render aligned human rows or raw JSON, and get names mi
 test('display.markdown merges into older config and is visible, validated and resettable', async () => {
   const { configFile } = paths();
   await writeFile(configFile, '{"chat":{"autopull":true}}');
-  expect((await read()).display).toEqual({ markdown: true, theme: 'default' });
+  expect((await read()).display).toEqual({ markdown: true, theme: 'default', longWords: 'keep' });
   expect((await run({ action: 'list' })).stdout).toMatch(/^display\.markdown +on$/mu);
   expect((await get('display.markdown')).stdout).toBe('on\n');
   expect(payload(await run({ action: 'keys' }, true))).toContainEqual(expect.objectContaining({
@@ -502,4 +502,23 @@ test('display.theme shares the registry choices across validation, keys and the 
   await run({ action: 'edit' });
   expect((await read()).display.theme).toBe('light');
   expect((await unset('display.theme')).stdout).toBe('display.theme: light → default (default)\n');
+});
+
+test('display.longWords shares its choices across validation, keys and the editor', async () => {
+  expect((await get('display.longWords')).stdout).toBe('keep\n');
+  expect((await run({ action: 'keys' })).stdout).toMatch(/display\.longWords +keep, break +keep/u);
+  await expect(set('display.longWords', 'wrap')).rejects.toMatchObject({ message: 'display.longWords must be keep, break.' });
+  await set('display.longWords', 'break');
+  expect((await read()).display.longWords).toBe('break');
+  expect((await get('display.longWords')).stdout).toBe('break\n');
+  expect((await unset('display.longWords')).stdout).toBe('display.longWords: break → keep (default)\n');
+  withTty(true, true);
+  menus('Display', /^long words /);
+  vi.mocked(select).mockImplementationOnce(async ({ choices }) => {
+    expect(choices.map(choice => 'name' in choice && choice.name)).toEqual(['keep', 'break']);
+    return 'break';
+  });
+  menus('Back', 'Done');
+  await run({ action: 'edit' });
+  expect((await read()).display.longWords).toBe('break');
 });

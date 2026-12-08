@@ -121,6 +121,7 @@ export function showHistory(
   limit: number | undefined, reasoning: boolean, full?: boolean,
 ) {
   render.out(renderHistory(thread, messages, { limit, full, reasoning, style: render.terminalStyle, redact: render.redact,
+    longWords: render.longWords,
     terminal: render.rendered ? { width: render.width(), style: render.terminalStyle, hint: '/reasoning on' } : undefined,
   }).join('\n'));
 }

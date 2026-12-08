@@ -125,7 +125,9 @@ export async function showCommand(ref: string, options: ShowOptions, signal: Abo
       const style = options.raw ? plainStyle : themeStyle(config.display.theme, process.stdout);
       const terminal = render ? { width: usableWidth(process.stdout), hint: '--reasoning',
         style } : undefined;
-      process.stdout.write(renderHistory(thread, messages, { ...options, limit, style, redact, terminal }).join('\n') + '\n');
+      process.stdout.write(renderHistory(thread, messages, {
+        ...options, limit, style, redact, terminal, longWords: config.display.longWords,
+      }).join('\n') + '\n');
     }
     return 0;
   } catch (error) {

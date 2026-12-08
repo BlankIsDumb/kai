@@ -563,7 +563,7 @@ test('show JSON includes system text and summary fields with conversational coun
   };
   const entry = (id: string, role: Message['role'], createdAt: number, text: string) => ({
     id, role, createdAt: new Date(createdAt).toISOString(), text, model: null, usd: null,
-    tokens: { prompt: null, completion: null, reasoning: null, total: null }, incomplete: false, tools: [],
+    tokens: { prompt: null, completion: null, reasoning: null, total: null }, incomplete: false, attachments: [], tools: [],
   });
   expect(await show(3)).toEqual({ thread: fileChat, total: 4, shown: 3, messages: [
     entry('a1', 'assistant', 2_000, 'Answer one'),
@@ -576,6 +576,57 @@ test('show JSON includes system text and summary fields with conversational coun
   expect((await show(10, true)).messages.map(({ id }: { id: string }) => id)).toEqual(['leading', 'u1', 'a1', 's1', 'u2', 's2', 'a2']);
   expect(historyJson(fileChat, [summary], 10)).toEqual({ thread: fileChat, total: 0, shown: 0, messages: [] });
   expect(historyJson(fileChat, [summary], undefined, true).messages[0]).toMatchObject({ reasoning: '', summarizes: 2 });
+});
+
+test('show attachments preserve part order, hide upload keys and count toward the terminal preview', async () => {
+  const { fetcher, fileChat } = await fakeSite();
+  const data = 'attachments/user_fake/1700000000000-00000000-0000-4000-8000-000000000000-paper.pdf';
+  const first = { type: 'file', data, filename: 'paper.pdf', mimeType: 'application/pdf' };
+  const second = { type: 'file', data, mediaType: 'text/plain' };
+  const user: Message = { id: 'u1', messageId: 'u1', role: 'user', createdAt: 1_000,
+    parts: [first, second, { type: 'text', text: 'Prompt' }] };
+  const assistant: Message = { ...user, id: 'a1', messageId: 'a1', role: 'assistant', parts: [{ ...first }] };
+  const system: Message = { ...user, id: 's1', messageId: 's1', role: 'system', parts: [{ ...first }] };
+  const messages = [user, assistant, system];
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => new URL(String(input)).pathname.endsWith(ids.messages)
+    ? response(messages) : transport(input, init));
+  vi.stubGlobal('fetch', fetcher);
+  const terminal = { width: 80, hint: '--reasoning' };
+  const formatted = renderHistory(fileChat, messages, { terminal });
+  expect(formatted.slice(2, 5)).toEqual(['▌ · attached paper.pdf', '▌ · attached file', '▌ Prompt']);
+  expect(formatted.filter(line => line.includes('attached'))).toHaveLength(2);
+  const raw = await capture(() => showCommand(fileChat.id, { history: 10, all: true, raw: true }, signal()));
+  expect(raw.stdout).toContain('· attached paper.pdf\n· attached file\nPrompt\n');
+  expect(raw.stdout.match(/attached/g)).toHaveLength(2);
+  const json = await capture(() => showCommand(fileChat.id, { history: 10, all: true, json: true }, signal()));
+  expect(JSON.parse(json.stdout).messages.map((message: { attachments: unknown }) => message.attachments)).toEqual([
+    [{ filename: 'paper.pdf', mimeType: 'application/pdf' }, { filename: null, mimeType: 'text/plain' }],
+    [{ filename: 'paper.pdf', mimeType: 'application/pdf' }], [],
+  ]);
+  for (const output of [formatted.join('\n'), raw.stdout, json.stdout]) expect(output).not.toContain(data);
+  const many = { ...user, parts: [first, ...Array(39).fill({ type: 'text', text: 'row' }), second] };
+  const preview = renderHistory(fileChat, [many], { terminal });
+  expect(preview.slice(2)).toEqual(['▌ · attached paper.pdf', ...Array(19).fill('▌ row'), '[… 21 more lines: use --full]']);
+  expect(renderHistory(fileChat, [many], { terminal, full: true }).at(-1)).toBe('▌ · attached file');
+  const basic = basicTestStyle();
+  expect(renderHistory(fileChat, [user], { terminal: { ...terminal, style: basic } })[2])
+    .toBe(basic.user('▌') + ' ' + basic.dim('· attached paper.pdf'));
+});
+
+test('attachment metadata is cleaned and redacted as an assembled line', () => {
+  const http = new Http(new SessionStore('unused'), signal());
+  http.hide('private token');
+  http.hide('attached x');
+  const redact = (text: string) => http.redact(text);
+  const user: Message = { id: 'u1', messageId: 'u1', role: 'user', createdAt: 0,
+    parts: ['a\u0007\nb', '', '\u0007', 'private token', 'private\ntoken', 'x'].map(filename => ({ type: 'file', filename })) };
+  const thread: Thread = { id: 'fake-thread', title: 'Files', createdAt: 0, updatedAt: 0, isLive: false };
+  const expected = ['· attached a b', '· attached file', '· attached file',
+    '· attached [redacted]', '· attached [redacted]', '· [redacted]'];
+  expect(renderMessages([user], { redact }).slice(1)).toEqual(expected);
+  expect(renderHistory(thread, [user], { redact, terminal: { width: 80, hint: '--reasoning' } }).slice(2))
+    .toEqual(expected.map(line => '▌ ' + line));
 });
 
 test('list and show commands share the numbered search cache and write no request history', async () => {
@@ -752,6 +803,38 @@ test('formatted history limits rendered rows and clips oversized rows before sty
   expect(history('```\n' + text + '\n```', true).at(-1)).toBe(colors.yellow('  ' + text));
   const rows = history(Array.from({ length: 43 }, (_, i) => 'row ' + i).join('\n'));
   expect(rows.slice(-2)).toEqual(['row 19', colors.dim('[… 23 more lines: use --full]')]);
+});
+
+test('show reads display.longWords and wraps user rows only in formatted output', async () => {
+  const { fetcher, fileChat } = await fakeSite();
+  vi.stubEnv('NO_COLOR', '1');
+  const url = 'https://example.com/' + 'x'.repeat(60);
+  const filename = 'f'.repeat(45) + '.pdf';
+  const user: Message = { id: 'fake-user', messageId: 'fake-user', role: 'user', createdAt: 0,
+    parts: [{ type: 'file', filename }, { type: 'text', text: url }] };
+  const transport = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => new URL(String(input)).pathname.endsWith(ids.messages)
+    ? response([user]) : transport(input, init));
+  vi.stubGlobal('fetch', fetcher);
+  await writeFile(paths().configFile, '{"display":{"longWords":"break"}}');
+  const previous = ['isTTY', 'columns'].map(key => [key, Object.getOwnPropertyDescriptor(process.stdout, key)] as const);
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+  Object.defineProperty(process.stdout, 'columns', { configurable: true, value: 41 });
+  const show = (raw: boolean) => capture(() => showCommand(fileChat.id, { history: 1, raw }, signal()));
+  try {
+    const attachment = ['▌ · attached', '▌ ' + filename.slice(0, 38), '▌ ' + filename.slice(38)];
+    const text = ['▌ ' + url.slice(0, 38), '▌ ' + url.slice(38, 76), '▌ ' + url.slice(76)];
+    expect((await show(false)).stdout.trimEnd().split('\n').slice(-6)).toEqual([...attachment, ...text]);
+    const raw = (await show(true)).stdout;
+    expect(raw).toContain('· attached ' + filename + '\n' + url + '\n');
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
+    expect((await show(false)).stdout).toBe(raw);
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(process.stdout, key, descriptor);
+      else Reflect.deleteProperty(process.stdout, key);
+    }
+  }
 });
 
 test('formatted history draws a completed text-part table before later tools and reasoning', async () => {

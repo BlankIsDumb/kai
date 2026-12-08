@@ -9,7 +9,8 @@ import { SessionStore } from '../src/auth/cookies.js';
 import { renderMarkdown, stripControls } from '../src/render/markdown.js';
 import { StreamRenderer } from '../src/render/stream.js';
 import { texToLines } from '../src/render/tex.js';
-import { answerHeader, breakTokens, displayWidth, graphemeWidth, plainStyle, renderEnabled, usableWidth } from '../src/render/width.js';
+import { answerHeader, breakTokens, displayWidth, graphemeWidth, plainStyle, renderEnabled, rowText, span, usableWidth,
+  wrap } from '../src/render/width.js';
 
 const hint = '--reasoning';
 const options = { width: 64, style: plainStyle, reasoning: false, hint };
@@ -20,7 +21,7 @@ const renderer = (width = 64, reasoning = false, redact?: (text: string) => stri
 const render = (text: string, width = 64) => renderMarkdown(text, { ...options, width });
 const fixtures = ['claude-haiku-5-5', 'deepseek-v4-1-flash', 'gemini-3.5-flash-lite', 'gpt-6-luna', 'long-url', 'gemini-4-argon',
   'gemini-4-argon-latex', 'luna-maths', 'haiku-maths', 'deepseek-maths', 'flash-lite-maths',
-  'luna-markdown', 'flash-lite-markdown', 'haiku-markdown', 'argon-lists', 'argon-codespans']
+  'luna-markdown', 'flash-lite-markdown', 'haiku-markdown', 'argon-lists', 'argon-codespans', 'html']
   .map(name => [name, readFileSync(new URL('../docs/fixtures/render-' + name + '.md', import.meta.url), 'utf8')] as const);
 
 test.each([
@@ -39,6 +40,18 @@ test('word wrapping respects Thai words, mai yamok, CJK punctuation and long tok
   const url = 'https://example.test/an_indivisible_url';
   expect(render('before ' + url + ' after', 20)).toEqual(['before', url, 'after']);
   expect(render('one\tword')).toEqual(['one    word']);
+});
+
+test('breaking oversized tokens preserves graphemes, styles, and the open last piece', () => {
+  const lines = (text: string, width: number, mode: 'keep' | 'break') => wrap([span(text)], width, mode).map(rowText);
+  expect(lines('aaaaaaaaaa', 4, 'break')).toEqual(['aaaa', 'aaaa', 'aa']);
+  expect(lines('ab cdefgh ij', 5, 'break')).toEqual(['ab', 'cdefg', 'h ij']);
+  expect(lines('ab cdefgh ij', 5, 'keep')).toEqual(['ab', 'cdefgh', 'ij']);
+  expect(lines('a中b', 1, 'break')).toEqual(['a', '中', 'b']);
+  expect(lines('a👩‍💻b', 1, 'break')).toEqual(['a', '👩‍💻', 'b']);
+  expect(wrap([span('a👩', 'bold'), span('‍💻b', 'link')], 2, 'break')).toEqual([
+    [span('a', 'bold')], [span('👩', 'bold'), span('‍💻', 'link')], [span('b', 'link')],
+  ]);
 });
 
 test('detects terminal formatting once and computes the usable width independently', () => {
@@ -187,10 +200,11 @@ function fencedRows(text: string) {
   return rows;
 }
 
-function allowsOverflow(row: string, painted: string, width: number, code: Set<string>) {
+function allowsOverflow(row: string, painted: string, width: number, code: Set<string>, longWords: 'keep' | 'break' = 'keep') {
   if (code.has(row) && painted === colors.yellow(row)) return true;
   // The raw maths fallback prints its source lines unwrapped, as one dim span.
   if (/^ *\x1b\[2m[^\x1b]*\x1b\[22m$/u.test(painted)) return true;
+  if (longWords === 'break') return false;
   // One indivisible token, possibly behind quote bars.
   const quote = /^(?:│ )*/u.exec(row)![0];
   const tokens = breakTokens(row.slice(quote.length));
@@ -209,6 +223,24 @@ test.each(fixtures)('%s probe/fixture fits at 40, 64 and 120 except deliberate s
     }
     // Table rows; a quote row also starts with │ but has no right border.
     expect(rows.filter(row => /^[┌└├]|^│.*│$/u.test(row)).every(row => displayWidth(row) <= width)).toBe(true);
+  }
+});
+
+test.each(fixtures)('%s fixture fits at 40, 64 and 120 with longWords break, whole and streamed', (_name, text) => {
+  const code = fencedRows(text);
+  for (const width of [40, 64, 120]) {
+    const settings = { ...options, width, style: styled, longWords: 'break' as const };
+    const painted = renderMarkdown(text, settings);
+    const stream = new StreamRenderer({ ...settings, width: () => width });
+    const streamedRows: string[] = [];
+    for (let start = 0; start < text.length; start += 23) {
+      for (const row of stream.push(text.slice(start, start + 23))) streamedRows.push(row);
+    }
+    expect(streamedRows.concat(stream.end())).toEqual(painted);
+    for (const line of painted) {
+      const row = stripControls(line);
+      if (displayWidth(row) > width) expect(allowsOverflow(row, line, width, code, 'break'), JSON.stringify(row)).toBe(true);
+    }
   }
 });
 

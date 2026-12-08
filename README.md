@@ -65,6 +65,7 @@ kai quota
 | Config key | Values | Default |
 | --- | --- | --- |
 | `display.theme` | `default`, `light`, `basic` | `default` |
+| `display.longWords` | `keep`, `break` | `keep` |
 
 ## License
 

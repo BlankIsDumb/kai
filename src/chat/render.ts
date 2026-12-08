@@ -3,7 +3,7 @@ import { readObject } from '../errors.js';
 import { safeMetadata } from '../render/markdown.js';
 import { StreamRenderer } from '../render/stream.js';
 import { hasColor, themeStyle, type Theme } from '../render/theme.js';
-import { answerHeader, ellipsize, plainStyle, usableWidth } from '../render/width.js';
+import { answerHeader, ellipsize, plainStyle, usableWidth, type LongWords } from '../render/width.js';
 import type { PotSizes, spend } from '../util/estimate.js';
 import { formatPercent, formatUsd, type Usage } from '../util/history.js';
 import type { ChatIO } from './input.js';
@@ -21,7 +21,7 @@ export class ChatRenderer {
   private answerOutput = false;
 
   constructor(readonly io: ChatIO, readonly redact: (text: string) => string, readonly quiet = false,
-    readonly rendered = false, theme: Theme = 'default', raw = false) {
+    readonly rendered = false, theme: Theme = 'default', raw = false, readonly longWords: LongWords = 'keep') {
     this.terminalStyle = raw ? plainStyle : themeStyle(theme, io.stdout);
     this.stderrStyle = themeStyle(theme, io.stderr);
   }
@@ -45,6 +45,7 @@ export class ChatRenderer {
     this.answerOutput = false;
     this.answer = { model, stream: new StreamRenderer({
       width: this.width, style: this.terminalStyle, reasoning, hint: '/reasoning on', redact: this.redact,
+      longWords: this.longWords,
     }) };
     if (this.spinner === undefined) this.startSpinner();
   }

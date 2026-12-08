@@ -4,6 +4,7 @@ import lockfile from 'proper-lockfile';
 import { KaiError, readObject } from './errors.js';
 import { isMissing, writeAtomic } from './paths.js';
 import { themes, type Theme } from './render/theme.js';
+import type { LongWords } from './render/width.js';
 import { tuning } from './util/estimate.js';
 
 export const efforts = ['low', 'medium', 'high'] as const;
@@ -14,7 +15,7 @@ export type Config = {
   profiles: Record<string, Partial<Preferences>>;
   auth: { username: string | null };
   chat: { autopull: boolean; confirmCost: boolean };
-  display: { markdown: boolean; theme: Theme };
+  display: { markdown: boolean; theme: Theme; longWords: LongWords };
 };
 
 export type ConfigSection = keyof Config;
@@ -44,6 +45,8 @@ export const configKeys: readonly ConfigKey[] = [
     description: 'Format answers in the terminal: wrap words, draw tables and style markdown. Off prints the raw text.', example: 'off' },
   { key: 'display.theme', type: 'enum', choices: themes, default: 'default',
     description: 'Colour theme for terminal output.', example: 'light' },
+  { key: 'display.longWords', type: 'enum', choices: ['keep', 'break'], default: 'keep',
+    description: 'A word wider than the window, such as a long URL: keep it whole or break it at the edge.', example: 'break' },
   { key: 'auth.username', type: 'string-or-none', default: null,
     description: 'Saved sign-in username. kai login --save sets it.', example: 'student@example.edu' },
 ];

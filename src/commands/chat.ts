@@ -164,7 +164,7 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     validate(options, io);
     const config = await configLoad;
     render = new ChatRenderer(io, redact, options.quiet, renderEnabled(io.stdout, config.display.markdown, options),
-      config.display.theme, options.raw);
+      config.display.theme, options.raw, config.display.longWords);
     const selected = preferences(config, options.profile, {
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: validateEffort(options.effort) } : {}),

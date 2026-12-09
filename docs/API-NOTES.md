@@ -321,9 +321,6 @@ Function ids are as of 2026-11-23, and these server functions **take arguments**
   - **The trigger isn't plain size:** a 147k chat wasn't compacted.
   - **Effects:**
     - Later turns see the summary instead of the original messages.
-    - kai's message validator (`isMessage` in `src/api/threads.ts`) accepts only `user` and `assistant`, so
-      `kai show` and every message lookup fail on a compacted chat with `SITE_CHANGED: Unexpected result for
-      messages.`
 
 Fixtures: `fixtures/serverfn-thread-search.json` (query "Beat", 2 hits), `fixtures/serverfn-thread-list.json` (one page, 4 items) and `fixtures/serverfn-thread-messages-tools.json`
 (a user prompt plus an assistant reply with two `write_file` calls, a `present_files` call and text).

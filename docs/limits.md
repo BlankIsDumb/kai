@@ -17,9 +17,9 @@ The likely estimate drives the guard. With attached `ask` requests under the loc
 
 - `--max-cost <pct>`, `defaults.maxCost` and a profile's `maxCost` all cap the estimate as a percentage of a day's
   allowance. This cap refuses the request in every mode.
-- When the site reports no quota left or the estimate exceeds the balance of both pots, `ask` and `review`
+- When the site reports no quota left or the estimate exceeds the balance of both pots, `ask`, `review` and `check`
   refuse and `chat` asks whether to send.
-- `ask` and `review` refuse a weekly draw above `weeklyCap`. The default is 20%. Set it to `none` to disable
+- `ask`, `review` and `check` refuse a weekly draw above `weeklyCap`. The default is 20%. Set it to `none` to disable
   that check, or 0 to refuse any draw on the reserve. `chat` asks at a draw of 5% of the week or more.
 - `chat` also asks at 5% of a day's allowance or more. Set `chat.confirmCost` to `off` to disable this question.
 - `--force` skips all budget refusals and cost questions. Economy Mode checks, model validation, secret-file
@@ -28,6 +28,10 @@ The likely estimate drives the guard. With attached `ask` requests under the loc
 kai warns when it expects to use the weekly reserve, when quota is low, and when the estimate uses the long-prompt
 price step or has little pricing history. A forced send above the reported balance warns that the site may refuse or
 cut it off. [Configuration](config.md#keys)
+
+After the first message, `kai check` budgets $0.70 times the remaining share of today's quota, with a $0.40 floor.
+Both quota pots limit follow-ups. `--force` lifts the request allowance. Each follow-up still needs enough quota
+to cover its estimated final answer. [Checks](checks.md)
 
 ## Tuning the estimate
 

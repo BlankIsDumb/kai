@@ -29,7 +29,7 @@ export const configKeys: readonly ConfigKey[] = [
   { key: 'defaults.maxCost', type: 'percent-or-none', default: null,
     description: "Refuse a request whose estimate is above this % of a day's allowance.", example: '20' },
   { key: 'defaults.weeklyCap', type: 'percent-or-none', default: tuning.weeklyCap,
-    description: 'Refuse ask or review above this estimated % draw on the weekly reserve.', example: '20' },
+    description: 'Refuse ask, review or check above this estimated % draw on the weekly reserve.', example: '20' },
   { key: 'defaults.web', type: 'boolean', default: false, description: 'Let the model use web search.', example: 'on' },
   { key: 'profiles.<name>.model', type: 'model', default: 'inherit', description: 'Model for this profile.', example: 'gpt-6-1-sol' },
   { key: 'profiles.<name>.effort', type: 'effort', default: 'inherit', description: 'Effort for this profile.', example: 'high' },

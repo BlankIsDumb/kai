@@ -22,9 +22,12 @@ export function portablePath(path: string) {
   return path.split(sep).join('/');
 }
 
+export function escapeAttribute(value: string) {
+  return value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+}
+
 export function fileBlock(path: string, content: string) {
-  const escaped = path.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-  return '<file path="' + escaped + '">\n' + content + '\n</file>';
+  return '<file path="' + escapeAttribute(path) + '">\n' + content + '\n</file>';
 }
 
 export async function readStdin(signal?: AbortSignal) {

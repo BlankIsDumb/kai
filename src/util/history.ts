@@ -31,7 +31,8 @@ export type HistoryRow = {
   usage: Usage | null; durationSec: number; finishReason: string | null; swapped: boolean; ok: boolean; errorCode?: ErrorCode;
   sends: number; turns: Turn[];
   pre: PreSend; estimate: RecordedEstimate;
-} & ({ cmd: 'ask' | 'chat' } | { cmd: 'review'; fileRound: import('./review.js').FileRound });
+} & ({ cmd: 'ask' | 'chat' } | { cmd: 'review'; fileRound: import('./review.js').FileRound } |
+  { cmd: 'check'; complete: boolean; allowanceUsd: number | null });
 
 export function exactUsage(messages: Message[], ids: (string | null)[], startedAt: number, { fallback = true } = {}): Usage | null {
   const assistants = messages.filter(message => message.role === 'assistant').reverse();

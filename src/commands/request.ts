@@ -14,7 +14,7 @@ import { Auth } from '../auth/session.js';
 import { ChatRenderer } from '../chat/render.js';
 import { loadConfig, preferences, validateEffort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
-import { emptyResult, Output, type OutputOptions, type RequestResult } from '../output.js';
+import { emptyResult, Output, type BaseResult, type OutputOptions } from '../output.js';
 import { paths } from '../paths.js';
 import type { Theme } from '../render/theme.js';
 import { localTime } from '../render/quota.js';
@@ -82,6 +82,7 @@ export function preflight(input: {
   command: Command; model: string; pre: Omit<PreSend, 'siteRate' | 'historyRows'>;
   maxCost: number | null; weeklyCap: number | null; confirmCost?: boolean;
   onEstimate?: (estimated: ReturnType<typeof estimate>) => void; seenStatuses?: Set<keyof Quota>;
+  estimateFor?: (pre: PreSend) => ReturnType<typeof estimate>;
   allowSwap: boolean; warn: (message: string) => void;
 }) {
   const { quota, estimates, economy, history, model, command, maxCost, weeklyCap, allowSwap, warn } = input;
@@ -93,7 +94,7 @@ export function preflight(input: {
   const modelEstimate = Object.hasOwn(estimates, model) ? estimates[model] : undefined;
   if (!modelEstimate) throw new KaiError('USAGE', 'Unknown model. Valid ids: ' + Object.keys(estimates).sort().join(', '));
   const pre: PreSend = { ...input.pre, siteRate: modelEstimate.weeklyPercentPer100kTokens, historyRows: history.length };
-  const estimated = estimate(pre, { command, model, history });
+  const estimated = input.estimateFor ? input.estimateFor(pre) : estimate(pre, { command, model, history });
   input.onEstimate?.(estimated);
   const guard = budgetGuard({ quota, pots: estimated.pots, likely: estimated.usd.likely, maxCost, weeklyCap,
     chat: command === 'chat', confirmCost: input.confirmCost ?? true });
@@ -202,7 +203,7 @@ export function preflightWarnings(checked: Preflight, warn: (message: string) =>
   }
 }
 
-export async function measure(data: SiteData, before: Quota, result: RequestResult, signal: AbortSignal,
+export async function measure(data: SiteData, before: Quota, result: BaseResult, signal: AbortSignal,
   warn: (message: string) => void = () => {}) {
   for (let i = 0; i < 3; i++) {
     await delay(3000, undefined, { signal });

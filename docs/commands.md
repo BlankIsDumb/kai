@@ -307,6 +307,15 @@ See the review page for every flag, the automatic file round and saved reports. 
 kai review --brief docs/spec.md --base HEAD --out review.md
 ```
 
+### `check`
+
+Check one or more documents against the Git working tree, using the reviewer profile by default.
+The checker can ask for files, line ranges, literal searches and directory listings. [Checks](checks.md)
+
+```sh
+kai check plan.md brief.md --guide guide.md --out check.md
+```
+
 ## Exit codes
 
 | Exit | Meaning |
@@ -314,11 +323,11 @@ kai review --brief docs/spec.md --base HEAD --out review.md
 | 0 | The command succeeded. |
 | 1 | Usage, API or internal error. |
 | 2 | Sign-in or authentication failed. |
-| 3 | The local guard refused the estimated cost or the site reports no quota left. |
+| 3 | The local guard refused the estimated cost, the site reports no quota left, or a check dry run finished. |
 | 4 | The site refused the request because of a quota or model-availability problem. |
 | 5 | Economy Mode would swap the model or the site refused it in Economy Mode. |
 | 6 | The model response was truncated. |
 | 7 | The site no longer matches the expected protocol. |
 | 8 | A network error stopped the request. |
-| 10 | The review verdict matched `--fail-on`. |
+| 10 | The review or check verdict matched `--fail-on`. |
 | 130 | The command was interrupted with Ctrl-C. |

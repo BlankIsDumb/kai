@@ -10,11 +10,12 @@ import { usableWidth, type LongWords } from './render/width.js';
 import type { PriceBasis } from './util/estimate.js';
 import { formatCost, type Cost, type Usage } from './util/history.js';
 import { emptyReview, type ReviewDetails, type Verdict } from './util/review.js';
+import type { CheckDetails, CheckVerdict } from './util/check-result.js';
 
 export type ReviewFields = {
   verdict: Verdict; base: string; files: string[]; out: string | null; outFiles: string[]; review: ReviewDetails;
 };
-export type RequestResult = {
+export type BaseResult = {
   ok: boolean; model: string | null; modelUsed: string | null; effort: Effort | null; threadId: string | null;
   text: string; finishReason: string | null; truncated: boolean; toolCalls: ToolCall[]; pulled: Pulled[];
   attachments: { path: string; uploadedAs: string; bytes: number }[];
@@ -26,7 +27,11 @@ export type RequestResult = {
     basis: PriceBasis | null;
   }; durationSec: number; warnings: string[];
   error: { code: ErrorCode; message: string } | null;
-} & Partial<ReviewFields>;
+};
+export type RequestResult = BaseResult & Partial<ReviewFields>;
+export type CheckResult = BaseResult & {
+  verdict: CheckVerdict; files: string[]; out: string | null; outFiles: string[]; check: CheckDetails;
+};
 
 export type OutputOptions = { json?: boolean; streamJson?: boolean; quiet?: boolean };
 type StreamEvent = ChatEvent | ({ type: 'pulled' } & Pulled) |
@@ -41,6 +46,13 @@ export function emptyResult(review = false): RequestResult {
     durationSec: 0, warnings: [], error: null,
     ...(review ? { verdict: 'UNKNOWN', base: 'HEAD', files: [], out: null, outFiles: [], review: emptyReview() } : {}),
   };
+}
+
+export function emptyCheckResult(): CheckResult {
+  return { ...emptyResult(), verdict: 'UNKNOWN', files: [], out: null, outFiles: [], check: {
+    json: 'missing', round: 1, complete: false, findings: [], previous: [], unchecked: [], sends: 0, requests: [],
+    first: null, allowance: null,
+  } };
 }
 
 export function json(value: unknown, redact?: (text: string) => string) {
@@ -134,7 +146,7 @@ export class Output {
     if (this.human && event.type === 'pulled') this.status('· pulled ' + event.path + ' (' + event.bytes + ' bytes)', 'dim');
   }
 
-  finish(result: RequestResult) {
+  finish(result: RequestResult | CheckResult) {
     if (this.options.json) json(result, this.redact);
     else if (this.options.streamJson) json({ type: 'result', ...result }, this.redact);
     else this.endText();

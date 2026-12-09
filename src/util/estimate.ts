@@ -36,6 +36,31 @@ export const tuning = {
   // Dec 2026 policy points. Tune by comparing warning frequency with actual spend and input sizes.
   chatWeeklyConfirmPct: 5, chatConfirmDayPct: 5, dailyLowPct: 10, weeklyLowPct: 20, weeklyCap: 20,
   bigReviewTokens: 150_000,
+  check: {
+    allowanceMaxUsd: 0.70, // Full daily share; change only with the check spending policy.
+    allowanceMinUsd: 0.40, // Floor for days with little daily quota left.
+    requestShare: 0.6, // Likely share of the allowance used; compare completed runs.
+    finalOutputTokens: 8000, // Reserve for findings and thinking; compare billed completions.
+    requestOutputTokens: 2500, // Expected completion for a request round.
+    maxRounds: 6, // Default follow-up count; each follow-up re-reads the chat.
+    maxRequestsPerRound: 30, // Bound the local work and results list per answer.
+    minRequestTokens: 2000, // Finish when the next offer is too small to be useful.
+    followUpTokens: 400, // Reserve for an empty follow-up; keep above the fallback text.
+    mapTokens: 15_000, // Pick a coarser map above this size.
+    namedFileTokens: 20_000, // Leave large named files for explicit requests.
+    tailTokens: 2000, // Fixed room for the name lists and allowance in named-file selection.
+    contextCapTokens: 350_000, // Estimated site context ceiling; revisit with measured prompts.
+    untrustedPriceTokens: 100_000, // Limit each follow-up when rates are uncertain.
+    requestFileBytes: 4_194_304, // Bound whole-file and range reads.
+    searchFileBytes: 1_048_576, // Skip large files during literal search.
+    searchScanBytes: 268_435_456, // Bound total bytes read for one search.
+    searchPerFile: 20, // Keep one file from crowding out other matches.
+    searchMaxLines: 200, // Bound the collected matches across all files.
+    searchLineChars: 300, // Limit the excerpt taken from a matching line.
+    listMaxLines: 500, // Bound entries collected for a folder listing.
+    quoteMinChars: 8, // Reject trivial quotes with too little evidence.
+    cacheMarginSec: 30, // Price check follow-ups as cold shortly before the cache window ends.
+  },
 };
 
 export type Tuning = typeof tuning;
@@ -57,6 +82,20 @@ export function validateTuning(table: Tuning) {
     range('charsPerToken.' + cmd, table.charsPerToken?.[cmd], 1, 20);
     range('output.' + cmd, table.output?.[cmd], 0, 10_000_000);
   }
+  const check = (keys: (keyof Tuning['check'])[], min: number, max: number, integer = true) => {
+    for (const key of keys) range('check.' + key, table.check?.[key], min, max, false, integer);
+  };
+  check(['allowanceMinUsd', 'allowanceMaxUsd'], 0, 1000, false);
+  if (table.check.allowanceMinUsd > table.check.allowanceMaxUsd) throw new Error('Invalid tuning value: check.allowanceMinUsd');
+  check(['requestShare'], 0, 1, false);
+  check(['maxRounds'], 0, 20);
+  check(['maxRequestsPerRound', 'searchPerFile', 'searchMaxLines', 'listMaxLines', 'quoteMinChars'], 1, 100_000);
+  check(['searchLineChars'], 10, 100_000);
+  check(['requestFileBytes', 'searchFileBytes', 'searchScanBytes'], 1, 2 ** 40);
+  check(['followUpTokens'], 200, 100_000);
+  check(['contextCapTokens'], 1, 10_000_000);
+  check(['finalOutputTokens', 'requestOutputTokens', 'minRequestTokens', 'mapTokens', 'namedFileTokens',
+    'tailTokens', 'untrustedPriceTokens'], 0, 10_000_000);
   fields(['defaultDailyUsd', 'defaultTotalUsd', 'minPotUsd', 'maxPotUsd'], 0, 1e6, true);
   if (table.defaultTotalUsd - table.defaultDailyUsd < table.minPotUsd) throw new Error('Invalid tuning value: defaultTotalUsd');
   if (table.maxPotUsd < table.minPotUsd) throw new Error('Invalid tuning value: maxPotUsd');
@@ -69,6 +108,7 @@ export function validateTuning(table: Tuning) {
   fields(['longMargin'], 0, 1, true);
   fields(['overhead', 'binaryAttachmentChars', 'fileRoundTokens', 'cacheWindowSec', 'overheadMaxChars',
     'overheadMaxTokens', 'ratioMinChars', 'bigReviewTokens'], 0, 10_000_000);
+  check(['cacheMarginSec'], 0, table.cacheWindowSec, false);
   fields(['minLearnedRatio', 'maxLearnedRatio'], 1, 20);
   if (table.maxLearnedRatio < table.minLearnedRatio) throw new Error('Invalid tuning value: maxLearnedRatio');
   fields(['potWindow', 'potMinSamples', 'rateWindow', 'rateMinSamples', 'overheadWindow', 'overheadMinSamples',
@@ -226,6 +266,15 @@ export function modelPrice(history: readonly unknown[], model: string, table = t
 
 export function modelOverhead(history: readonly unknown[], model: string, table = tuning) {
   return overheadFrom(normaliseHistory(history), model, table);
+}
+
+export function reviewRatio(history: readonly unknown[], table = tuning) {
+  const rows = normaliseHistory(history);
+  const overheads = new Map<string, number>();
+  return ratioFrom(rows, 'review', model => {
+    if (!overheads.has(model)) overheads.set(model, overheadFrom(rows, model, table).overhead);
+    return overheads.get(model)!;
+  }, table);
 }
 
 export function priceSend({ fresh, cached, output }: Tokens, price: Price, stepped: boolean, t = tuning) {

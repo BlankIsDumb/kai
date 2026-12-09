@@ -24,7 +24,9 @@ export function chatBody(request: {
 
 export async function sendChat(
   http: Http, stream: ChatStream,
-  request: Parameters<typeof chatBody>[0] & { signal?: AbortSignal; requireAccepted?: boolean; beforeSend?: () => void }, timeout: number,
+  request: Parameters<typeof chatBody>[0] & {
+    signal?: AbortSignal; requireAccepted?: boolean; acceptedLabel?: string; beforeSend?: () => void;
+  }, timeout: number,
 ) {
   const signal = http.signal(AbortSignal.any([AbortSignal.timeout(timeout * 1000), ...(request.signal ? [request.signal] : [])]));
   const stopped = () => request.signal?.aborted && signal.reason === request.signal.reason;
@@ -47,7 +49,7 @@ export async function sendChat(
     await stream.consume(response.body);
     if (stopped()) signal.throwIfAborted();
     if (request.requireAccepted && !stream.accepted) {
-      throw new KaiError('NETWORK', 'The event stream ended before the review was accepted.');
+      throw new KaiError('NETWORK', 'The event stream ended before the ' + (request.acceptedLabel ?? 'review') + ' was accepted.');
     }
     return body.proposedNewAssistantId;
   } catch (error) {

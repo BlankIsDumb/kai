@@ -5,6 +5,7 @@ import { Http } from './api/http.js';
 import { SessionStore } from './auth/cookies.js';
 import { createHelpProgram, loadCliTheme } from './cli-help.js';
 import { chatCommand } from './commands/chat.js';
+import { runCheck, type CheckOptions } from './commands/check.js';
 import { configCommand, configHelp } from './commands/config.js';
 import { manageCommand } from './commands/manage.js';
 import { runRequest, type AskOptions, type SharedOptions } from './commands/request.js';
@@ -12,9 +13,10 @@ import { runReview, type ReviewOptions } from './commands/review.js';
 import { listCommand, showCommand } from './commands/threads.js';
 import { filesCommand, pullCommand } from './commands/workspace.js';
 import { failure, KaiError } from './errors.js';
-import { diagnostic, emptyResult, Output } from './output.js';
+import { diagnostic, emptyCheckResult, emptyResult, Output } from './output.js';
 import { paths } from './paths.js';
 import { themeStyle, type Theme } from './render/theme.js';
+import { tuning } from './util/estimate.js';
 
 function numeric(label: string, min: number, max = Number.MAX_SAFE_INTEGER, integer = false) {
   return (input: string) => {
@@ -79,12 +81,12 @@ function sharedOptions(command: Command) {
   return { ...options, theme: theme.value };
 }
 
-function requestOptions(command: Command, review = false) {
-  return requestCompatibilityOptions(command, false, review)
+function requestOptions(command: Command, mode: 'ask' | 'review' | 'check' = 'ask') {
+  return requestCompatibilityOptions(command, false, mode !== 'ask')
     .option('-m, --model <id>', 'requested model')
     .addOption(new Option('-e, --effort <level>', 'reasoning effort').choices(['low', 'medium', 'high']))
     .option('-p, --profile <name>', 'use a config profile')
-    .option('--max-cost <pct>', review ? "cap the whole review's estimated cost as a percent of a day's allowance"
+    .option('--max-cost <pct>', mode !== 'ask' ? "cap the whole " + mode + "'s estimated cost as a percent of a day's allowance"
       : "cap the estimated cost as a percent of a day's allowance", numeric('Max cost', 0))
     .option('--allow-swap', 'permit an Economy Mode swap')
     .option('--timeout <sec>', 'chat stream timeout', numeric('Timeout', 1, 2_147_483, true), 900);
@@ -103,7 +105,7 @@ requestOptions(program.command('ask [prompt...]').description('Send a prompt and
     process.exitCode = await runRequest(sharedOptions(command), options, words, run.signal);
   });
 
-requestOptions(program.command('review').description('Check a patch against a brief using the reviewer profile'), true)
+requestOptions(program.command('review').description('Check a patch against a brief using the reviewer profile'), 'review')
   .requiredOption('--brief <file>', 'requirements for the review (repeatable: later briefs amend earlier ones; use - for stdin)', collect)
   .option('--guide <file>', 'reviewer guide (use - for stdin)')
   .option('--repo <dir>', 'review the Git repository containing this folder')
@@ -127,6 +129,24 @@ requestOptions(program.command('review').description('Check a patch against a br
     options.baseExplicit = command.getOptionValueSource('base') === 'cli';
     options.noAutoFiles = options.autoFiles === false;
     process.exitCode = await runReview(shared, options, run.signal);
+  });
+
+requestOptions(program.command('check').description('Check plans or briefs against the Git working tree'), 'check')
+  .argument('<document...>', 'documents in reading order (use - for stdin)')
+  .option('--guide <file>', 'settled decisions and focus areas (use - for stdin)')
+  .option('--repo <dir>', 'check the Git repository containing this folder')
+  .option('--include <path>', 'include another working-tree file (repeatable, relative to --repo or the current folder)', collect)
+  .option('--no-named-files', 'skip files named in the documents and guide')
+  .option('--rounds <n>', 'maximum number of follow-up messages', numeric('Rounds', 0, 20, true), tuning.check.maxRounds)
+  .option('--previous <file>', 'an earlier check report (kai JSON or Markdown) to follow up')
+  .option('--max-findings <n>', 'maximum number of findings', numeric('Maximum findings', 1, 50, true), 20)
+  .option('--out <file>', 'save Markdown and a JSON sidecar, or only JSON for a .json path')
+  .addOption(new Option('--fail-on <level>', 'which verdicts set exit code 10').choices(['not-ready', 'notes', 'never']).default('not-ready'))
+  .addHelpText('after', '\nDocument, --guide, --previous and --out paths are relative to the current folder.\nDefault profile: reviewer.')
+  .action(async (documents: string[], options: CheckOptions, command: Command) => {
+    const shared = sharedOptions(command);
+    if (shared.streamJson) throw new KaiError('USAGE', '--stream-json is only available for ask.');
+    process.exitCode = await runCheck(shared, options, documents, run.signal);
   });
 
 program.command('chat').description('Open an interactive chat (new, or --select an existing one)')
@@ -278,8 +298,8 @@ try {
     if (command === 'chat') {
       // Chat usage errors are human-readable even if the rejected flags request JSON.
       diagnostic('kai: ' + error.message, themeStyle(theme.value, process.stderr).error);
-    } else if (command === 'ask' || command === 'review') {
-      const result = emptyResult(command === 'review');
+    } else if (command === 'ask' || command === 'review' || command === 'check') {
+      const result = command === 'check' ? emptyCheckResult() : emptyResult(command === 'review');
       result.error = { code: error.code, message: error.message };
       output.finish(result);
     } else {

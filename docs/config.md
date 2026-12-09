@@ -16,7 +16,7 @@ Set `KAI_HOME` to use one directory for both config and data. `kai status` shows
 | `defaults.model` | Nonempty model ID | `gpt-6-1-sol` | Model for `chat` and `ask`. |
 | `defaults.effort` | `low`, `medium` or `high` | `medium` | Reasoning effort. |
 | `defaults.maxCost` | Number ≥ 0 or `none` | `none` | Refuse above this estimated percentage of a day's allowance. |
-| `defaults.weeklyCap` | Number ≥ 0 or `none` | 20 | Refuse an `ask` or `review` with a weekly draw above this percentage of the weekly reserve. |
+| `defaults.weeklyCap` | Number ≥ 0 or `none` | 20 | Refuse an `ask`, `review` or `check` with a weekly draw above this percentage of the weekly reserve. |
 | `defaults.web` | `on` or `off` | `off` | Let the model use web search. |
 | `profiles.<name>.model` | Nonempty model ID | inherit | Model for this profile. |
 | `profiles.<name>.effort` | `low`, `medium` or `high` | inherit | Effort for this profile. |
@@ -59,7 +59,7 @@ inherit the defaults. Set a profile's `maxCost` or `weeklyCap` to `none` to clea
 | `reviewer` | `gpt-6-1-sol` | `high` |
 | `cheap` | `gpt-6-luna` | `low` |
 
-`kai review` selects `reviewer` by default. Use `-p` or `--profile` on `ask`, `chat` or `review`.
+`kai review` and `kai check` select `reviewer` by default. Use `-p` or `--profile` on `ask`, `chat`, `review` or `check`.
 New profile names can use 1–24 lowercase ASCII letters, digits or hyphens. Existing names remain usable.
 
 ```sh

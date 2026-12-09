@@ -46,7 +46,7 @@ export async function gitRoot(cwd: string, signal?: AbortSignal, git = runGit) {
   }
 }
 
-async function readInput(path: string, label: string) {
+export async function readInput(path: string, label: string) {
   try {
     if (!(await lstat(path)).isFile()) throw new Error();
     return await readFile(path);
@@ -199,7 +199,7 @@ type Finding = {
   severity: typeof severities[number]; kind: typeof kinds[number]; file: string | null; line: number | null;
   summary: string; scenario: string; fix: string | null;
 };
-type PreviousFinding = { ref: string; status: 'fixed' | 'not fixed' | 'partial'; note: string };
+export type PreviousFinding = { ref: string; status: 'fixed' | 'not fixed' | 'partial'; note: string };
 export type RequestedFile = { path: string; sent: boolean; reason: string | null };
 export type FileRound = 'none' | 'skipped' | 'updated' | 'kept-first' | 'failed';
 export type ReviewDetails = {
@@ -214,7 +214,7 @@ export function emptyReview(round = 1): ReviewDetails {
     nits: null, requestedFiles: [], fileRound: 'none' };
 }
 
-function lastJsonFence(text: string) {
+export function lastJsonFence(text: string) {
   const fence = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/gm;
   let open: { marker: string; info: string; body: number } | undefined;
   let last: string | undefined;
@@ -257,7 +257,7 @@ function finding(value: unknown): Finding | undefined {
   }
 }
 
-function previousFinding(value: unknown): PreviousFinding | undefined {
+export function previousFinding(value: unknown): PreviousFinding | undefined {
   const item = readObject(value);
   if (!item) return;
   const ref = item.ref === undefined ? item.summary : item.ref;

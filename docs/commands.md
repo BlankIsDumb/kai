@@ -188,6 +188,9 @@ echo "Explain how recursion works" | kai ask -
 | `--reasoning` | Show thinking blocks in formatted answers. |
 | `--stream-json` | Emit NDJSON events and finish with a result event. |
 
+Streamed text is released at word boundaries for redaction, so `text` event deltas can differ from the site's chunk boundaries.
+The final result's `text` is unchanged.
+
 #### Attachments
 
 `ask -f` and chat's `/attach` upload files into the chat's workspace. Attached text is available to the model in the
@@ -211,6 +214,8 @@ Print a chat's history. Use `--history <n>` for 1–500 recent messages (default
 Use `--full` to show full text, `--reasoning` to include available reasoning, and `--raw` to turn off terminal formatting.
 When the site has summarized earlier messages of a long chat, the summary appears as one line, and `--json` includes its text.
 An attached file appears as `· attached <name>`, and `--json` lists it under `attachments`.
+In `--json`, each message has `error` set to `null` or, for a saved assistant site error, an object with
+`code` and `message` fields (each a string or `null`).
 
 ```sh
 kai show 2

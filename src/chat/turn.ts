@@ -20,6 +20,7 @@ import { addImageHint, answerContext, historyHasImage, preSendContext, unknownCo
 import { spend, type PotSizes } from '../util/estimate.js';
 import { appendHistory, exactUsage, historyTurn, readHistory, round, type Usage } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
+import { hasSavedCharge, readUsageSnapshot } from '../util/usage-reread.js';
 import { savedLine, saveWorkspace, titleForPull, writtenFiles, writtenLine } from '../util/workspace.js';
 import { resolveMessageAttachments } from './attachments.js';
 import type { ChatInput } from './input.js';
@@ -110,10 +111,14 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   const { auth, data, threads, storage, render, input } = deps;
   inputGuard(text, deps.maxInput, false);
   const turn = new AbortController();
+  const accounting = new AbortController();
   const lockLost = new AbortController();
   const signal = AbortSignal.any([deps.signal, turn.signal, lockLost.signal]);
   let sendComplete = false;
-  const interrupt = () => { if (!sendComplete) turn.abort(); };
+  const interrupt = () => {
+    if (sendComplete) accounting.abort();
+    else turn.abort();
+  };
   const stream = new ChatStream(render.event, render.redact);
   const originalThread = state.threadId;
   let release: (() => Promise<void>) | undefined;
@@ -213,7 +218,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     sent = { before: quota, checked, startedAt: Date.now(), timerStart: performance.now() };
     attached = files.length > 0;
     attachedImage = files.some(file => file.mimeType.startsWith('image/'));
-    render.beginAnswer(state.model, state.reasoning);
+    render.beginAnswer(state.model, state.reasoning, () => auth.http.redactionNeedsLines());
     const sending = sendChat(auth.http, stream, {
       model: state.model, effort: state.effort, prompt: text, thread: originalThread ?? undefined,
       web: state.web, signal, files,
@@ -226,7 +231,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   } finally {
     sendComplete = true;
     if (sent) durationSec = round((performance.now() - sent.timerStart) / 1000);
-    if (sent && render.rendered) {
+    if (sent) {
       // Display errors still take the normal accounting path and release the request lock.
       try { render.endAnswer(); } catch (error) { caught ??= { error }; }
     }
@@ -265,6 +270,12 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   if (threadId && !deps.signal.aborted) {
     try {
       messages = await threads.getMessages(threadId);
+      if (!stopped) {
+        // The first read still settles on its own. Ctrl-C only cuts short the extra accounting reads.
+        const readSignal = AbortSignal.any([deps.signal, accounting.signal]);
+        ({ messages } = await readUsageSnapshot(signal => threads.getMessages(threadId, signal),
+          snapshot => hasSavedCharge(snapshot, ids), readSignal, messages));
+      }
       usage = exactUsage(messages, ids, startedAt, { fallback: false });
     } catch (error) {
       if (!failed && !deps.signal.aborted) render.warn('Could not read the exact cost: ' + failure(error).message);

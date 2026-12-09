@@ -36,6 +36,7 @@ export const tuning = {
   // Dec 2026 policy points. Tune by comparing warning frequency with actual spend and input sizes.
   chatWeeklyConfirmPct: 5, chatConfirmDayPct: 5, dailyLowPct: 10, weeklyLowPct: 20, weeklyCap: 20,
   bigReviewTokens: 150_000,
+  usageRereads: 4, usageRereadMs: 2000,
   check: {
     allowanceMaxUsd: 0.70, // Full daily share; change only with the check spending policy.
     allowanceMinUsd: 0.40, // Floor for days with little daily quota left.
@@ -89,6 +90,8 @@ export function validateTuning(table: Tuning) {
   if (table.check.allowanceMinUsd > table.check.allowanceMaxUsd) throw new Error('Invalid tuning value: check.allowanceMinUsd');
   check(['requestShare'], 0, 1, false);
   check(['maxRounds'], 0, 20);
+  fields(['usageRereads'], 0, 20, false, true);
+  fields(['usageRereadMs'], 0, 60_000, false, true);
   check(['maxRequestsPerRound', 'searchPerFile', 'searchMaxLines', 'listMaxLines', 'quoteMinChars'], 1, 100_000);
   check(['searchLineChars'], 10, 100_000);
   check(['requestFileBytes', 'searchFileBytes', 'searchScanBytes'], 1, 2 ** 40);

@@ -27,6 +27,53 @@ function expectAtEverySplit(source: string, expected: string[], settings = optio
 }
 
 test.each([
+  ['fence from push', fence + '\nfake-token\n' + fence, '  fake-token'],
+  ['fence from textEnd', fence + '\nfake-token', '  fake-token'],
+  ['table padding and border', '| Name | Notes |\n|---|---|\n| fake-token | value |', 'fake-token │'],
+  ['list quote bar', '- parent\n  - first\n    > quoted', '    │ quoted'],
+])('redacts a secret assembled by %s', (_name, source, secret) => {
+  const http = new Http(new SessionStore('unused'), new AbortController().signal);
+  http.hide(secret);
+  const settings = { ...options, redact: http.redact.bind(http) };
+  const parser = new MarkdownParser({ ...settings, width: () => settings.width });
+  const rows = [...parser.push(source), ...parser.textEnd(), ...parser.end()];
+  expect(rows.map(row => row.map(piece => piece.text).join('')).join('\n')).toContain('[redacted]');
+});
+
+test('a secret-free document keeps its painted output at every split with a redactor', () => {
+  const source = '# Fixture\n\n- parent\n  > quote\n\n| A | B |\n|---|---|\n| x | y |\n\n' +
+    fence + '\nvisible code\n' + fence;
+  const http = new Http(new SessionStore('unused'), new AbortController().signal);
+  http.hide('fake-token');
+  const settings = { ...options, style: basicTestStyle() };
+  // Painted output from 2affab2, including the ANSI sequences and layout spaces.
+  const expected = [
+    '\x1b[1mFixture\x1b[22m',
+    '',
+    '• parent',
+    '  \x1b[2m│ \x1b[22mquote',
+    '',
+    '┌───┬───┐',
+    '│ \x1b[1mA\x1b[22m │ \x1b[1mB\x1b[22m │',
+    '├───┼───┤',
+    '│ x │ y │',
+    '└───┴───┘',
+    '',
+    '\x1b[33m  visible code\x1b[39m',
+  ];
+  expect(renderMarkdown(source, settings)).toEqual(expected);
+  expectAtEverySplit(source, expected, { ...settings, redact: http.redact.bind(http) });
+});
+
+test('redacts a completed hint emitted only when the Markdown parser ends', () => {
+  const http = new Http(new SessionStore('unused'), new AbortController().signal);
+  http.hide('· the model');
+  const parser = new MarkdownParser({ ...options, width: () => options.width, redact: http.redact.bind(http) });
+  parser.push('<think>hidden');
+  expect(parser.end().flat().map(piece => piece.text).join('')).toContain('[redacted]');
+});
+
+test.each([
   ['luna-markdown', [
     'Setext heading', '══════════════', 'Another setext heading', '──────────────────────',
     'ATX heading with closing hashes', 'Heading with inline code',

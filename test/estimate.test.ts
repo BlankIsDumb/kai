@@ -27,6 +27,12 @@ test('validates the built-in tuning and names invalid keys', () => {
   ] as const) expect(() => validateTuning({ ...table, ...change })).toThrow(key);
 });
 
+test.each([['usageRereads', -1], ['usageRereads', 1.5], ['usageRereadMs', -1], ['usageRereadMs', Infinity]] as const)(
+  'rejects invalid accounting tuning %s=%s', (key, value) => {
+    expect(() => validateTuning({ ...tuning, [key]: value })).toThrow(key);
+  },
+);
+
 test('prices 100k fresh tokens at USD per million and uses a fallback for a zero site rate', () => {
   expect(quote().usd.likely).toBeCloseTo(0.2);
   expect(quote().basis).toBe('seed');

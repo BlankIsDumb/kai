@@ -1,7 +1,7 @@
 import type { Message, MessagePart, Thread } from '../api/threads.js';
 import { readObject } from '../errors.js';
 import { formatUsd } from '../util/history.js';
-import { cleanLine, MarkdownParser, safeMetadata, sourceLines, stripControls, unquote } from './markdown.js';
+import { cleanLine, MarkdownParser, redactRow, safeMetadata, sourceLines, stripControls, unquote } from './markdown.js';
 import { answerHeader, ellipsize, paint, plainStyle, rowText, segments, span, wrap,
   type LongWords, type Row, type Style as TerminalStyle } from './width.js';
 
@@ -96,6 +96,32 @@ function attachmentLine(part: MessagePart, redact: RenderOptions['redact'], rend
   return line.trimEnd() === clean(prefix).trimEnd() ? clean(prefix + ' file') : line;
 }
 
+function savedError(message: Message) {
+  if (message.role !== 'assistant') return null;
+  for (let i = message.parts.length - 1; i >= 0; i--) {
+    const part = message.parts[i]!;
+    if (part.type !== 'error') continue;
+    const error = readObject(part.error);
+    return { code: typeof error?.code === 'string' ? error.code : null,
+      message: typeof error?.message === 'string' ? error.message : null };
+  }
+  return null;
+}
+
+function answerNote(message: Message, redact: RenderOptions['redact']) {
+  if (message.role !== 'assistant') return;
+  const error = savedError(message);
+  if (error) {
+    const text = error.message?.trim() ? safeMetadata(error.message, redact).trim() : '';
+    const note = text ? '(stopped by a site error: ' + text + ')' : '(stopped by a site error)';
+    return redact?.(note) ?? note;
+  }
+  if (message.metadata?.incomplete === true) return '(cut off at the output limit)';
+  if (!message.parts.length && (message.metadata == null || !Object.keys(message.metadata).length)) {
+    return '(no answer was saved)';
+  }
+}
+
 export function renderMessages(messages: Message[], options: RenderOptions = {}): string[] {
   const now = options.now ?? new Date();
   const { bold, dim } = options.style ?? plain;
@@ -129,7 +155,8 @@ export function renderMessages(messages: Message[], options: RenderOptions = {})
         if (reasoning.trim()) lines.push(dim('  ' + reasoning.replaceAll('\n', '\n  ')));
       }
     }
-    if (!user && message.metadata?.incomplete === true) lines.push(dim('(cut off at the output limit)'));
+    const note = answerNote(message, options.redact);
+    if (note) lines.push(dim(note));
   }
   return lines;
 }
@@ -187,7 +214,9 @@ function renderTerminalHistory(thread: Thread, total: number, shown: number, mes
   const title = unquote(safeMetadata(thread.title, redact));
   const id = safeMetadata(thread.id, redact);
   const lines: string[] = [];
-  const append = (rows: Row[]) => { for (const row of rows) lines.push(paint(row, style)); };
+  const append = (rows: Row[]) => {
+    for (const row of rows) lines.push(paint(redact ? redactRow(row, redact) : row, style));
+  };
   append(wrap([span(title + ' · ' + id + ' · ' + total + ' ' + messageCount(total) +
     ' · updated ' + relativeTime(thread.updatedAt, now), 'bold')], width, longWords));
   if (total > shown) append(wrap([span('… ' + (total - shown) + ' earlier ' + messageCount(total - shown) +
@@ -204,7 +233,7 @@ function renderTerminalHistory(thread: Thread, total: number, shown: number, mes
     const rows: Row[] = [];
     const add = (more: Row[]) => { for (const row of more) rows.push(row); };
     if (user) {
-      lines.push(style.user('▌') + style.dim(' ' + ellipsize('you · ' + time, width - 2)));
+      append([[span('▌', 'user'), span(' ' + ellipsize('you · ' + time, width - 2), 'dim')]]);
       for (const part of message.parts) {
         if (part.type === 'file') {
           for (const row of wrap([span(attachmentLine(part, redact, true), 'dim')], width - 2, longWords)) {
@@ -222,8 +251,8 @@ function renderTerminalHistory(thread: Thread, total: number, shown: number, mes
     } else {
       const amount = usd(message);
       const tokens = message.metadata?.totalTokens;
-      lines.push(style.dim(answerHeader(width, safeMetadata(model(message) ?? 'assistant', redact), time,
-        amount === null ? undefined : formatUsd(amount), tokens == null ? undefined : tokens + ' tok')));
+      append([[span(answerHeader(width, safeMetadata(model(message) ?? 'assistant', redact), time,
+        amount === null ? undefined : formatUsd(amount), tokens == null ? undefined : tokens + ' tok'), 'dim')]]);
       const parser = new MarkdownParser({ width: () => width, reasoning: !!reasoning, hint, redact, longWords });
       for (const part of message.parts) {
         if (part.type === 'text' && typeof part.text === 'string' && part.text) {
@@ -242,9 +271,8 @@ function renderTerminalHistory(thread: Thread, total: number, shown: number, mes
       add(parser.end());
     }
     append(preview(rows, full, width, longWords));
-    if (!user && message.metadata?.incomplete === true) {
-      append(wrap([span('(cut off at the output limit)', 'dim')], width, longWords));
-    }
+    const note = answerNote(message, redact);
+    if (note) append(wrap([span(note, 'dim')], width, longWords));
   });
   return lines;
 }
@@ -276,7 +304,7 @@ export function historyJson(thread: Thread, messages: Message[], limit?: number,
           prompt: metadata?.promptTokens ?? null, completion: metadata?.completionTokens ?? null,
           reasoning: metadata?.reasoningTokens ?? null, total: metadata?.totalTokens ?? null,
         },
-        incomplete: metadata?.incomplete === true, text: partText(message.parts, 'text'),
+        incomplete: metadata?.incomplete === true, error: savedError(message), text: partText(message.parts, 'text'),
         attachments: system ? [] : message.parts.filter(part => part.type === 'file').map(part => ({
           filename: typeof part.filename === 'string' ? part.filename : null,
           mimeType: typeof part.mimeType === 'string' ? part.mimeType

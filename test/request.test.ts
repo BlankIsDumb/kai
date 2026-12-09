@@ -942,7 +942,9 @@ test('only human streamed answers strip terminal controls', async () => {
   const json = await capture(() => run({ ...shared, lock: false }));
   expect(json.events[0]).toMatchObject({ text: delta + '\x1b' });
   const ndjson = await capture(() => run({ ...shared, json: false, streamJson: true, lock: false }));
-  expect(ndjson.events.filter(event => event.type === 'text').map(event => event.delta)).toEqual([delta, '\x1b']);
+  expect(ndjson.events.filter(event => event.type === 'text').map(event => event.delta)).toEqual([
+    delta.slice(0, -4), 'last\x1b',
+  ]);
 });
 
 test.each(['stop', 'length', 'error'])('formatted ask completes a pending line on %s before reporting status', async reason => {
@@ -1168,17 +1170,163 @@ const roundSaved = saved('assistant', roundId, 5500, { modelId: 'sol-model', usd
 const summary = (time: number, metadata: Message['metadata'] = { compactionSourceMessageIds: [initialUser.messageId] }) =>
   saved('system', 'summary', time, metadata);
 
-function messageReads(api: Awaited<ReturnType<typeof reviewFixture>>, read: (turn: number) => Response = turn =>
+function messageReads(api: Awaited<ReturnType<typeof setup>>, read: (turn: number, read: number) => Response | Promise<Response> = turn =>
   savedMessages(turn === 1 ? [initialUser, firstSaved] : [initialUser, firstSaved, roundSaved])) {
   const transport = api.fetcher.getMockImplementation()!;
   const reads: number[] = [];
   api.fetcher.mockImplementation(async (input, init) => {
     if (new URL(String(input)).pathname !== '/_serverFn/' + messagesId) return transport(input, init);
     reads.push(api.chats.length);
-    return read(api.chats.length);
+    return read(api.chats.length, reads.length);
   });
   return reads;
 }
+
+test.each(['normal', 'late', 'zero', 'site error', 'unrelated', 'no metadata', 'no charge', 'failed reread'] as const)(
+  'ask accounts for its own saved answer (%s)', async variant => {
+    const failed = variant === 'site error' || variant === 'unrelated';
+    const api = await setup(reviewAnswer({}, { error: failed ? 'Fixture stream broke' : undefined }));
+    const unpriced = { ...firstSaved, metadata: variant === 'no charge' ? { promptTokens: 55 } : undefined };
+    const reads = messageReads(api, (_turn, n) => {
+      if (variant === 'unrelated') return savedMessages([saved('assistant', 'fake-other-answer', Date.now() + 100, { usdMicros: 800 })]);
+      if (variant === 'failed reread' && n === 2) return new Response(null, { status: 500 });
+      if (variant === 'zero') return savedMessages([{ ...firstSaved, metadata: { usdMicros: 0 } }]);
+      return savedMessages([variant === 'normal' || ((variant === 'late' || variant === 'site error') && n === 2)
+        ? firstSaved : unpriced]);
+    });
+    const run = await capture(() => runRequest(shared, ask, ['fixture question'], signal()));
+    const count = variant === 'normal' || variant === 'zero' ? 1 :
+      variant === 'unrelated' || variant === 'no metadata' || variant === 'no charge' ? 5 : 2;
+    expect(reads).toEqual(Array(count).fill(1));
+    expect(run.exit).toBe(failed ? 1 : 0);
+    const result = run.events[0];
+    expect(result.error).toEqual(failed ? { code: 'API_ERROR', message: 'The site reported an error: Fixture stream broke' } : null);
+    expect(result.cost).toMatchObject({ dailyPct: expect.any(Number) });
+    const known = ['normal', 'late', 'site error', 'zero'].includes(variant);
+    const micros = variant === 'zero' ? 0 : 100;
+    if (known) expect(result.usage).toMatchObject({ usd: micros / 1e6 });
+    else if (variant === 'no charge') expect(result.usage).toMatchObject({ usd: null, promptTokens: 55 });
+    else expect(result.usage).toBeNull();
+    expect(result.warnings).not.toEqual(expect.arrayContaining([expect.stringContaining('Could not read the exact cost')]));
+    expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({
+      turns: [{ messageId: variant === 'unrelated' ? null : firstId, usdMicros: known ? micros : null }],
+      usage: result.usage, cost: result.cost,
+    });
+  },
+);
+
+test('ask --thread refusal makes no post-send read and does not settle quota', async () => {
+  const api = await setup([new Response(null, { status: 403 })]);
+  const reads = messageReads(api);
+  const run = await capture(() => runRequest(shared, { ...ask, thread: fixtureThread }, ['fixture question'], signal()));
+  expect(run.exit).not.toBe(0);
+  expect(api.chats).toHaveLength(1);
+  expect(reads).toEqual([0]); // The existing preflight context read is still required.
+  expect(run.events[0]).toMatchObject({ usage: null, cost: null, quota: { after: null } });
+});
+
+test('an accepted ask error without a chat ID settles quota without a transcript read', async () => {
+  const api = await setup(reviewAnswer({}, { thread: null, error: 'Fixture stream broke' }));
+  const reads = messageReads(api);
+  const run = await capture(() => runRequest(shared, ask, ['fixture question'], signal()));
+  expect(run.exit).toBe(1);
+  expect(reads).toEqual([]);
+  expect(run.events[0]).toMatchObject({ threadId: null, usage: null, cost: { dailyPct: expect.any(Number) },
+    error: { code: 'API_ERROR', message: 'The site reported an error: Fixture stream broke' } });
+});
+
+test.each([1, 2])('ask keeps the accepted send NETWORK error when charge read %i loses the lock', async loseOnRead => {
+  const api = await setup(reviewAnswer({}, { disconnect: true }));
+  const endpoints = JSON.parse(await readFile(api.storage.endpoints, 'utf8'));
+  endpoints.fns.settings = 'f'.repeat(64);
+  await writeFile(api.storage.endpoints, JSON.stringify(endpoints));
+  const lose = loseRequestLock();
+  const reads = messageReads(api, (_turn, n) => {
+    if (n < loseOnRead) return savedMessages([{ ...firstSaved, metadata: undefined }]);
+    lose();
+    return new Promise<Response>(() => {});
+  });
+  const run = await capture(() => runRequest(shared, ask, ['fixture question'], signal()));
+  expect(reads).toEqual(Array(loseOnRead).fill(1));
+  expect(run.exit).toBe(8);
+  expect(run.events[0]).toMatchObject({ error: { code: 'NETWORK' }, cost: null });
+  expect(run.events[0].warnings).toEqual([expect.stringContaining('the lock was lost')]);
+  expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({ errorCode: 'NETWORK' });
+});
+
+test('aborting during the charge timer keeps the initial ask snapshot without another read', async () => {
+  const api = await setup(reviewAnswer());
+  const controller = new AbortController();
+  const reads = messageReads(api, () => savedMessages([{ ...firstSaved, metadata: { promptTokens: 55 } }]));
+  vi.mocked(delay).mockImplementationOnce((ms, _value, options) => {
+    expect(ms).toBe(2000);
+    expect(options?.signal?.aborted).toBe(false);
+    controller.abort();
+    return new Promise(() => {});
+  });
+  const run = await capture(() => runRequest(shared, ask, ['fixture question'], controller.signal));
+  expect(run.exit).toBe(130);
+  expect(reads).toEqual([1]);
+  expect(run.events[0]).toMatchObject({ usage: { usd: null, promptTokens: 55 }, error: { code: 'INTERRUPTED' } });
+  expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({
+    turns: [{ messageId: firstId, promptTokens: 55 }],
+  });
+});
+
+test('review reads late charges for both sends and ignores an earlier owned stream ID', async () => {
+  const api = await reviewFixture([reviewAnswer({ needFiles: ['context.txt'] }), reviewAnswer({}, { id: firstId })]);
+  await trackReviewFiles(api.repo, { 'context.txt': 'fixture context' });
+  const reads = messageReads(api, (turn, n) => {
+    if (turn === 1) return savedMessages([initialUser, n === 1 ? { ...firstSaved, metadata: undefined } : firstSaved]);
+    const answer = { ...roundSaved, messageId: api.chats[1]!.proposedNewAssistantId };
+    return savedMessages([initialUser, firstSaved, roundUser, n === 3 ? { ...answer, metadata: undefined } : answer]);
+  });
+  const run = await api.run();
+  expect(reads).toEqual([1, 1, 2, 2]);
+  expect(run.events[0]).toMatchObject({ usage: { usd: 0.00015 } });
+  expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({
+    turns: [{ messageId: firstId, usdMicros: 100 }, { messageId: api.chats[1]!.proposedNewAssistantId, usdMicros: 50 }],
+  });
+});
+
+test('review keeps rereading when an unmatched earlier send can claim the reported ID', async () => {
+  const api = await reviewFixture([reviewAnswer({ needFiles: ['context.txt'] }), reviewAnswer({}, { id: firstId })]);
+  await trackReviewFiles(api.repo, { 'context.txt': 'fixture context' });
+  let fileReads = 0;
+  const reads = messageReads(api, turn => {
+    if (turn === 1) return savedMessages([initialUser]);
+    const answer = { ...roundSaved, messageId: api.chats[1]!.proposedNewAssistantId };
+    const secondSaved = ++fileReads === 1 ? { ...answer, metadata: { modelId: 'sol-model' } } : answer;
+    return savedMessages([initialUser, firstSaved, roundUser, secondSaved]);
+  });
+  const run = await api.run();
+  expect(reads).toEqual([1, 1, 1, 1, 1, 2, 2]);
+  expect(run.events[0]).toMatchObject({ review: { fileRound: 'updated' }, usage: { usdMicros: 150 } });
+  expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({
+    turns: [{ messageId: firstId, usdMicros: 100 }, { messageId: api.chats[1]!.proposedNewAssistantId, usdMicros: 50 }],
+  });
+});
+
+test('review file-round lock loss rejects the read for verification but retains its snapshot for usage', async () => {
+  const api = await reviewFixture([reviewAnswer({ needFiles: ['context.txt'] }), reviewAnswer({}, { id: roundId })]);
+  await trackReviewFiles(api.repo, { 'context.txt': 'fixture context' });
+  const lose = loseRequestLock();
+  const reads = messageReads(api, (turn, n) => {
+    if (turn === 1) return savedMessages([initialUser, firstSaved]);
+    if (n === 3) {
+      lose();
+      return new Promise<Response>(() => {});
+    }
+    return savedMessages([initialUser, firstSaved, roundUser, { ...roundSaved, metadata: { modelId: 'sol-model' } }]);
+  });
+  const run = await api.run();
+  expect(reads).toEqual([1, 2, 2]);
+  expect(run.events[0]).toMatchObject({ review: { fileRound: 'kept-first' } });
+  expect(run.events[0].warnings).toEqual(expect.arrayContaining([expect.stringContaining("the messages couldn't be read")]));
+  expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({
+    turns: [{ usdMicros: 100 }, { messageId: roundId, matched: true, usdMicros: null }],
+  });
+});
 
 function loseRequestLock() {
   const lock = lockfile.lock;
@@ -1485,20 +1633,20 @@ test.each([
 
 const roundCases: { name: string; reply?: () => string | Response; message?: Message; system?: Message; firstHasNoUser?: boolean;
   dropsOriginalMessages?: boolean;
-  readFailed?: boolean; exit: number; code: string; reason: string }[] = [
+  readFailed?: boolean; rereads?: boolean; exit: number; code: string; reason: string }[] = [
   { name: 'cut off', reply: () => reviewAnswer({}, { id: roundId, finish: 'length' }), exit: 6, code: 'TRUNCATED', reason: 'cut off' },
   { name: 'invalid', reply: () => reviewAnswer({}, { id: roundId, raw: 'partial fixture-session' }), exit: 1, code: 'API_ERROR', reason: 'no valid review JSON' },
   { name: 'another request', reply: () => requestAnswer(['more.txt'], { id: roundId }), exit: 1, code: 'API_ERROR', reason: 'no valid review JSON' },
   { name: 'HTTP quota error', reply: () => Response.json({ code: 'rate_limit:chat', message: 'Out of quota' }, { status: 429 }),
-    exit: 4, code: 'QUOTA', reason: 'The site rejected the message (HTTP 429): Out of quota' },
+    rereads: true, exit: 4, code: 'QUOTA', reason: 'The site rejected the message (HTTP 429): Out of quota' },
   { name: 'early stream error', reply: () => sse({ type: 'error', errorText: 'Synthetic file round failure' }),
-    exit: 1, code: 'API_ERROR', reason: 'The site failed before the model started answering (it said: "Synthetic file round failure").' },
+    rereads: true, exit: 1, code: 'API_ERROR', reason: 'The site failed before the model started answering (it said: "Synthetic file round failure").' },
   { name: 'disconnect with partial text', reply: () => reviewAnswer({}, { id: roundId, raw: 'partial fixture-session', disconnect: true }),
     exit: 8, code: 'NETWORK', reason: 'The connection closed before the stream finished.' },
   { name: 'different model', message: { ...roundSaved, metadata: { modelId: 'other-model' } },
-    exit: 5, code: 'MODEL_SWAP', reason: 'the model changed' },
+    rereads: true, exit: 5, code: 'MODEL_SWAP', reason: 'the model changed' },
   { name: 'unknown model', message: { ...roundSaved, metadata: {} },
-    exit: 7, code: 'SITE_CHANGED', reason: "the model couldn't be verified" },
+    rereads: true, exit: 7, code: 'SITE_CHANGED', reason: "the model couldn't be verified" },
   { name: 'read failed', readFailed: true, exit: 7, code: 'SITE_CHANGED', reason: "the messages couldn't be read" },
   { name: 'compacted before answer', system: summary(5000), exit: 7, code: 'SITE_CHANGED', reason: 'the chat was summarized' },
   { name: 'summary names the missing original prompt', system: summary(5000), dropsOriginalMessages: true,
@@ -1510,7 +1658,7 @@ const roundCases: { name: string; reply?: () => string | Response; message?: Mes
   { name: 'unknown compaction order', system: summary(5000), firstHasNoUser: true, dropsOriginalMessages: true,
     exit: 7, code: 'SITE_CHANGED', reason: "the summary's order couldn't be verified" },
   { name: 'unmatched answer', message: { ...roundSaved, messageId: 'other-id' },
-    exit: 7, code: 'SITE_CHANGED', reason: "the answer couldn't be matched" },
+    rereads: true, exit: 7, code: 'SITE_CHANGED', reason: "the answer couldn't be matched" },
   { name: 'different chat', reply: () => reviewAnswer({}, { id: roundId, thread: 'different_review_thread' }),
     exit: 7, code: 'SITE_CHANGED', reason: 'the site reported a different chat ID' },
 ];
@@ -1531,7 +1679,7 @@ test.each(roundCases.flatMap(item => [
       roundUser, item.message ?? roundSaved]);
   });
   const result = await api.run();
-  expect(reads).toEqual([1, 2]);
+  expect(reads).toEqual(item.rereads ? [1, 2, 2, 2, 2, 2] : [1, 2]);
   expect(api.chats).toHaveLength(2);
   expect(result.exit).toBe(firstIsRequest ? item.exit : 0);
   const body = result.events[0];
@@ -1586,7 +1734,7 @@ test.each([
   const reads = messageReads(api, turn => savedMessages([initialUser, ...(turn === 1 ? firstRead : secondRead).map(name => answers[name])]));
   const result = await api.run();
   expect(result.exit).toBe(0);
-  expect(reads).toEqual([1, 2]);
+  expect(reads).toEqual(followUpCost === null ? [1, 1, 1, 1, 1, 2, 2, 2, 2, 2] : [1, 1, 1, 1, 1, 2]);
   expect(result.events[0].usage.usdMicros).toBe(firstCost != null && followUpCost != null ? firstCost + followUpCost : null);
   expect(JSON.parse(await readFile(api.storage.history, 'utf8'))).toMatchObject({
     sends: 2, turns: [

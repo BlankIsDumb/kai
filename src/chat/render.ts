@@ -1,6 +1,7 @@
 import type { ChatEvent } from '../api/sse.js';
 import { readObject } from '../errors.js';
 import { safeMetadata } from '../render/markdown.js';
+import { RawTextBuffer } from '../render/raw-text.js';
 import { StreamRenderer } from '../render/stream.js';
 import { hasColor, themeStyle, type Theme } from '../render/theme.js';
 import { answerHeader, ellipsize, plainStyle, usableWidth, type LongWords } from '../render/width.js';
@@ -19,6 +20,7 @@ export class ChatRenderer {
   private needsNewline = false;
   private answer?: { stream: StreamRenderer; model: string };
   private answerOutput = false;
+  private rawText?: RawTextBuffer;
 
   constructor(readonly io: ChatIO, readonly redact: (text: string) => string, readonly quiet = false,
     readonly rendered = false, theme: Theme = 'default', raw = false, readonly longWords: LongWords = 'keep') {
@@ -40,8 +42,11 @@ export class ChatRenderer {
     return this.terminalStyle.dim(ellipsize(this.metadata(text), this.width()));
   }
 
-  beginAnswer(model: string, reasoning: boolean) {
-    if (!this.rendered) return;
+  beginAnswer(model: string, reasoning: boolean, needsLines?: () => boolean) {
+    if (!this.rendered) {
+      this.rawText = new RawTextBuffer(needsLines);
+      return;
+    }
     this.answerOutput = false;
     this.answer = { model, stream: new StreamRenderer({
       width: this.width, style: this.terminalStyle, reasoning, hint: '/reasoning on', redact: this.redact,
@@ -51,6 +56,8 @@ export class ChatRenderer {
   }
 
   endAnswer() {
+    this.flushRawText();
+    this.rawText = undefined;
     if (!this.answer) return;
     try {
       this.rows(this.answer.stream.end());
@@ -113,6 +120,7 @@ export class ChatRenderer {
   }
 
   private endOutput() {
+    this.flushRawText();
     this.stopSpinner();
     if (this.needsNewline) this.io.stdout.write('\n');
     this.needsNewline = false;
@@ -142,6 +150,20 @@ export class ChatRenderer {
     if (!this.quiet) this.diagnostic('kai: ' + text, 'warning');
   };
 
+  private flushRawText() {
+    if (this.rawText) this.writeRawText(this.rawText.flush());
+  }
+
+  private writeRawText(text: string) {
+    if (!text) return;
+    const stripped = this.redact(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+    const delta = this.redact(stripped);
+    if (!delta) return;
+    this.stopSpinner();
+    this.io.stdout.write(delta);
+    this.needsNewline = !delta.endsWith('\n');
+  }
+
   event = (event: ChatEvent) => {
     if (this.answer) {
       if (event.type === 'model') this.answer.model = event.modelUsed;
@@ -153,12 +175,10 @@ export class ChatRenderer {
       }
     }
     if (event.type === 'text') {
-      const stripped = this.redact(event.delta).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
-      const delta = this.redact(stripped);
-      if (!delta) return;
-      this.stopSpinner();
-      this.io.stdout.write(delta);
-      this.needsNewline = !delta.endsWith('\n');
+      this.rawText ??= new RawTextBuffer();
+      this.writeRawText(this.rawText.push(event.delta));
+    } else if (event.type === 'text-end') {
+      this.flushRawText();
     } else if (event.type === 'tool') {
       const path = readObject(event.input)?.path ?? readObject(event.output)?.path;
       this.note('· ' + event.name + (typeof path === 'string' ? ' ' + path : ''));

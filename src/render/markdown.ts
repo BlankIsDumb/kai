@@ -537,7 +537,7 @@ export function inline(text: string, redact: Redact = identity): Row {
     index ? [span('\n'), ...redactRow(part, redact)] : redactRow(part, redact));
 }
 
-function redactRow(row: Row, redact: Redact = identity): Row {
+export function redactRow(row: Row, redact: Redact = identity): Row {
   const visible = rowText(row);
   const safe = redact(visible);
   return safe === visible ? row : [span(safe)];
@@ -669,6 +669,13 @@ export class MarkdownParser {
     const rows = this.rows;
     this.rows = [];
     return rows;
+  }
+
+  private finishedRows() {
+    const rows = this.takeRows();
+    const { redact } = this.options;
+    // The outer parser sees the row after the last list indent or quote bar is in place.
+    return redact && !this.depth ? rows.map(row => redactRow(row, redact)) : rows;
   }
 
   private emit(row: Row) {
@@ -821,7 +828,7 @@ export class MarkdownParser {
       breaks.lastIndex = start;
     }
     this.append(delta.slice(start));
-    return this.takeRows();
+    return this.finishedRows();
   }
 
   boundary(): Row[] {
@@ -835,7 +842,7 @@ export class MarkdownParser {
     if (this.quote) this.quoteRows(this.quote.child.textEnd());
     this.releaseHold();
     this.flushTable();
-    return this.takeRows();
+    return this.finishedRows();
   }
 
   end() {
@@ -849,7 +856,7 @@ export class MarkdownParser {
         : "· the model's thinking wasn't closed; it stays hidden (" + this.options.hint + ' shows it)';
       for (const row of wrap([span(note, 'dim')], this.options.width(), this.options.longWords)) this.emit(row);
     }
-    return rows.concat(this.takeRows());
+    return rows.concat(this.finishedRows());
   }
 
   private line(text: string, chars: number, sourceBreak: boolean) {

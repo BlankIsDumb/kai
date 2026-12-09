@@ -426,6 +426,80 @@ test('history fixture renders tools, exact cost and only the requested messages'
   expect(JSON.stringify(historyJson(thread, messages))).not.toMatch(/turnContext|turn_context|rawUsage|output":/);
 });
 
+test('show distinguishes saved site errors, empty answers and output limits in all views', async () => {
+  const { fileChat, fetcher } = await fakeSite();
+  const secret = 'fake-show-token';
+  vi.stubEnv('KAI_PASSWORD', secret);
+  vi.stubEnv('NO_COLOR', '1');
+  const http = new Http(new SessionStore('unused'), signal());
+  const redact = http.redact.bind(http);
+  const error = (detail: unknown) => ({ type: 'error', error: detail });
+  const cases = [
+    { parts: [error({ code: 'fixture-error', message: 'Stream broke' })], metadata: { incomplete: true },
+      note: '(stopped by a site error: Stream broke)', error: { code: 'fixture-error', message: 'Stream broke' } },
+    { parts: [error({ message: 'Ignore me' }), error({ code: 12, message: '  ' })],
+      note: '(stopped by a site error)', error: { code: null, message: '  ' } },
+    { parts: [error({ message: 'Connection dropped' })], metadata: { incomplete: false },
+      note: '(stopped by a site error: Connection dropped)', error: { code: null, message: 'Connection dropped' } },
+    { parts: [error({ message: 'First line\n' + secret })], note: '(stopped by a site error: First line [redacted])',
+      error: { code: null, message: 'First line\n[redacted]' } },
+    { parts: [], note: '(no answer was saved)', error: null },
+    { parts: [], metadata: {}, note: '(no answer was saved)', error: null },
+    { parts: [], metadata: null, note: '(no answer was saved)', error: null },
+    { parts: [{ type: 'text', text: 'Partial' }], metadata: { incomplete: true },
+      note: '(cut off at the output limit)', error: null },
+  ];
+  const messages: Message[] = cases.map(({ parts, metadata }, index) => ({
+    id: 'fake-record-' + index, messageId: 'fake-message-' + index, role: 'assistant',
+    createdAt: fileChat.updatedAt, updatedAt: fileChat.updatedAt, parts,
+    ...(metadata === undefined ? {} : { metadata }),
+  }));
+  const transport = fetcher.getMockImplementation()!;
+  const otherRoles: Message[] = (['user', 'system'] as const).map(role => ({
+    ...structuredClone(messages[0]!), id: 'fake-' + role, messageId: 'fake-msg-' + role, role,
+  }));
+  fetcher.mockImplementation(async (url, init) => new URL(String(url)).pathname.endsWith(ids.messages)
+    ? response([...messages, ...otherRoles]) : transport(url, init));
+  vi.stubGlobal('fetch', fetcher);
+  const run = await capture(() => showCommand(fileChat.id, { all: true, json: true }, signal()));
+  expect(run.exit).toBe(0);
+  expect(JSON.parse(run.stdout).messages.map((message: { error: unknown; incomplete: boolean }) =>
+    [message.error, message.incomplete])).toEqual([
+    ...cases.map(item => [item.error, item.metadata?.incomplete === true]), [null, true], [null, false],
+  ]);
+  for (const [index, message] of messages.entries()) {
+    const expected = cases[index]!.note;
+    expect(renderMessages([message], { redact }).at(-1)).toBe(expected);
+    expect(renderHistory(fileChat, [message], { redact, terminal: { width: 100, hint: '--reasoning' } }).at(-1)).toBe(expected);
+  }
+});
+
+test.each(['plain', 'terminal'])('show %s redacts a secret completed by the error note', view => {
+  const http = new Http(new SessionStore('unused'), signal());
+  http.hide('fake-token)');
+  const time = Date.UTC(2026, 0, 1);
+  const thread: Thread = { id: 'fake-thread', title: 'Fixture', createdAt: time, updatedAt: time, isLive: false };
+  const message: Message = { id: 'fake-answer', messageId: 'fake-answer', role: 'assistant', createdAt: time,
+    parts: [{ type: 'error', error: { message: 'fake-token' } }] };
+  const terminal = view === 'terminal' ? { width: 100, hint: '--reasoning' } : undefined;
+  expect(renderHistory(thread, [message], { redact: http.redact.bind(http), terminal }).at(-1))
+    .toBe('(stopped by a site error: [redacted]');
+});
+
+test('terminal history redacts secrets completed by the body bar and both headers', async () => {
+  const { fileChat } = await fakeSite();
+  const createdAt = new Date(2026, 0, 2, 10, 30).getTime();
+  const user: Message = { role: 'user', id: 'fake-user', messageId: 'fake-user', createdAt, updatedAt: createdAt,
+    parts: [{ type: 'text', text: 'fake-body' }] };
+  const assistant: Message = { ...user, role: 'assistant', id: 'fake-answer', messageId: 'fake-answer',
+    modelId: 'fake-model', parts: [{ type: 'text', text: 'Visible' }] };
+  const http = new Http(new SessionStore('unused'), signal());
+  for (const secret of ['▌ fake-body', '▌ you · 10:30', 'fake-model · 10:30']) http.hide(secret);
+  const rows = renderHistory(fileChat, [user, assistant], { now: new Date(createdAt),
+    redact: http.redact.bind(http), terminal: { width: 100, hint: '--reasoning' } });
+  expect(rows.slice(1)).toEqual(['[redacted]', '[redacted]', '', expect.stringContaining('[redacted]'), 'Visible']);
+});
+
 test('history truncation, reasoning and incomplete output respect options and preserve JSON text', async () => {
   const [thread] = (await result<{ page: Thread[] }>('thread-list')).page;
   const [, fixtureAssistant] = await result<Message[]>('thread-messages-tools');
@@ -563,7 +637,7 @@ test('show JSON includes system text and summary fields with conversational coun
   };
   const entry = (id: string, role: Message['role'], createdAt: number, text: string) => ({
     id, role, createdAt: new Date(createdAt).toISOString(), text, model: null, usd: null,
-    tokens: { prompt: null, completion: null, reasoning: null, total: null }, incomplete: false, attachments: [], tools: [],
+    tokens: { prompt: null, completion: null, reasoning: null, total: null }, incomplete: false, error: null, attachments: [], tools: [],
   });
   expect(await show(3)).toEqual({ thread: fileChat, total: 4, shown: 3, messages: [
     entry('a1', 'assistant', 2_000, 'Answer one'),

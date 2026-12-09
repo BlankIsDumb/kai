@@ -18,12 +18,14 @@ import { fileLines, kilo, prepareCheck, type CheckInput, type Delivered } from '
 import { firstFinal, firstMessage, firstOffer } from '../util/check-prompt.js';
 import type { Finding } from '../util/check-result.js';
 import { buildFollowUp, checkRequests, decideRequest, itemTokens } from '../util/check-requests.js';
-import { exactCheckTurn, exactCheckUsage, isSummary, matchTranscript, verifyFollowUp, type CheckSend } from '../util/check-transcript.js';
+import { checkAnswerIds, exactCheckTurn, exactCheckUsage, isSummary, matchTranscript, verifyFollowUp,
+  type CheckSend } from '../util/check-transcript.js';
 import { preSendContext } from '../util/conversation.js';
 import { modelOverhead, reviewRatio, sameModel, tuning } from '../util/estimate.js';
 import { inputGuard } from '../util/files.js';
 import { appendHistory, formatCost, formatUsd, readHistory, round } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
+import { hasSavedCharge, readUsageSnapshot, reservedAnswerIds } from '../util/usage-reread.js';
 import { budgetEstimateText, economySwapMessage, enforceBudget, historyEstimate, isTerminal, measure, preflight,
   preflightWarnings, resultEstimate, type AskOptions, type SharedOptions } from './request.js';
 
@@ -227,9 +229,12 @@ export async function runCheck(shared: CheckShared, options: CheckOptions, docum
     const reprice = () => {
       for (const entry of sends) priceEntry(entry, ratio, price, t);
     };
-    const readSaved = async (chat: string) => {
+    const readSaved = async (chat: string, current: CheckSend) => {
       try {
-        const messages = await threads.getMessages(chat, signal);
+        const owned = reservedAnswerIds(sends.slice(0, -1));
+        const ids = checkAnswerIds(current, owned);
+        const { messages } = await readUsageSnapshot(readSignal => threads.getMessages(chat, readSignal),
+          snapshot => hasSavedCharge(snapshot, ids), signal);
         if (store.loadedEpoch !== epoch) return { error: epochError() };
         const matches = matchTranscript(messages, sends);
         for (const match of matches) {
@@ -342,7 +347,7 @@ export async function runCheck(shared: CheckShared, options: CheckOptions, docum
         for (const file of first.files) if (file.repoPath !== undefined) wholeSent.add(file.repoPath);
       }
       if (runSignal.aborted) break;
-      const read = thread === undefined ? undefined : await readSaved(thread);
+      const read = thread === undefined ? undefined : await readSaved(thread, entry);
       if (read?.messages) summarySeen = read.messages.some(isSummary);
       if (runSignal.aborted) break;
       if (stream.finishReason === 'length' || !answer) {

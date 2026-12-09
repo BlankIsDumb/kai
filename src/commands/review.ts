@@ -16,6 +16,7 @@ import { reviewRequestedAttachment } from '../util/attachments.js';
 import { fileBlock, inputGuard, portablePath } from '../util/files.js';
 import { preSendContext } from '../util/conversation.js';
 import { appendHistory, exactUsage, formatCost, historyTurn, readHistory, round, totalUsage, type Turn, type Usage } from '../util/history.js';
+import { hasSavedCharge, readUsageSnapshot, reservedAnswerIds } from '../util/usage-reread.js';
 import { takeLock } from '../util/lock.js';
 import { assembleReview, bigReviewWarning, inlineReview, outside, parseReview, renderReview, reviewParts, reviewSidecar,
   type FileRound, type RequestedFile, type ReviewInput } from '../util/review.js';
@@ -323,7 +324,11 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
 
     const readMessages = async (thread: string) => {
       try {
-        const messages = await threads.getMessages(thread, signal);
+        const owned = reservedAnswerIds(sentMessages.slice(0, -1));
+        const currentIds = ids(sentMessages.at(-1)!).filter(id => id !== null && !owned.has(id));
+        const snapshot = await readUsageSnapshot(readSignal => threads.getMessages(thread, readSignal),
+          messages => hasSavedCharge(messages, currentIds), signal);
+        const { messages } = snapshot;
         const used = new Set<string>();
         for (const [index, sent] of sentMessages.entries()) {
           const candidates = ids(sent).filter(id => id !== null && !used.has(id));
@@ -339,7 +344,7 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
             sent.usage = exactUsage(messages, candidates, sent.startedAt);
           }
         }
-        return messages;
+        return snapshot;
       } catch (error) {
         warn('Could not read the exact cost: ' + requestFailure(error).message);
       }
@@ -357,7 +362,7 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
     else if (first.kind === 'send error') stop = first.error;
     const firstRead = thread ? await readMessages(thread) : undefined;
     // The file round's read may no longer list the original prompt.
-    const user = firstRead?.find(message => message.role === 'user');
+    const user = firstRead?.messages.find(message => message.role === 'user');
     const reviewStart = user ? {
       user: { messageId: user.messageId, createdAt: user.createdAt },
       answerId: first.sent.match?.messageId ?? null,
@@ -393,8 +398,9 @@ export async function runReview(shared: Omit<SharedOptions, 'maxInput'> & { maxI
               request.reason = request.sent ? null : 'send failed';
             }
             // The lookup belongs to the chat we sent to, even if the stream reports a conflicting ID.
-            const messages = sentMessages.length === 2 ? await readMessages(thread) : undefined;
-            const rejected = roundFailure(first, next, messages, reviewStart);
+            const read = sentMessages.length === 2 ? await readMessages(thread) : undefined;
+            // A partial accounting lookup can still update charges, but cannot verify the round.
+            const rejected = roundFailure(first, next, read?.cutShort ? undefined : read?.messages, reviewStart);
             if (next.kind === 'review' || next.kind === 'request') {
               for (const path of next.parsed.needFiles) addRequest(path, 'no more file rounds');
             }

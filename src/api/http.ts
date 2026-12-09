@@ -8,6 +8,9 @@ const { version } = JSON.parse(readFileSync(new URL('../../package.json', import
 const storageHost = /^[a-z0-9-]+\.s3\.kmitl\.ac\.th$/i;
 const httpsUrl = /https:\/\/[^\s<>"'`]+/gi;
 const storageSignature = /[?&](?:X-Amz-Signature|X-Goog-Signature)=/i;
+const escapedStorageSignature = /(?:&(?:amp|#0*38|#x0*26);|%26)(?:X-Amz-Signature|X-Goog-Signature)=/i;
+// A numeric HTML ampersand contains a # that doesn't start a URL fragment.
+const urlFragment = /(?<!&)#|#(?!(?:0*38|x0*26);)/i;
 // A rejected upload may mention a storage key before the client has received it.
 const uploadKey = /attachments\/[^/\s<>"'\u0060]+\/\d+-[a-f0-9-]{36}-[^\s<>"'\u0060]+/gi;
 const userAgent = `kai-cli/${version} (node ${process.version}; ${process.platform})`;
@@ -31,10 +34,23 @@ export class Http {
     if (secret) this.secrets.add(secret);
   }
 
-  redact(message: string) {
-    message = message.replace(httpsUrl, url => storageSignature.test(url) ? '[redacted]' : url);
-    const secrets = [...this.secrets, this.session.jwt?.token,
+  private redactionSecrets() {
+    return [...this.secrets, this.session.jwt?.token,
       ...(this.session.jar.serializeSync()?.cookies ?? []).map(cookie => cookie.value)];
+  }
+
+  redactionNeedsLines() {
+    return this.redactionSecrets().some(secret => secret !== undefined && /[ \t]/.test(secret));
+  }
+
+  redact(message: string) {
+    message = message.replace(httpsUrl, url => {
+      if (storageSignature.test(url)) return '[redacted]';
+      const [beforeFragment = ''] = url.split(urlFragment, 1);
+      const query = beforeFragment.indexOf('?');
+      return query !== -1 && escapedStorageSignature.test(beforeFragment.slice(query + 1)) ? '[redacted]' : url;
+    });
+    const secrets = this.redactionSecrets();
     for (const secret of secrets.sort((a, b) => (b?.length ?? 0) - (a?.length ?? 0))) {
       if (secret) {
         // Raw answer text can include a fenced JSON string that escaped the secret.

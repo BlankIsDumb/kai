@@ -4,6 +4,7 @@ import type { ChatEvent, ToolCall } from './api/sse.js';
 import type { Effort } from './config.js';
 import { readObject, type KaiError, type ErrorCode } from './errors.js';
 import { safeMetadata } from './render/markdown.js';
+import { RawTextBuffer } from './render/raw-text.js';
 import { StreamRenderer } from './render/stream.js';
 import { themeStyle, type Theme } from './render/theme.js';
 import { usableWidth, type LongWords } from './render/width.js';
@@ -55,9 +56,13 @@ export function emptyCheckResult(): CheckResult {
   } };
 }
 
+export function serializeJson(value: unknown, redact?: (text: string) => string, space?: number) {
+  return JSON.stringify(value, redact ? (_key, item: unknown) => typeof item === 'string' ? redact(item) : item
+    : undefined, space)?.replace(/[\x7f-\x9f]/g, char => '\\u00' + char.charCodeAt(0).toString(16));
+}
+
 export function json(value: unknown, redact?: (text: string) => string) {
-  process.stdout.write(JSON.stringify(value, redact ? (_key, item: unknown) => typeof item === 'string' ? redact(item) : item
-    : undefined) + '\n');
+  process.stdout.write(serializeJson(value, redact) + '\n');
 }
 
 export function diagnostic(line: string, style = (text: string) => text) {
@@ -69,11 +74,12 @@ export class Output {
   private needsNewline = false;
   private answer?: StreamRenderer;
   private answerOutput = false;
+  private rawText?: RawTextBuffer;
 
   private readonly stderrStyle;
 
   constructor(readonly options: OutputOptions & { render?: { reasoning: boolean }; theme?: Theme; longWords?: LongWords },
-    private readonly redact = (text: string) => text) {
+    private readonly redact = (text: string) => text, private readonly needsLines?: () => boolean) {
     const theme = options.theme ?? 'default';
     this.stderrStyle = themeStyle(theme, process.stderr);
     if (this.human && options.render) {
@@ -93,6 +99,8 @@ export class Output {
   }
 
   endAnswer() {
+    this.flushRawText();
+    this.rawText = undefined;
     if (!this.answer) return;
     const answer = this.answer;
     this.answer = undefined;
@@ -107,6 +115,7 @@ export class Output {
   }
 
   endText() {
+    this.flushRawText();
     if (this.human && this.needsNewline) {
       process.stdout.write('\n');
       this.needsNewline = false;
@@ -120,19 +129,23 @@ export class Output {
   }
 
   event(event: StreamEvent) {
+    const streamJson = this.options.streamJson && !this.options.json;
     if (event.type === 'text-end') {
       if (this.answer) this.rows(this.answer.textEnd());
+      else this.flushRawText();
       return;
     }
-    if (this.options.streamJson && !this.options.json) json(event, this.redact);
-    if (event.type === 'text' && this.answer) {
-      this.rows(this.answer.push(event.delta));
-    } else if (this.human && event.type === 'text' && event.delta) {
-      const delta = this.redact(this.redact(event.delta).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ''));
-      if (delta) {
-        process.stdout.write(delta);
-        this.needsNewline = !delta.endsWith('\n');
+    if (event.type === 'text') {
+      if (this.answer) this.rows(this.answer.push(event.delta));
+      else if (this.human || streamJson) {
+        this.rawText ??= new RawTextBuffer(this.needsLines);
+        this.writeRawText(this.rawText.push(event.delta));
       }
+      return;
+    }
+    if (streamJson) {
+      this.flushRawText();
+      json(event, this.redact);
     }
     if (this.options.quiet) return;
     // Keep status lines off the end of a streamed answer line (stdout and stderr share a terminal).
@@ -146,7 +159,25 @@ export class Output {
     if (this.human && event.type === 'pulled') this.status('· pulled ' + event.path + ' (' + event.bytes + ' bytes)', 'dim');
   }
 
+  private flushRawText() {
+    if (this.rawText) this.writeRawText(this.rawText.flush());
+  }
+
+  private writeRawText(text: string) {
+    if (!text) return;
+    if (!this.human) {
+      json({ type: 'text', delta: text }, this.redact);
+      return;
+    }
+    const delta = this.redact(this.redact(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ''));
+    if (delta) {
+      process.stdout.write(delta);
+      this.needsNewline = !delta.endsWith('\n');
+    }
+  }
+
   finish(result: RequestResult | CheckResult) {
+    this.flushRawText();
     if (this.options.json) json(result, this.redact);
     else if (this.options.streamJson) json({ type: 'result', ...result }, this.redact);
     else this.endText();
@@ -163,6 +194,7 @@ export class Output {
   }
 
   fail(error: KaiError) {
+    this.endText();
     if (!this.human) {
       const data = { ok: false, error: { code: error.code, message: error.message } };
       json(this.options.streamJson && !this.options.json ? { type: 'result', ...data } : data);

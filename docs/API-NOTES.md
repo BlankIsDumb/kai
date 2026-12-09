@@ -292,7 +292,8 @@ Function ids are as of 2026-11-23, and these server functions **take arguments**
 - **Assistant `metadata` carries the exact usage and cost:**
   `{ modelId, modelName, priceTier ("cheap" | "high" | …), usdMicros, quotaCharged, incomplete, promptTokens,
   completionTokens, reasoningTokens, totalTokens, contextTokens, serverDurationMs, pricingSource:"kmitl-gateway",
-  rawUsage{…} }`. `incomplete: true` matches `finishReason: length`.
+  rawUsage{…} }`. `incomplete: true` is set for an output limit (`finishReason: length`) or a site error.
+  A saved site error also has a message part shaped like `{ type: "error", error: { code, message } }`.
 - **The quota is a USD budget.** Daily% ≈ `usdMicros / 10_000`, so the daily cap is about **$1.00**. Site-bar
   (combined)% ≈ `usdMicros / 60_000`, about **$6**. Checks:
 

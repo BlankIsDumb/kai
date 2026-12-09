@@ -209,6 +209,50 @@ test('two request rounds verify independently and the final findings replace pro
   expect(stderr).toMatch(/round 2: 1 file[\s\S]*round 3: 1 search/);
 });
 
+test('check uses the reread snapshot before committing an answer ID and charge', async () => {
+  const api = await fixture([{ answer: final() }], {
+    read: (n, messages) => n === 1 ? messages.map(message => message.role === 'assistant'
+      ? { ...message, messageId: api.posted[0]!.proposedNewAssistantId, metadata: undefined } : message) : messages,
+  });
+  const { result } = await api.run();
+  expect(api.reads).toEqual([1, 2]);
+  expect(result.usage).toMatchObject({ usd: .001 });
+  expect((await api.history())[0].turns).toMatchObject([{ messageId: 'fixture-answer-1', usdMicros: 1000 }]);
+});
+
+test('check keeps rereading when an unmatched earlier send can claim the reported ID', async () => {
+  const api = await fixture([{ answer: more() }, { answer: final(), reportedId: 'fixture-answer-1' }], {
+    read: (_n, messages) => {
+      if (api.posted.length === 1) return messages.filter(message => message.role === 'user');
+      const firstFollowUpRead = api.reads.length === 2 + tuning.usageRereads;
+      return messages.map(message => message.messageId === 'fixture-answer-2' ? {
+        ...message, messageId: api.posted[1]!.proposedNewAssistantId,
+        metadata: { ...message.metadata, usdMicros: firstFollowUpRead ? null : 2000 },
+      } : message);
+    },
+  });
+  const run = await api.run();
+  expect(api.reads).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  expect(run.exit).toBe(0);
+  expect(run.result.usage?.usdMicros).toBe(3000);
+  expect((await api.history())[0].turns).toMatchObject([
+    { messageId: 'fixture-answer-1', usdMicros: 1000 }, { messageId: api.posted[1]!.proposedNewAssistantId, usdMicros: 2000 },
+  ]);
+});
+
+test.each([-1, 0.5, 0])('check stops rereading only on a valid charge (%s on the first read)', async initialCharge => {
+  const api = await fixture([{ answer: final() }], {
+    read: (n, messages) => messages.map(message => message.role === 'assistant' ? {
+      ...message, metadata: { ...message.metadata, usdMicros: n === 1 ? initialCharge : 100 },
+    } : message),
+  });
+  const { result } = await api.run();
+  const charge = initialCharge === 0 ? 0 : 100;
+  expect(api.reads).toEqual(initialCharge === 0 ? [1] : [1, 2]);
+  expect(result.usage?.usdMicros).toBe(charge);
+  expect((await api.history())[0].turns).toMatchObject([{ usdMicros: charge }]);
+});
+
 test.each([0, 1, 3])('enforces exactly %i follow-ups when the checker never gives a final', async rounds => {
   const api = await fixture(Array.from({ length: rounds + 1 }, () => ({ answer: more([false], []) })));
   const { exit, result } = await api.run({ rounds });

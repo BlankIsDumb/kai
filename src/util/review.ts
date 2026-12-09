@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { KaiError, readObject } from '../errors.js';
-import type { RequestResult } from '../output.js';
+import { serializeJson, type RequestResult } from '../output.js';
 import { tuning } from './estimate.js';
 import { binaryFile, fileBlock, portablePath, readStdin, utf8Text } from './files.js';
 
@@ -759,7 +759,6 @@ export function inlineReview({ brief, guide, diff, previous, files, inDiff, scop
 
 export function reviewSidecar(result: RequestResult, redact: (text: string) => string) {
   const { review, verdict, model, threadId, usage, warnings, error, text } = result;
-  return JSON.stringify({ ...review, verdict, model, threadId, usage, error,
-    ...(verdict === 'UNKNOWN' ? { text } : {}), ...(warnings.length ? { warnings } : {}) },
-  (_key, value: unknown) => typeof value === 'string' ? redact(value) : value, 2) + '\n';
+  return serializeJson({ ...review, verdict, model, threadId, usage, error,
+    ...(verdict === 'UNKNOWN' ? { text } : {}), ...(warnings.length ? { warnings } : {}) }, redact, 2) + '\n';
 }

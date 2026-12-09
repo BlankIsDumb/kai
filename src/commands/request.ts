@@ -26,8 +26,9 @@ import { inlineFiles, inputGuard, readStdin } from '../util/files.js';
 import { addImageHint, historyHasImage, newestAssistant, preSendContext, unknownContext, type ImageStatus } from '../util/conversation.js';
 import { budgetTolerance, estimate, tuning, type Command, type PotSizes, type Tuning } from '../util/estimate.js';
 import { appendHistory, exactUsage, formatPercent, formatUsd, historyTurn, readHistory, round,
-  type PreSend, type Usage } from '../util/history.js';
+  type PreSend } from '../util/history.js';
 import { takeLock } from '../util/lock.js';
+import { hasSavedCharge, readUsageSnapshot } from '../util/usage-reread.js';
 
 export type SharedOptions = OutputOptions & {
   maxInput: number; lockWait: number; lock: boolean; force?: boolean; theme?: Theme;
@@ -278,6 +279,8 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
   let attachedImage = false;
   let continued = false;
   let requestError: KaiError | undefined;
+  let sendError: KaiError | undefined;
+  const requestFailure = (error: unknown) => failure(lockLost.signal.aborted ? lockLost.signal.reason : error, runSignal);
   const warn = (message: string) => {
     message = redact(message);
     result.warnings.push(message);
@@ -299,7 +302,7 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
     const config = await loadConfig(storage.configFile);
     const render = renderEnabled(process.stdout, config.display.markdown, { ...shared, raw: options.raw });
     output = new Output({ ...shared, theme: config.display.theme, longWords: config.display.longWords,
-      render: render ? { reasoning: !!options.reasoning } : undefined }, redact);
+      render: render ? { reasoning: !!options.reasoning } : undefined }, redact, () => auth?.http.redactionNeedsLines() ?? false);
     const selected = preferences(config, options.profile, {
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: validateEffort(options.effort) } : {}),
@@ -460,15 +463,41 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
     chars = prompt.length;
     attachedImage = files?.some(file => file.mimeType.startsWith('image/')) ?? false;
     const startedAt = Date.now();
+    const readCharge = async (thread: string | null, fallback: boolean) => {
+      const ids = [stream.messageId, stream.proposedId];
+      if (thread) {
+        try {
+          ({ messages } = await readUsageSnapshot(readSignal => threads.getMessages(thread, readSignal),
+            snapshot => hasSavedCharge(snapshot, ids), signal));
+        } catch (error) {
+          // On a failed send, settleQuota reports the lock loss once for both accounting reads.
+          if (!sendError || !lockLost.signal.aborted) warn('Could not read the exact cost: ' + failure(error).message);
+        }
+      }
+      const usage = exactUsage(messages, ids, startedAt, { fallback });
+      if (usage?.modelId) usage.modelId = redact(usage.modelId);
+      result.usage = usage;
+    };
     sent = true;
-    let proposedId;
     try {
-      proposedId = await sendChat(http, stream, {
+      await sendChat(http, stream, {
         model: selected.model, effort: selected.effort, prompt, thread: result.threadId ?? undefined,
         web: selected.web, files, signal,
       }, options.timeout);
+    } catch (error) {
+      // Capture the send result before accounting can lose the lock.
+      sendError = requestFailure(error);
     } finally {
-      if (render) output.endAnswer();
+      output.endAnswer();
+    }
+    if (sendError) {
+      if (stream.accepted) {
+        // A continued chat ID alone does not prove acceptance. Once accepted, only
+        // this send's IDs can tie a saved charge to the failed answer.
+        await readCharge(stream.threadId ?? result.threadId, false);
+        await settleQuota().catch(() => {}); // Keep the send error when accounting is interrupted.
+      }
+      throw sendError;
     }
     copyStream();
     if (result.truncated) warn('The response was truncated (finish reason: length).');
@@ -487,21 +516,12 @@ export async function runRequest(shared: SharedOptions, options: AskOptions, wor
         if (result.truncated) warn(requestError.message);
       }
     }
-    if (result.threadId) {
-      try {
-        messages = await threads.getMessages(result.threadId, signal);
-      } catch (error) {
-        warn('Could not read the exact cost: ' + failure(error).message);
-      }
-    }
-    const usage: Usage | null = exactUsage(messages, [stream.messageId, proposedId], startedAt);
-    if (usage?.modelId) usage.modelId = redact(usage.modelId);
-    result.usage = usage;
+    await readCharge(result.threadId, true);
     await settleQuota();
     if (result.truncated) requestError = new KaiError('TRUNCATED', 'The response was truncated.');
   } catch (error) {
     copyStream();
-    requestError = failure(lockLost.signal.aborted && !runSignal.aborted ? lockLost.signal.reason : error, runSignal);
+    requestError = sendError ? failure(sendError, runSignal) : requestFailure(error);
     addImageHint(requestError, attachedImage, continued || stream.threadId !== null, imageStatus);
   } finally {
     if (runSignal.aborted) requestError = failure(undefined, runSignal);

@@ -28,14 +28,18 @@ function retainUsage(fresh: Usage | null, previous: Usage | null | undefined) {
     modelId: fresh.modelId || previous?.modelId || null };
 }
 
+export function checkAnswerIds(sent: CheckSend, used: ReadonlySet<string>) {
+  const matchedId = sent.match?.messageId;
+  return matchedId != null ? [matchedId] :
+    [sent.stream.messageId, sent.stream.proposedId].filter((id): id is string => id !== null && !used.has(id));
+}
+
 export function matchTranscript(messages: Message[], sends: CheckSend[]) {
   const assistants = new Map(messages.filter(message => message.role === 'assistant').map(message => [message.messageId, message]));
   // Reserve earlier matches even when the current transcript omits the answer.
   const used = new Set(sends.flatMap(sent => sent.match?.messageId == null ? [] : [sent.match.messageId]));
   return sends.map(sent => {
-    const matchedId = sent.match?.messageId;
-    const ids = matchedId != null ? [matchedId] :
-      [sent.stream.messageId, sent.stream.proposedId].filter((id): id is string => id !== null && !used.has(id));
+    const ids = checkAnswerIds(sent, used);
     const answer = ids.map(id => assistants.get(id)).find(message => message !== undefined);
     if (!answer) {
       if (sends.length === 1 && !sent.match) {

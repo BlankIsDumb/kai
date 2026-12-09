@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { isTimestamp, type Message } from '../api/threads.js';
 import type { Effort } from '../config.js';
@@ -132,7 +132,24 @@ export function formatCost(cost: Cost | null, usd?: number | null) {
 
 export async function appendHistory(path: string, row: HistoryRow) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await appendFile(path, JSON.stringify(row) + '\n', { encoding: 'utf8', mode: 0o600 });
+  const file = await open(path, 'r').catch(error => {
+    if (!isMissing(error)) throw error;
+  });
+  let separator = '';
+  if (file) {
+    try {
+      const { size } = await file.stat();
+      if (size > 0) {
+        const last = Buffer.alloc(1);
+        const { bytesRead } = await file.read(last, 0, 1, size - 1);
+        if (bytesRead && last[0] !== 0x0a) separator = '\n';
+      }
+    } finally {
+      await file.close();
+    }
+  }
+  // Separate an interrupted row from this one in the same append.
+  await appendFile(path, separator + JSON.stringify(row) + '\n', { encoding: 'utf8', mode: 0o600 });
 }
 
 export async function readHistory(path: string) {

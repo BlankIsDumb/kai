@@ -20,16 +20,19 @@ import { paths } from '../src/paths.js';
 import { renderHistory } from '../src/render/history.js';
 import { StreamRenderer } from '../src/render/stream.js';
 import { readListCache } from '../src/util/chatref.js';
-import { spend } from '../src/util/estimate.js';
+import { spend, tuning } from '../src/util/estimate.js';
 import { exactUsage, readHistory } from '../src/util/history.js';
 import { takeLock } from '../src/util/lock.js';
 import { runGit } from '../src/util/review.js';
 
 vi.mock('node:timers/promises', async original => {
   const timers = await original<typeof import('node:timers/promises')>();
-  return { ...timers, setTimeout: vi.fn(timers.setTimeout) };
+  return { ...timers, setTimeout: vi.fn<typeof timers.setTimeout>((ms, value, options) =>
+    ms === accountingDelay ? Promise.resolve(value) : timers.setTimeout(ms, value, options)) };
 });
 
+const accountingDelay = 73;
+const originalAccountingDelay = tuning.usageRereadMs;
 const scratch: string[] = [];
 const running: { controller: AbortController; exit: Promise<number> }[] = [];
 const names = ['quota', 'estimates', 'economy', 'thread', 'messages', 'threadList', 'threadSearch', 'settings', 'workspaceFiles'] as const;
@@ -42,14 +45,27 @@ const token = () => 'header.' + Buffer.from(JSON.stringify({ exp: Math.floor(Dat
   .toString('base64url') + '.signature';
 const serverFn = (result: unknown) => Response.json(toJSON({ result }).t);
 const stream = (text: string) => new Response(text, { headers: { 'content-type': 'text/event-stream' } });
-function unfinishedAnswer(events: string, signal: AbortSignal) {
-  const text = events.slice(0, events.indexOf('data: {"type":"text-end"'));
+function unfinishedAnswer(events: string, signal: AbortSignal,
+  { releaseWord = true, onConsumed }: { releaseWord?: boolean; onConsumed?: () => void } = {}) {
+  const prefix = events.slice(0, events.indexOf('data: {"type":"text-end"'));
+  // Most interruption tests wait for a visible word before pressing Ctrl-C.
+  const text = releaseWord ? prefix.replace('"delta":"pong"', '"delta":"pong "') : prefix;
+  let sent = false;
   const body = new ReadableStream({
     start(controller) {
-      controller.enqueue(new TextEncoder().encode(text));
       signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
     },
-  });
+    pull(controller) {
+      if (!sent) {
+        sent = true;
+        controller.enqueue(new TextEncoder().encode(text));
+      } else {
+        // With no prefetch, the next pull means the renderer has seen the delta.
+        onConsumed?.();
+        return new Promise<void>(() => {});
+      }
+    },
+  }, { highWaterMark: 0 });
   return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
 }
 
@@ -70,6 +86,7 @@ afterEach(async () => {
   // Abort every fake session before removing its real on-disk fixture state.
   for (const { controller } of running) controller.abort();
   await Promise.all(running.splice(0).map(({ exit }) => exit));
+  tuning.usageRereadMs = originalAccountingDelay;
   vi.mocked(delay).mockClear();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -126,6 +143,7 @@ async function stopAnswer(tty: ReturnType<typeof terminal>) {
 }
 
 async function setup() {
+  tuning.usageRereadMs = accountingDelay;
   const home = await temp();
   vi.stubEnv('KAI_HOME', home);
   vi.stubEnv('KAI_USERNAME', '');
@@ -448,7 +466,7 @@ test('formatted Ctrl-C releases the delivered pending line once before the stop 
     return rows;
   });
   api.options.hook = async (url, init) => {
-    if (url.pathname === '/api/chat') return unfinishedAnswer(api.textEvents, init.signal!);
+    if (url.pathname === '/api/chat') return unfinishedAnswer(api.textEvents, init.signal!, { releaseWord: false });
     if (url.pathname === '/_serverFn/' + fns.messages) {
       usage.resolve();
       await allowUsage.promise;
@@ -937,6 +955,82 @@ test('discards input during exact usage accounting and accepts the next message 
   await tty.send('second');
   expect(api.chats.map(chat => chat.message.parts[0]?.text)).toEqual(['first', 'second']);
   expect((await readHistory(api.storage.history))[0]).toMatchObject({ ok: true, usage: { usdMicros: 2134 } });
+  await tty.quit();
+});
+
+test('chat reads a late charge into the footer and saved turn', async () => {
+  const api = await setup();
+  let reads = 0;
+  vi.mocked(delay).mockResolvedValueOnce(undefined);
+  api.options.hook = url => {
+    if (url.pathname !== '/_serverFn/' + fns.messages) return;
+    return serverFn(++reads === 1 ? api.messages.map(message => ({ ...message, metadata: undefined })) : api.messages);
+  };
+  const tty = await api.open();
+  await tty.send('fake question');
+  expect(reads).toBe(2);
+  expect(tty.log.stderr).toContain('$0.0021');
+  expect(await readHistory(api.storage.history)).toMatchObject([{ usage: { usd: 0.002134 },
+    turns: [{ usdMicros: 2134 }] }]);
+  await tty.quit();
+});
+
+test('Ctrl-C cuts short a pending chat reread without stopping the answer or discarding the first snapshot', async () => {
+  const api = await setup();
+  const rereading = deferred<void>();
+  const response = deferred<Response>();
+  let reads = 0;
+  vi.mocked(delay).mockResolvedValueOnce(undefined);
+  api.options.hook = url => {
+    if (url.pathname !== '/_serverFn/' + fns.messages) return;
+    if (++reads === 1) return serverFn(api.messages.map(message => ({ ...message, metadata: { promptTokens: 55 } })));
+    rereading.resolve();
+    return response.promise;
+  };
+  const tty = await api.open();
+  const ready = tty.send('fake question');
+  try {
+    await Promise.race([rereading.promise, ready.then(() => { throw new Error('Chat never started a reread.'); })]);
+    tty.io.stdin.write('\x03');
+    await ready;
+    expect(reads).toBe(2);
+    expect(tty.log.all).not.toContain('(stopped');
+    expect(await readHistory(api.storage.history)).toMatchObject([{ ok: true, usage: { usd: null, promptTokens: 55 },
+      turns: [{ matched: true, promptTokens: 55 }] }]);
+  } finally {
+    response.resolve(serverFn(api.messages));
+    api.options.hook = undefined;
+  }
+  await tty.quit();
+});
+
+test('raw chat flushes a held word before the stop note and starts the next answer empty', async () => {
+  const api = await setup();
+  const held = deferred<void>();
+  let reads = 0;
+  api.options.hook = (url, init) => {
+    if (url.pathname === '/api/chat' && api.chats.length === 1) {
+      return unfinishedAnswer(api.textEvents, init.signal!, { releaseWord: false, onConsumed: held.resolve });
+    }
+    if (url.pathname === '/_serverFn/' + fns.messages) {
+      reads++;
+      return serverFn(reads === 1 ? [] : api.messages);
+    }
+  };
+  const tty = await api.open();
+  const ready = tty.send('fake question');
+  await held.promise;
+  const before = tty.log.stdout;
+  tty.io.stdin.write('\x03');
+  await ready;
+  expect(before).not.toContain('pong');
+  expect(reads).toBe(1);
+  expect(tty.log.all).toContain('(stopped');
+  expect(tty.log.stdout.match(/pong\n/g)).toHaveLength(1);
+  expect(tty.log.all.indexOf('pong\n')).toBeLessThan(tty.log.all.indexOf('(stopped'));
+  await tty.send('next question');
+  expect(tty.log.stdout.match(/pong\n/g)).toHaveLength(2);
+  expect(tty.log.stdout).not.toContain('pongpong');
   await tty.quit();
 });
 

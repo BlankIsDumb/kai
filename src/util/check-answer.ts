@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import { readObject } from '../errors.js';
-import type { CheckResult } from '../output.js';
+import { serializeJson, type CheckResult } from '../output.js';
 import { gitPart, positiveInteger, type Delivered, type FileIndex } from './check-files.js';
 import { normalizeCheckPath, requestLabel } from './check-requests.js';
 import { checkVerdicts, type CheckedFinding, type CheckDetails, type FinalVerdict, type Finding } from './check-result.js';
@@ -169,7 +169,6 @@ export function renderCheck(result: CheckResult, incompleteReason?: string) {
 
 export function checkSidecar(result: CheckResult, redact: (text: string) => string) {
   const { check, verdict, model, threadId, usage, error, text, warnings } = result;
-  return JSON.stringify({ ...check, verdict, model, threadId, usage, error,
-    ...(!check.complete ? { text } : {}), ...(warnings.length ? { warnings } : {}) },
-  (_key, value: unknown) => typeof value === 'string' ? redact(value) : value, 2) + '\n';
+  return serializeJson({ ...check, verdict, model, threadId, usage, error,
+    ...(!check.complete ? { text } : {}), ...(warnings.length ? { warnings } : {}) }, redact, 2) + '\n';
 }

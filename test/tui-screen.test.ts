@@ -555,6 +555,37 @@ test.each([false, true])('overlay restores a wrapped logical row once after late
   expect((await term.viewport()).slice(0, 6)).toEqual([...numbered('row', 3), 'before-[redacted]--', 'after', '']);
 });
 
+test.each([false, true])('a suffix-only overlay restores the full wrapped row (emergency=%s)', async emergency => {
+  let overlay: Row[] | undefined = plainRows(['popup']);
+  let redact = false;
+  const secret = 'X'.repeat(19);
+  const middle = 'B'.repeat(19);
+  const { term, screen } = setup(20, 10, 1, {
+    live: g => ({ ...box(1)(g), overlay }),
+    redact: text => redact ? text.replaceAll(secret, '[redacted]') : text,
+  });
+  screen.start();
+  screen.append(plainRows([...numbered('row', 3), secret + middle + 'suffix']));
+  screen.flushNow();
+  expect((await term.viewport()).slice(3, 6)).toEqual([secret, middle, 'popup']);
+
+  redact = true;
+  if (emergency) screen.restoreSync();
+  else {
+    overlay = undefined;
+    screen.flushNow();
+  }
+  const restored = ['[redacted]' + middle.slice(0, 9), middle.slice(9) + 'suffix', ''];
+  expect((await term.viewport()).slice(3, 6)).toEqual(restored);
+  if (!emergency) {
+    // Scroll the first physical part away, then redraw from the updated offset.
+    screen.append(plainRows(numbered('later', 4)));
+    screen.flushNow();
+    screen.redraw();
+    expect((await term.viewport()).slice(0, 5)).toEqual([restored[1], ...numbered('later', 4)]);
+  }
+});
+
 test('emergency restore clears a submitted overlay already on screen before its write callback', async () => {
   let overlay: Row[] | undefined;
   const { term, screen } = setup(80, 10, 1, { live: g => ({ ...box(1)(g), overlay }) });
@@ -575,6 +606,27 @@ test('emergency restore clears a submitted overlay already on screen before its 
   screen.restoreSync();
   expect(await term.viewport()).toEqual([...conversation, '', '', '', '']);
   release?.();
+});
+
+test('emergency restore uses confirmed conversation when a scrolling frame write fails', async () => {
+  let overlay = plainRows(numbered('popup', 3));
+  const { term, screen } = setup(80, 10, 1, { live: g => ({ ...box(1)(g), overlay }) });
+  const conversation = numbered('row', 6);
+  screen.start();
+  screen.append(plainRows(conversation));
+  screen.flushNow();
+  expect((await term.viewport()).slice(0, 6)).toEqual([...conversation.slice(0, 3), ...numbered('popup', 3)]);
+
+  // The next frame would scroll by one row and cover an extra row. The
+  // write callback reports an error before the emulator gets those bytes.
+  vi.spyOn(term.output, 'write').mockImplementationOnce((_data, callback) => {
+    callback?.(new Error('fixture write failure'));
+  });
+  overlay = plainRows(numbered('new popup', 4));
+  screen.append(plainRows(['row 7']));
+  screen.flushNow();
+  screen.restoreSync();
+  expect(await term.viewport()).toEqual([...conversation, '', '', '', '']);
 });
 
 test('a host height shrink can move covered rows before the settled reset, which adds none', async () => {

@@ -29,7 +29,8 @@ function stripClipboardControls(text: string) {
         continue;
       }
       state = 'text';
-      if (char !== '\x1b' && byte <= 0x7f) continue;
+      // LF and Tab interrupt ESC and still belong to the clipboard text.
+      if (char !== '\x1b' && char !== '\n' && char !== '\t' && byte <= 0x7f) continue;
     }
     if (char === '\x1b') state = 'escape';
     else if (char === '\x9b') state = 'csi';

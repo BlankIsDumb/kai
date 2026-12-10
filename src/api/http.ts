@@ -20,6 +20,7 @@ const userAgent = `kai-cli/${version} (node ${process.version}; ${process.platfo
 
 export class Http {
   private secrets = new Set<string>();
+  private redactionState?: { secrets: (string | undefined)[]; key: symbol };
   private responseSignals = new WeakMap<Response, AbortSignal>();
   recover?: (signal: AbortSignal, refreshToken: boolean, allowPassword: boolean) => Promise<void>;
   private recovery?: { pending: Promise<void>; allowPassword: boolean };
@@ -40,6 +41,18 @@ export class Http {
   private redactionSecrets() {
     return [...this.secrets, this.session.jwt?.token,
       ...(this.session.jar.serializeSync()?.cookies ?? []).map(cookie => cookie.value)];
+  }
+
+  /** An in-memory identity for the current redaction inputs, including live session changes. */
+  redactionKey(): symbol {
+    const secrets = this.redactionSecrets();
+    const previous = this.redactionState;
+    if (previous?.secrets.length === secrets.length && secrets.every((secret, i) => secret === previous.secrets[i])) {
+      return previous.key;
+    }
+    const key = Symbol();
+    this.redactionState = { secrets, key };
+    return key;
   }
 
   redactionNeedsLines() {

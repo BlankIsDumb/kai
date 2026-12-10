@@ -15,7 +15,7 @@ import { formatPercent, type Usage } from '../util/history.js';
 import { formatSize } from '../util/workspace.js';
 import { ChatCompletion, insertion } from './completion.js';
 import { clipboardText } from './clipboard.js';
-import { prosePreview, savedThinkingRows, thinkingPreview } from './preview.js';
+import { prosePreview, savedThinkingRows, ThinkingTail } from './preview.js';
 import { parseSlash, retryRefusal } from './slash.js';
 import type { ChatState } from './turn.js';
 import type { Charge, ChatUI, Phase } from './ui.js';
@@ -32,13 +32,14 @@ const lineControls = /[\x00-\x1f\x7f-\x9f\p{Zl}\p{Zp}]/gu;
 type Activity = { label: string; status: string | undefined; timer: boolean; start: number };
 type Prompt = { question: string; drawnAt?: number; answer: (yes: boolean) => void };
 type Panel = { rows: Row[]; offset: number; shown: number; max: number; drawnAt?: number };
-type ThinkingPart = { source: string[]; opened?: number; folded: boolean };
+type ThinkingPart = { tail?: ThinkingTail; opened?: number; folded: boolean };
 type DoublePress = { key: 'escape' | 'ctrl-c'; at: number };
 export type ScreenUIOptions = {
   redact: (text: string) => string; quiet?: boolean; theme: Theme; longWords: LongWords; widthSetting: WidthSetting;
   timers?: Timers;
   redactOverlap?: (text: string, from: number, to: number) => boolean;
   redactHasLineBreak?: () => boolean;
+  redactionKey?: () => symbol | undefined;
 };
 
 /** Fits spans into `width` cells, cutting the last span that doesn't fit with …. */
@@ -78,6 +79,7 @@ export class ScreenUI implements ChatUI {
   private panel?: Panel;
   private readonly redactOverlap?: ScreenUIOptions['redactOverlap'];
   private readonly redactHasLineBreak?: () => boolean;
+  private readonly redactionKey?: ScreenUIOptions['redactionKey'];
   private phase: Phase = 'idle';
   private command?: { name: string; cancellable: boolean };
   private interrupt?: () => void;
@@ -113,6 +115,7 @@ export class ScreenUI implements ChatUI {
     this.redact = options.redact;
     this.redactOverlap = options.redactOverlap;
     this.redactHasLineBreak = options.redactHasLineBreak;
+    this.redactionKey = options.redactionKey;
     this.quiet = !!options.quiet;
     this.longWords = options.longWords;
     this.widthSetting = options.widthSetting;
@@ -133,7 +136,7 @@ export class ScreenUI implements ChatUI {
   attach(state: ChatState, listCache?: string) {
     this.state = state;
     if (listCache !== undefined) this.completion = new ChatCompletion(state, listCache, this.redact, () => this.width(),
-      () => this.screen.invalidate());
+      () => this.screen.invalidate(), this.redactionKey);
   }
 
   // ── Lifecycle ────────────────────────────────────────────────────────────────────────────────────────────
@@ -456,9 +459,13 @@ export class ScreenUI implements ChatUI {
   private thinkingDelta(id: string, delta: string) {
     const answer = this.answer!;
     let part = answer.thinking.get(id);
-    if (!part) answer.thinking.set(id, part = { source: [], folded: false });
+    if (!part) answer.thinking.set(id, part = { folded: false });
     if (part.folded) return;
-    if (answer.showThinking) part.source.push(delta);
+    if (answer.showThinking) {
+      part.tail ??= new ThinkingTail({ width: () => this.width(), style: this.terminalStyle,
+        reasoning: true, hint: '/thinking on', redact: this.redact, longWords: this.longWords });
+      part.tail.push(delta);
+    }
     if (part.opened === undefined) {
       if (!/[\p{L}\p{N}]/u.test(delta)) return;
       part.opened = Date.now();
@@ -476,7 +483,7 @@ export class ScreenUI implements ChatUI {
     for (const part of parts) {
       if (!part || part.folded) continue;
       part.folded = true;
-      part.source = [];
+      part.tail = undefined;
       if (part.opened === undefined) continue;
       changed = true;
       if (answer.showThinking) {
@@ -803,10 +810,13 @@ export class ScreenUI implements ChatUI {
     const popup = this.completion;
     if (!popup || event.type !== 'key' || this.screen.size.tier !== 'normal') return false;
     const input = this.editor.completionInput;
-    if (event.name === 'escape' && popup.active) {
+    if (event.name === 'escape') {
+      if (!popup.active) return false;
       popup.dismiss(input);
       return true;
     }
+    if (event.name !== 'up' && event.name !== 'down' && event.name !== 'shift-tab' &&
+        event.name !== 'enter' && event.name !== 'tab') return false;
     if (!popup.active) {
       if (event.name === 'tab') { popup.update(input, true); return true; }
       return false;
@@ -816,7 +826,6 @@ export class ScreenUI implements ChatUI {
       popup.move(event.name === 'down' ? 1 : -1);
       return true;
     }
-    if (event.name !== 'enter' && event.name !== 'tab') return false;
     const pick = popup.pick(generation => this.screen.hasCurrentFrame(generation));
     if (pick.kind === 'none') return event.name === 'tab';
     if (pick.kind === 'refuse') {
@@ -1157,16 +1166,12 @@ export class ScreenUI implements ChatUI {
     while (count() > max && optional.length) optional.pop();
     const previewRoom = Math.min(tuning.previewRows, Math.max(0, max - count()));
     const answer = this.answer;
-    const thinking = answer?.showThinking ? this.visibleThinking() : undefined;
+    const thinking = answer?.showThinking ? this.visibleThinking()?.tail : undefined;
     let preview: Row[] = [];
     if (answer && previewRoom && !this.redactHasLineBreak?.()) {
       const available = answerWidth(width, this.widthSetting);
       if (thinking) {
-        // A newly registered secret may span multiple wrapped rows. Redact the
-        // interval before rebuilding any rows, including on spinner-only frames.
-        preview = thinkingPreview(thinking.source.join(''), { width: () => available, style: this.terminalStyle,
-          reasoning: true, hint: '/thinking on', redact: this.redact, longWords: this.longWords }, !!answer.needsLines?.())
-          .slice(-Math.min(previewRoom, tuning.thinkingRows));
+        preview = thinking.rows(available, this.redactionKey?.(), answer.needsLines ?? (() => false)).slice(-previewRoom);
       } else preview = prosePreview(answer.stream.pendingProse(), available, this.redact, !!answer.needsLines?.()).slice(-previewRoom);
     }
 

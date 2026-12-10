@@ -380,7 +380,8 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
       screen = new ScreenUI(io, { redact, quiet: options.quiet, theme: config.display.theme,
         longWords: config.display.longWords, widthSetting: config.display.width,
         redactOverlap: (text, from, to) => auth?.http.redactionOverlaps(text, from, to) ?? false,
-        redactHasLineBreak: () => auth?.http.redactionHasLineBreak() ?? false });
+        redactHasLineBreak: () => auth?.http.redactionHasLineBreak() ?? false,
+        redactionKey: () => auth?.http.redactionKey() });
     }
     const ui: ChatUI = screen ?? new LineUI(render);
     const selected = preferences(config, options.profile, {

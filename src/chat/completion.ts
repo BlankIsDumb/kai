@@ -122,7 +122,8 @@ export class ChatCompletion {
   private snapshot?: ReturnType<typeof readListSnapshot>;
 
   constructor(private readonly state: ChatState, private readonly listCache: string, private readonly redact: Redact,
-    private readonly width: () => number, private readonly dirty: () => void) {}
+    private readonly width: () => number, private readonly dirty: () => void,
+    private readonly redactionKey?: () => symbol | undefined) {}
 
   close() {
     this.target = undefined;
@@ -144,7 +145,7 @@ export class ChatCompletion {
   private safe(entry: Entry) { return entry.external === undefined || admissible(entry.external, this.redact); }
 
   private blocks() {
-    return this.target?.source === 'copy' ? answerBlocks(this.state.lastAnswer, this.redact, this.width()) : [];
+    return this.target?.source === 'copy' ? answerBlocks(this.state.lastAnswer, this.redact, this.width(), this.redactionKey?.()) : [];
   }
 
   private available(blocks = this.blocks()) {
@@ -163,7 +164,9 @@ export class ChatCompletion {
   private name(entry: Entry) { return safeMetadata(entry.name, this.redact); }
 
   get open() { return this.available().length > 0; }
-  get active() { return this.target !== undefined; }
+  // Keep the copy target so a resize can change its matches, while only
+  // letting it own keys when there is something to pick.
+  get active() { return this.target?.source === 'copy' ? this.open : this.target !== undefined; }
 
   update(input: Editor['completionInput'], force = false) {
     if (!force && this.dismissed === input.units) return;

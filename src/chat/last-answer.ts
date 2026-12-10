@@ -4,17 +4,22 @@ import { codeBlocks, type CodeBlock } from './code-blocks.js';
 import { clipboardText } from './clipboard.js';
 
 export type LastAnswer = { text: string; reasoning: string[] };
-const blockCache = new WeakMap<LastAnswer, { source: string; width: number; blocks: CodeBlock[] }>();
+type CopySource = { original: string; source: string; key?: symbol; width: number; blocks?: CodeBlock[] };
+const copyCache = new WeakMap<LastAnswer, CopySource>();
 
-export function answerBlocks(answer: LastAnswer | undefined, redact: (text: string) => string, width: number) {
+export function copySource(answer: LastAnswer, redact: (text: string) => string, width: number, key?: symbol): CopySource {
+  const previous = copyCache.get(answer);
+  if (key !== undefined && previous?.key === key && previous.original === answer.text && previous.width === width) return previous;
+  // Redact before removing container prefixes or selecting a block.
+  const copy = { original: answer.text, source: clipboardText(answer.text, redact), key, width };
+  if (key !== undefined) copyCache.set(answer, copy);
+  return copy;
+}
+
+export function answerBlocks(answer: LastAnswer | undefined, redact: (text: string) => string, width: number, key?: symbol) {
   if (!answer) return [];
-  // Redact the entire source before removing container prefixes or selecting a block.
-  const source = clipboardText(answer.text, redact);
-  const previous = blockCache.get(answer);
-  if (previous?.source === source && previous.width === width) return previous.blocks;
-  const blocks = codeBlocks(source, width);
-  blockCache.set(answer, { source, width, blocks });
-  return blocks;
+  const copy = copySource(answer, redact, width, key);
+  return copy.blocks ??= codeBlocks(copy.source, width);
 }
 
 export const withoutLeadingThinking = (text: string) => text.replace(/^\s*<(think|thinking)>[\s\S]*?<\/\1>/u, '');

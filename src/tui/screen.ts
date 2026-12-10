@@ -135,7 +135,7 @@ export class Screen {
   private liveHeight = 0;
   private pending: (Row | typeof clearViewport)[] = [];
   private painted?: ReturnType<Screen['footprint']>;
-  private submitted?: ReturnType<Screen['footprint']>;
+  private submitted?: ReturnType<Screen['footprint']> & { failed: boolean };
   private submittedGeneration?: number;
   private overlay: Row[] | undefined;
   private overlayDrawn = 0;
@@ -191,10 +191,7 @@ export class Screen {
       this.padding = rows;
       out = PUSH_TITLE + PASTE_ON + SYNC_ON + HIDE_CURSOR + this.at(rows, 1) + '\n'.repeat(rows) + SYNC_OFF;
     } while (!this.geometryMatches());
-    const footprint = this.footprint(this.resizeGeneration);
-    this.write(out, error => { if (!error) this.painted = footprint; });
-    this.submitted = footprint;
-    this.submittedGeneration = this.resizeGeneration;
+    this.submit(out, this.resizeGeneration);
   }
 
   append(rows: readonly Row[]) {
@@ -286,17 +283,12 @@ export class Screen {
       return;
     }
     const { generation, frame: { out, live, title, drawnOverlay } } = composed;
-    const footprint = this.footprint(generation);
     this.trimModel();
-    this.write(SYNC_ON + HIDE_CURSOR + out, error => {
-      if (error) return;
-      this.painted = footprint;
+    this.submit(SYNC_ON + HIDE_CURSOR + out, generation, () => {
       if (this.closed || generation !== this.resizeGeneration) return;
       live.onDraw?.(generation);
       if (drawnOverlay?.length === live.overlay?.length && drawnOverlay?.length) live.onOverlayDraw?.(generation, drawnOverlay);
     });
-    this.submitted = footprint;
-    this.submittedGeneration = generation;
     this.titleShown = title;
   }
 
@@ -304,8 +296,7 @@ export class Screen {
     const generation = this.resizeGeneration;
     const { geometry, viewport, padding, liveHeight, pending, nextId, overlay, overlayDrawn, overlayChanged } = this;
     const viewLength = viewport.length;
-    // A repaint can update existing logical rows through redaction. Ordinary
-    // frames only add new IDs, and scrolling replaces the viewport array.
+    // A resize can redact model rows outside the saved viewport.
     const model = this.invalid ? new Map(this.model) : undefined;
     const frame = compose();
     if (generation === this.resizeGeneration && this.geometryMatches()) return { frame, generation };
@@ -313,8 +304,11 @@ export class Screen {
     // No bytes were submitted. Keep the pre-frame viewport and pending
     // appends (including /clear) so the resize can compose them again.
     if (model) this.model = model;
-    else for (let id = nextId; id < this.nextId; id++) this.model.delete(id);
     viewport.length = viewLength;
+    if (!model) {
+      for (let id = nextId; id < this.nextId; id++) this.model.delete(id);
+      if (overlayDrawn) for (const part of viewport) this.model.set(part.id, part.logical);
+    }
     this.geometry = geometry;
     this.viewport = viewport;
     this.padding = padding;
@@ -345,8 +339,8 @@ export class Screen {
   }
 
   private footprint(generation: number) {
-    // Scrolling and repainting replace the viewport array; appends preserve
-    // its existing rows. Keep the frame's length so later appends stay out.
+    // Scrolling, repainting and late redaction replace the viewport array.
+    // Keep the frame's length so later appends stay out too.
     return { geometry: this.geometry, liveHeight: this.liveHeight, overlayHeight: this.overlayDrawn,
       viewport: this.viewport, conversationHeight: this.viewport.length, generation };
   }
@@ -354,6 +348,24 @@ export class Screen {
   private cancelFrame() {
     if (this.frameTimer !== undefined) this.timers.clearTimeout(this.frameTimer);
     this.frameTimer = undefined;
+  }
+
+  private submit(data: string, generation: number, onDraw?: () => void) {
+    const footprint = { ...this.footprint(generation), failed: false };
+    this.submitted = footprint;
+    try {
+      this.write(data, error => {
+        if (error) footprint.failed = true;
+        else {
+          this.painted = footprint;
+          onDraw?.();
+        }
+      });
+      this.submittedGeneration = generation;
+    } catch (error) {
+      footprint.failed = true;
+      throw error;
+    }
   }
 
   private write(data: string, callback?: WriteCallback) {
@@ -406,31 +418,62 @@ export class Screen {
     return out;
   }
 
-  private restoreRows(ys: number[], viewport: Physical[], width: number, bestEffort = false) {
+  private restoreRows(ys: number[], viewport: Physical[], { rows: height, width }: Geometry, bestEffort = false) {
     let out = '';
-    let id: number | undefined;
-    let first = 0;
-    let split: ReturnType<typeof splitRow> = [];
-    for (const y of ys) {
-      const part = viewport[y - 1];
+    let updated = viewport;
+    const draw = (y: number, row?: Row) => {
       try {
-        if (part && part.id !== id) {
-          id = part.id;
-          first = y;
-          while (viewport[first - 2]?.id === id) first--;
-          // Map the first visible offset once (the preceding rows may have
-          // scrolled away). All other rows index into this same split.
-          split = [];
-          const safe = redactRow(part.logical, this.options.redact);
-          const start = this.redactedOffset(part.logical, safe, viewport[first - 1]!.start);
-          split = splitRow(sliceRow(safe, start), width);
-        }
-        out += this.draw(y, part ? split[y - first]?.row : undefined);
+        out += this.draw(y, row);
       } catch (error) {
         if (!bestEffort) throw error;
         out += this.at(y, 1) + CLEAR_ROW;
       }
+    };
+    for (let i = 0; i < ys.length;) {
+      const y = ys[i]!;
+      const part = viewport[y - 1];
+      if (!part) {
+        draw(y);
+        i++;
+        continue;
+      }
+      const { id, logical } = part;
+      let first = y;
+      let last = y;
+      while (viewport[first - 2]?.id === id) first--;
+      while (last < height && viewport[last]?.id === id) last++;
+      try {
+        // The start may be in the middle of a logical row after scrolling.
+        const safe = redactRow(logical, this.options.redact);
+        const start = this.redactedOffset(logical, safe, viewport[first - 1]!.start);
+        const split = splitRow(sliceRow(safe, start), width);
+        if (safe !== logical) {
+          // A shorter split can move the suffix above the overlay. Repaint
+          // the whole footprint, leaving its unused screen rows blank.
+          const end = rowText(safe).length;
+          for (let line = first; line <= last; line++) {
+            const next = split[line - first];
+            draw(line, next?.row);
+            if (!bestEffort) {
+              // Confirmed and in-flight frames can still reference the old array.
+              if (updated === viewport) updated = viewport.slice();
+              updated[line - 1] = { id, logical: safe, start: next ? start + next.start : end, row: next?.row ?? [] };
+            }
+          }
+          if (!bestEffort) this.model.set(id, safe);
+          while (i < ys.length && ys[i]! <= last) i++;
+          continue;
+        }
+        while (i < ys.length && ys[i]! <= last) {
+          const line = ys[i++]!;
+          draw(line, split[line - first]?.row);
+        }
+      } catch (error) {
+        if (!bestEffort) throw error;
+        while (i < ys.length && ys[i]! <= last) draw(ys[i++]!);
+      }
     }
+    if (!bestEffort) this.viewport = updated;
     return out;
   }
 
@@ -449,7 +492,7 @@ export class Screen {
   private restoreOverlay() {
     if (!this.overlayDrawn) return '';
     const bottom = this.geometry.rows - this.liveHeight;
-    const out = this.restoreRows(rowRange(bottom - this.overlayDrawn + 1, bottom), this.viewport, this.geometry.width);
+    const out = this.restoreRows(rowRange(bottom - this.overlayDrawn + 1, bottom), this.viewport, this.geometry);
     this.overlayDrawn = 0;
     return out;
   }
@@ -682,11 +725,12 @@ export class Screen {
     if (!this.started || this.restored) return;
     this.restored = true;
     // A submitted frame may be on screen before its callback. Repair the
-    // rows used by either frame, using the latest submitted conversation.
-    const { rows, width } = this.measure();
-    const footprint = this.submitted ?? this.painted;
+    // rows used by either frame, but a failed write cannot supply conversation rows.
+    const geometry = this.measure();
+    const { rows } = geometry;
+    const footprint = this.submitted?.failed ? this.painted : this.submitted ?? this.painted;
     let out = SYNC_OFF;
-    if (footprint) {
+    if (this.submitted || this.painted) {
       const affected = new Set<number>();
       for (const frame of [this.painted, this.submitted]) {
         if (!frame) continue;
@@ -696,7 +740,7 @@ export class Screen {
         }
       }
       out += this.restoreRows([...affected].sort((a, b) => a - b),
-        footprint.viewport.slice(0, footprint.conversationHeight), width, true);
+        footprint?.viewport.slice(0, footprint.conversationHeight) ?? [], geometry, true);
     }
     out += this.cursorAfterLast(rows, footprint?.conversationHeight ?? 0) + SHOW_CURSOR + POP_TITLE + PASTE_OFF;
     try {

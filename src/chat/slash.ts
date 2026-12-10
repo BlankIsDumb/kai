@@ -16,7 +16,7 @@ import { formatPercent, formatUsd } from '../util/history.js';
 import { emptyAnswer, lastWrittenFiles, namedVersions, savedLine, saveWorkspace, titleForPull, workspaceLines } from '../util/workspace.js';
 import { completeAttachment, detachPaths, pathArgs, stagePaths } from './attachments.js';
 import { clipboardText, copyClipboard } from './clipboard.js';
-import { answerBlocks, lastAnswerFrom } from './last-answer.js';
+import { answerBlocks, copySource, lastAnswerFrom } from './last-answer.js';
 import { resolvePendingUsage, type ChatServices, type ChatState } from './turn.js';
 import type { ChatUI } from './ui.js';
 
@@ -324,20 +324,22 @@ export async function dispatchSlash(
       setting('Thinking: ' + (state.reasoning ? 'on' : 'off'));
       return;
     case 'copy': {
-      const answer = state.lastAnswer?.text;
-      if (!answer) { setting('Nothing to copy yet.'); return; }
-      let text = answer;
+      const answer = state.lastAnswer;
+      if (!answer?.text) { setting('Nothing to copy yet.'); return; }
+      const width = render.width();
+      const key = auth.http.redactionKey();
+      let text: string;
       let success = 'Copied the last answer';
-      if (arg !== undefined) {
-        const blocks = answerBlocks(state.lastAnswer, render.redact, render.width());
+      if (arg === undefined) text = copySource(answer, render.redact, width, key).source;
+      else {
+        const blocks = answerBlocks(answer, render.redact, width, key);
         if (args.length !== 1 || !/^\d+$/u.test(arg) || Number(arg) < 1) usage('/copy [1–' + blocks.length + ']');
         const block = blocks[Number(arg) - 1];
         if (!block) { setting('No code block ' + arg + ' in the last answer.'); return; }
-        text = block.text;
+        text = clipboardText(block.text, render.redact);
         success = 'Copied code block ' + Number(arg) + ' (' + (block.language ? block.language + ', ' : '') +
           block.lines + (block.lines === 1 ? ' line)' : ' lines)');
       }
-      text = clipboardText(text, render.redact);
       if (!text) { setting('Nothing to copy yet.'); return; }
       const unavailable = await copyClipboard(text, signal);
       if (!unavailable) setting(success);

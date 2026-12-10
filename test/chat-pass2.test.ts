@@ -129,6 +129,14 @@ test.each([
   expect(parser.push('\n').map(rowText)).toEqual(expectedCommit);
 });
 
+test('a tab-indented code continuation keeps its literal quote marker', () => {
+  const parser = new MarkdownParser({ width: () => 50, reasoning: false, hint: '' });
+  expect(parser.push('    code here\n').map(rowText)).toEqual(['  code here']);
+  expect(parser.push('\t> still code ')).toEqual([]);
+  expect.soft(parser.pendingProse()).toBeUndefined();
+  expect(parser.push('\n').map(rowText)).toEqual(['  > still code ']);
+});
+
 test('preview redacts before the cap, keeps ASCII release boundaries and honors late registrations', () => {
   const suffix = ' ordinary phrase ';
   const insideSecret = 'START fixtureLEAK ';
@@ -176,15 +184,38 @@ test('preview releases after stripping a complete CSI and withholds an unfinishe
   expect(render('ordinary fixture\x1b[1 qTOKEN text ')).toEqual(['ordinary [redacted] text']);
 });
 
-function captureHttp() {
+function captureHttp(onRedact?: (text: string) => void) {
   let http: Http;
   const redact = Http.prototype.redact;
   vi.spyOn(Http.prototype, 'redact').mockImplementation(function (this: Http, text) {
     http = this;
+    onRedact?.(text);
     return redact.call(this, text);
   });
   return (value: string) => http.hide(value);
 }
+
+test('answer and thinking redact a registered secret containing a control before preview and commit', async () => {
+  const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const hide = captureHttp();
+  const { chat, send, end } = await held(site, { reasoning: true });
+  hide('fixture\x07TOKEN');
+  for (const [event, id, label] of [[reason, 'thinking', 'thought'], [answer, 'text', 'answer']] as const) {
+    const from = chat.term.frames.length;
+    send(event(id, `${label} ordinary fixture`));
+    await chat.waitFor(screen => screen.includes(`${label} ordinary`));
+    send(event(id, '\x07TOKEN words '));
+    await chat.waitFor(screen => screen.includes(`${label} ordinary`) && screen.includes('words'));
+    expect.soft(await chat.view()).toContain(`${label} ordinary [redacted] words`);
+    send(event(id, '\n' + `${label} next line\n`));
+    await chat.waitFor(screen => screen.includes(`${label} next line`));
+    expect.soft(chat.term.frames.slice(from).map(frameText).join('\n')).not.toMatch(/ordinary fixture|TOKEN/u);
+  }
+  end();
+  await chat.within(settled, 'the redaction fixture turn to settle');
+  expect(await chat.quit()).toBe(0);
+});
 
 test('a spinner repaint redacts a late secret spanning wrapped thinking rows', async () => {
   const site = await fakeSite();
@@ -202,6 +233,54 @@ test('a spinner repaint redacts a late secret spanning wrapped thinking rows', a
   end();
   await chat.waitFor((_screen, all) => all.includes('· thought for') && all.includes('cost unkn'));
   await chat.within(settled, 'the reasoning turn to settle');
+  expect(await chat.quit()).toBe(0);
+});
+
+test('the thinking tail keeps fence context across the 4000-character cap', async () => {
+  const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const prefix = 'older ordinary paragraph';
+  const phrase = 'latest ordinary thought';
+  const replayed: string[] = [];
+  captureHttp(text => { if (text.includes(phrase)) replayed.push(text); });
+  const { chat, send, end } = await held(site, { reasoning: true });
+  send(reason('thinking', `${prefix}\r\n\r`));
+  send(reason('thinking', '\n~~~txt\n' + 'fenced fixture line\n'.repeat(240) + `~~~\n${phrase} `));
+  await chat.waitFor(screen => screen.includes('fenced fixture line'));
+  expect(await chat.view()).toContain(phrase);
+  expect(replayed.some(text => text.startsWith('~~~txt\n'))).toBe(true);
+  expect(replayed.some(text => text.startsWith(prefix))).toBe(false);
+  end();
+  await chat.within(settled, 'the capped thinking fixture to settle');
+  expect(await chat.quit()).toBe(0);
+});
+
+test('the thinking tail only rebuilds for a new delta or secret across spinner frames', async () => {
+  const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const prefix = 'ordinary thought fixtureTHINKING words\n';
+  let rebuilds = 0;
+  const hide = captureHttp(text => { if (text.startsWith(prefix)) rebuilds++; });
+  const { chat, send, end } = await held(site, { reasoning: true });
+  send(reason('thinking', prefix));
+  await chat.waitFor(screen => screen.includes('ordinary thought fixtureTHINKING words'));
+  const initial = rebuilds;
+  const from = chat.term.frames.length;
+  await chat.waitFor(() => new Set(chat.term.frames.slice(from).map(frame =>
+    /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?= thinking)/u.exec(frameText(frame))?.[0]).filter(Boolean)).size >= 3);
+  expect(initial).toBeGreaterThan(0);
+  expect.soft(rebuilds).toBe(initial);
+
+  hide('fixtureTHINKING');
+  const beforeHide = rebuilds;
+  await chat.waitFor(screen => screen.includes('ordinary thought [redacted] words'));
+  expect(rebuilds).toBeGreaterThan(beforeHide);
+  const beforeDelta = rebuilds;
+  send(reason('thinking', 'another ordinary thought '));
+  await chat.waitFor(screen => screen.includes('another ordinary thought'));
+  expect(rebuilds).toBeGreaterThan(beforeDelta);
+  end();
+  await chat.within(settled, 'the thinking cache fixture to settle');
   expect(await chat.quit()).toBe(0);
 });
 
@@ -284,6 +363,31 @@ test.each([
   expect(clipboardText(source, text => text)).toBe(expected);
 });
 
+test('copy keeps LF and Tab after interrupted ESC and still finds the next fence', async () => {
+  const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const source = 'ordinary line\x1b\n```txt\n\tblock bytes\n```\nnext\x1b(\tline\n';
+  site.options.events = sse(answer('one', source), '[DONE]');
+  const copies: ReturnType<typeof child>[] = [];
+  spawn.mockImplementation(() => {
+    const copy = child(0);
+    copies.push(copy);
+    return copy.proc;
+  });
+  const chat = await openFull(site);
+  await chat.ready();
+  chat.type('clipboard fixture\r');
+  await chat.within(settled, 'the clipboard fixture turn to settle');
+
+  chat.type('/copy\r');
+  await chat.waitFor(screen => screen.includes('Copied the last answer'));
+  expect.soft(copies[0]?.bytes().toString('utf8')).toBe('ordinary line\n```txt\n\tblock bytes\n```\nnext\tline\n');
+  chat.type('/copy 1\r');
+  await chat.waitFor(screen => /Copied code block 1|No code block 1/u.test(screen));
+  expect(copies[1]?.bytes().toString('utf8')).toBe('\tblock bytes\n');
+  expect(await chat.quit()).toBe(0);
+});
+
 test('copy numbers change with the answer width while the popup stays open', async () => {
   const site = await fakeSite();
   const settled = afterDispatchedTurn(site);
@@ -307,6 +411,37 @@ test('copy numbers change with the answer width while the popup stays open', asy
   const payloads = () => chat.term.oscPayloads.filter(payload => payload.startsWith('c;'));
   await chat.waitFor(() => payloads().length === 1);
   expect(Buffer.from(payloads()[0]!.slice(2), 'base64').toString('utf8')).toBe('root text\n');
+  expect(await chat.quit()).toBe(0);
+});
+
+test('copy popup reuses the sanitized answer on selection moves and rebuilds after secret registration', async () => {
+  const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const source = 'ordinary answer\n\n~~~txt\nfixtureCOPY text\n~~~\n\n~~~py\nsecond block\n~~~\n';
+  let rebuilds = 0;
+  const hide = captureHttp(text => { if (text === source) rebuilds++; });
+  site.options.events = sse(answer('one', source), '[DONE]');
+  const chat = await openFull(site);
+  await chat.ready();
+  chat.type('copy cache prompt\r');
+  await chat.within(settled, 'the copy cache fixture to settle');
+  const beforeOpen = rebuilds;
+  chat.type('/copy ');
+  await chat.waitFor(screen => screen.includes('› last answer') && screen.includes('txt · fixtureCOPY text'));
+  const initial = rebuilds;
+  expect(initial).toBeGreaterThan(beforeOpen);
+  for (const selection of [/› 1 +txt/u, /› 2 +py/u, /› last answer/u]) {
+    chat.type('\x1b[B');
+    await chat.waitFor(screen => selection.test(screen));
+  }
+  expect.soft(rebuilds).toBe(initial);
+
+  hide('fixtureCOPY');
+  const beforeHide = rebuilds;
+  chat.type('\x1b[B');
+  await chat.waitFor(screen => /› 1 +txt · \[redacted\] text/u.test(screen));
+  expect(rebuilds).toBeGreaterThan(beforeHide);
+  chat.type('\x03');
   expect(await chat.quit()).toBe(0);
 });
 

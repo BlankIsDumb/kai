@@ -296,6 +296,25 @@ test('Esc dismisses a popup across cursor movement and several streaming spinner
   } finally { ui.close(); }
 });
 
+test('a zero-match copy query lets Esc reach the streaming stop handler', async () => {
+  const { ui, stdin, term, timers } = withScreen(80, 24);
+  ui.attach({ title: '', model: 'fixture-model', effort: 'medium', usdMicros: 0, estimates: {}, pots: { weeklyUsd: 5 },
+    lastAnswer: { text: '~~~txt\nfixture block\n~~~\n', reasoning: [] } } as ChatState, 'fixture-list-cache.json');
+  try {
+    ui.setPhase('streaming');
+    ui.beginAnswer('fixture-model', false);
+    stdin.write('/copy ');
+    timers.advance(32);
+    expect((await term.viewport()).join('\n')).toContain('› last answer');
+    stdin.write('z');
+    timers.advance(32);
+    expect((await term.viewport()).join('\n')).not.toContain('↑↓ tab move');
+    stdin.write('\x1b');
+    timers.advance(80);
+    expect((await term.viewport()).join('\n')).toContain('Press Esc again to stop');
+  } finally { ui.close(); }
+});
+
 test('Enter refuses a newly registered secret in an already delivered entry before repaint', async () => {
   let secret = '';
   const { ui, stdin, term, timers } = withScreen(80, 24, undefined,

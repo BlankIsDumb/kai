@@ -554,6 +554,7 @@ export type MarkdownOptions = {
 export type FenceEvent = { kind: 'open'; info: string } | { kind: 'line'; text: string } | { kind: 'close' };
 type ParserOptions = Omit<MarkdownOptions, 'width' | 'style'> & {
   width: () => number; fenceEvent?: (event: FenceEvent) => void;
+  onRestart?: (offset: number) => void;
 };
 type Table = { header: Row[]; align: Alignment[]; body: Row[][]; chars: number; headingChars: number; drawn: boolean; owner?: ListLevel };
 const tableStart = /^ {0,3}\|/;
@@ -645,6 +646,7 @@ const openTags = ['<thinking>', '<think>'];
 
 export class MarkdownParser {
   private chunks: string[] = [];
+  private sourceLength = 0;
   private probe = '';
   private probeOpen = true;
   private pendingCR = false;
@@ -703,7 +705,9 @@ export class MarkdownParser {
   private emit(row: Row) {
     this.hasRows = true;
     this.lastBlank = row.length === 0;
-    this.rows.push(row);
+    // The restart tracker discards root output. Quote children still pass
+    // rows to their parent so its blank-row bookkeeping sees them.
+    if (this.depth || !this.options.onRestart) this.rows.push(row);
   }
 
   private beginThinking(tag: string) {
@@ -811,7 +815,8 @@ export class MarkdownParser {
 
   /** Read the current source line without advancing a block, inline hold, or pending CR. */
   pendingProse(): PendingProse | undefined {
-    return this.pendingLine(stripPendingControls(this.chunks.join('')));
+    const redact = this.options.redact ?? identity;
+    return this.pendingLine(redact(stripPendingControls(redact(this.chunks.join('')))));
   }
 
   private pendingLine(source: string): PendingProse | undefined {
@@ -830,6 +835,12 @@ export class MarkdownParser {
     };
     const quote = this.quotePrefix(rendered);
     const quoted = this.quoteLine(rendered, indent, false, quote);
+    const list = listStart.exec(rendered);
+    const owner = this.paragraph?.owner ?? this.listAt(indent);
+    // As in classify(), a continuation can stay in an existing quote, but
+    // indented code takes ownership before a new quote can open.
+    if (!quoted && (this.code && indent >= this.code.column ||
+        !list && !this.paragraph && indent >= (owner?.contentColumn ?? 0) + 4)) return;
     if (quoted || quote) {
       const owner = quoted ? this.quote?.owner : this.listAt(indent);
       const child = quoted ? this.quote!.child : this.quoteChild(owner);
@@ -842,9 +853,6 @@ export class MarkdownParser {
         indent: { hang: hang + inner.indent.hang, quote: 1 + inner.indent.quote },
         padding: ' '.repeat(hang) + '│ ' + (inner.padding ?? '') };
     }
-    const list = listStart.exec(rendered);
-    const owner = this.paragraph?.owner ?? this.listAt(indent);
-    if (!list && (this.code && indent >= this.code.column || !this.paragraph && indent >= (owner?.contentColumn ?? 0) + 4)) return;
     const content = list ? list[3]! : bare;
     if (fenceStart.test(rendered) || atxStart.test(content) || ruleLine.test(content) || setextLine.test(content) ||
         tableStart.test(content) || this.displayBoundary(content) || wholeTag(content.trimEnd())) return;
@@ -876,13 +884,24 @@ export class MarkdownParser {
     else this.line(text, source.length, sourceBreak);
   }
 
+  private restartAt(offset: number) {
+    const { onRestart } = this.options;
+    if (onRestart && !this.thinking && !this.fence && !this.candidate && !this.table && !this.display &&
+        !this.lateClosers.size && !this.lateBareClosers.size && !this.quote && !this.lists.length &&
+        !this.paragraph && !this.code && !this.hold && !this.comment) onRestart(offset);
+  }
+
   push(delta: string) {
     if (this.ended || !delta) return [];
+    const offset = this.sourceLength;
+    const tracking = !this.depth && this.options.onRestart !== undefined;
+    if (tracking) this.sourceLength += delta.length;
     let start = 0;
     if (this.pendingCR) {
       this.pendingCR = false;
       this.complete(true);
       if (delta[0] === '\n') start = 1;
+      if (tracking) this.restartAt(offset + start);
     }
     const breaks = /[\r\n]/g;
     breaks.lastIndex = start;
@@ -895,6 +914,7 @@ export class MarkdownParser {
       }
       if (match[0] === '\r' && delta[start] === '\n') start++;
       this.complete(true);
+      if (tracking) this.restartAt(offset + start);
       breaks.lastIndex = start;
     }
     this.append(delta.slice(start));

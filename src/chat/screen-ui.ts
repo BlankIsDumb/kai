@@ -27,7 +27,7 @@ const realTimers: Timers = {
 const lineControls = /[\x00-\x1f\x7f-\x9f\p{Zl}\p{Zp}]/gu;
 
 type Activity = { label: string; status: string | undefined; timer: boolean; start: number };
-type Prompt = { question: string; drawn: boolean; answer: (yes: boolean) => void };
+type Prompt = { question: string; drawnAt?: number; answer: (yes: boolean) => void };
 type DoublePress = { key: 'escape' | 'ctrl-c'; at: number };
 export type ScreenUIOptions = {
   redact: (text: string) => string; quiet?: boolean; theme: Theme; longWords: LongWords; widthSetting: WidthSetting;
@@ -102,7 +102,7 @@ export class ScreenUI implements ChatUI {
     this.timers = options.timers ?? realTimers;
     this.terminalStyle = themeStyle(options.theme, io.stdout);
     this.screen = new Screen({
-      output: { write: data => io.stdout.write(data) },
+      output: io.stdout,
       size: () => ({ columns: io.stdout.columns, rows: io.stdout.rows }),
       paint: row => paint(row, this.terminalStyle),
       redact: this.redact,
@@ -557,7 +557,6 @@ export class ScreenUI implements ChatUI {
         signal.addEventListener('abort', abort, { once: true });
         this.prompt = {
           question: this.metadata(question),
-          drawn: false,
           answer: yes => {
             signal.removeEventListener('abort', abort);
             this.prompt = undefined;
@@ -567,7 +566,7 @@ export class ScreenUI implements ChatUI {
         this.phase = 'confirming';
         this.press = undefined;
         // Take ownership of the keys now, but arm normal answers only after a
-        // frame containing this prompt was written at the current geometry.
+        // frame containing this prompt has reached the stream at the current geometry.
         try {
           this.screen.flushNow();
         } catch (error) {
@@ -591,7 +590,7 @@ export class ScreenUI implements ChatUI {
       if (event.name === 'ctrl-d') this.onExit?.();
       return true;
     }
-    if (!prompt.drawn || !this.screen.hasCurrentFrame || this.screen.size.tier === 'none') return false;
+    if (!this.screen.hasCurrentFrame(prompt.drawnAt)) return false;
     if (event.type === 'text') {
       const first = event.text[0]!;
       if (first === 'y' || first === 'Y') prompt.answer(true);
@@ -866,7 +865,9 @@ export class ScreenUI implements ChatUI {
     this.updateTitle();
     if (g.tier === 'none') return { rows: [] };
     const prompt = this.prompt;
-    const onDraw = prompt && (() => { prompt.drawn = true; });
+    const onDraw = prompt && ((generation: number) => {
+      if (this.prompt === prompt) prompt.drawnAt = generation;
+    });
     const width = g.width;
     const status = redactRow(this.statusRow(width), this.redact);
     if (g.tier === 'minimal') {

@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { geometry, Screen, sliceRow, splitRow, type Geometry } from '../src/tui/screen.js';
+import { geometry, Screen, sliceRow, splitRow, SYNC_ON, HIDE_CURSOR, type Geometry } from '../src/tui/screen.js';
 import { rowText, type Row } from '../src/render/width.js';
 import { emulator, manualTimers, numbered, plainRows } from './tui-harness.js';
 
@@ -34,6 +34,7 @@ function setup(columns: number, rows: number, textRows = 1, options: Partial<Con
 }
 
 const liveRows = (g: Geometry, textRows: number) => box(textRows)(g).rows.map(rowText);
+const resizePrefix = (rows: number) => SYNC_ON + HIDE_CURSOR + '\x1b[1;1H' + '\x1b[2K\r\n'.repeat(rows);
 
 test('geometry tiers follow the viewport rows and columns', () => {
   expect(geometry(80, 24)).toEqual({ rows: 24, columns: 80, width: 79, tier: 'normal' });
@@ -223,6 +224,147 @@ test('resize repaints only the viewport rows: 80→50→100 columns and 24→12�
   screen.append(plainRows(['tiny']));
   screen.flushNow();
   expect(await term.viewport()).toEqual(['after', 'tiny', '']);
+});
+
+test('a streaming 100→40→100 drag ending at the original size resets each viewport row before replay', async () => {
+  const { term, screen, timers } = setup(100, 24);
+  await term.seed(24);
+  const header = 'kai chat | new chat';
+  const before = [header, 'first ' + 'a'.repeat(64), 'second ' + 'b'.repeat(64)];
+  const during = ['third ' + 'c'.repeat(64), 'fourth ' + 'd'.repeat(64)];
+  screen.start();
+  screen.append(plainRows(before));
+  screen.flushNow();
+  await term.resize(40, 24);
+  screen.resized();
+  const frames = term.frames.length;
+  screen.append(plainRows(during.slice(0, 1)));
+  timers.advance(60);
+  await term.resize(100, 24);
+  screen.resized();
+  screen.append(plainRows(during.slice(1)));
+  timers.advance(99);
+  expect(term.frames).toHaveLength(frames);
+  timers.advance(1);
+  const view = await term.viewport();
+  expect(view).toEqual([...before, ...during, ...Array(15).fill(''), ...liveRows(geometry(100, 24), 1)]);
+  expect(view.filter(line => line.includes(header))).toEqual([header]);
+  expect(term.frames.at(-1)).not.toMatch(/\x1b\[[23]J/);
+  expect((await term.scrollback()).slice(0, 24)).toEqual(numbered('shell', 24));
+  expect(term.frames.at(-1)?.startsWith(resizePrefix(24))).toBe(true);
+});
+
+test('resize breaks soft-wrap joins even when erasing cells retains the wrap flag', async () => {
+  const { term, screen, timers } = setup(100, 24, 1, {
+    live: () => ({ rows: plainRows(['status']), cursor: { row: 0, col: 0 } }),
+  });
+  // xterm 6 normally resets its continuation flag on EL2. Keep it to model
+  // the retained reflow metadata, using xterm's own reflow and line feeds.
+  type BufferLine = { isWrapped: boolean };
+  const { _core: { _inputHandler: handler } } = term.term as unknown as {
+    _core: { _inputHandler: {
+      _activeBuffer: { ybase: number; y: number; lines: { get(index: number): BufferLine } };
+      eraseInLine(params: { params: number[] }): boolean;
+    } };
+  };
+  const keepWrap = term.term.parser.registerCsiHandler({ final: 'K' }, params => {
+    if (params[0] !== 2) return false;
+    const buffer = handler._activeBuffer;
+    const line = buffer.lines.get(buffer.ybase + buffer.y);
+    const wrapped = line.isWrapped;
+    const handled = handler.eraseInLine({ params: [2] });
+    line.isWrapped = wrapped;
+    return handled;
+  });
+  try {
+    const rows = ['LEFT ' + 'a'.repeat(35), 'RIGHT ' + 'b'.repeat(64), 'kai chat | new chat'];
+    const hasWrapped = () => {
+      const buffer = term.term.buffer.active;
+      return Array.from({ length: 24 }, (_, y) => buffer.getLine(buffer.baseY + y)?.isWrapped).some(Boolean);
+    };
+    screen.start();
+    screen.append(plainRows(rows));
+    screen.flushNow();
+    await term.resize(40, 24);
+    expect(hasWrapped()).toBe(true);
+    screen.resized();
+    screen.append(plainRows(['streamed']));
+    timers.advance(100);
+    const narrow = await term.viewport();
+    expect(hasWrapped()).toBe(false);
+    await term.resize(100, 24);
+    // Check reflow before kai's next repaint can cover a join.
+    expect((await term.viewport()).filter(Boolean)).toEqual(narrow.filter(Boolean));
+    screen.resized();
+    timers.advance(100);
+    expect(await term.viewport()).toEqual([...rows, 'streamed', ...Array(19).fill(''), 'status']);
+  } finally {
+    keepWrap.dispose();
+  }
+});
+
+test('close during resize runs the row reset and drains appends and clear in order', async () => {
+  const { term, screen, timers } = setup(100, 24, 1, {
+    live: () => ({ rows: plainRows(['status']), cursor: { row: 0, col: 0 } }),
+  });
+  await term.seed(24);
+  screen.start();
+  screen.append(plainRows(['first']));
+  screen.flushNow();
+  await term.resize(40, 24);
+  screen.resized();
+  screen.append(plainRows(['before clear']));
+  screen.clear();
+  screen.append(plainRows(['after clear']));
+  screen.close(plainRows(['Session']));
+  expect((await term.scrollback()).filter(Boolean)).toEqual([...numbered('shell', 24), 'first', 'before clear']);
+  expect((await term.viewport()).filter(Boolean)).toEqual(['after clear', 'Session']);
+  expect(timers.pending()).toBe(0);
+  expect(term.frames.at(-1)?.startsWith(resizePrefix(24))).toBe(true);
+});
+
+test('a resize overtaking frame composition skips the stale write and replays the pending operations', async () => {
+  const size = { columns: 100, rows: 24 };
+  let overtake = false;
+  const { term, screen, timers } = setup(100, 24, 1, {
+    size: () => size,
+    live: () => ({ rows: plainRows(['status']), cursor: { row: 0, col: 0 } }),
+    paint: row => {
+      if (overtake) size.columns = 40;
+      return rowText(row);
+    },
+  });
+  screen.start();
+  screen.append(plainRows(['first']));
+  screen.flushNow();
+  const frames = term.frames.length;
+  overtake = true;
+  screen.append(plainRows(['before clear']));
+  screen.clear();
+  expect(term.frames).toHaveLength(frames);
+  overtake = false;
+  screen.append(plainRows(['after clear']));
+  await term.resize(40, 24);
+  timers.advance(100);
+  expect((await term.scrollback()).filter(Boolean)).toEqual(['first', 'before clear']);
+  expect((await term.viewport()).slice(0, 2)).toEqual(['after clear', '']);
+  expect(term.frames.at(-1)?.startsWith(resizePrefix(24))).toBe(true);
+});
+
+test('a value registered during resize is redacted before a buffered row first paints', async () => {
+  const secret = 'synthetic-late-secret';
+  let registered = false;
+  const { term, screen, timers } = setup(80, 24, 1, {
+    redact: text => registered ? text.replaceAll(secret, '[redacted]') : text,
+  });
+  screen.start();
+  await term.resize(40, 24);
+  screen.resized();
+  screen.append([[{ text: 'row synthetic-late-', styles: ['bold'] }, { text: 'secret' }]]);
+  registered = true;
+  timers.advance(100);
+  expect(term.frames.join('')).not.toContain(secret);
+  expect((await term.viewport())[0]).toBe('row [redacted]');
 });
 
 test('/clear pushes a full viewport into the scrollback without the frame and starts again at the top', async () => {

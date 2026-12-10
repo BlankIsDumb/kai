@@ -46,6 +46,16 @@ test('ESC ESC is Esc then a new sequence', () => {
   expect(events).toEqual([key('escape'), key('down'), text('x')]);
 });
 
+test('consuming a held Esc leaves the Esc from the next chunk deliverable', () => {
+  const { keys, events, timers } = decoder(event => event.type === 'key' && event.name === 'escape');
+  keys.write('\x1b');
+  timers.advance(20);
+  keys.write('\x1b');
+  expect(events).toEqual([key('escape')]);
+  timers.advance(50);
+  expect(events).toEqual([key('escape'), key('escape')]);
+});
+
 test.each([false, true])('supported Alt chords and unknown chords (split: %s)', split => {
   const { keys, events } = decoder();
   for (const chord of ['b', 'f', '\x7f', '\b', '\r', 'q', '\x03', '\n', '\t']) {
@@ -100,6 +110,30 @@ test('the start of a paste marker can be consumed by an overlong CSI', () => {
   const { keys, events } = decoder();
   keys.write('\x1b[' + '0'.repeat(30) + start + 'a');
   expect(events).toEqual([text('200~a')]);
+});
+
+test.each([false, true])('burst detection resumes after a chord or overlong CSI (split: %s)', split => {
+  const suffix = 'first\n\x04second';
+  const chord = decoder();
+  if (split) chord.keys.write('\x1b');
+  chord.keys.write((split ? '' : '\x1b') + 'b' + suffix);
+  expect(chord.events).toEqual([key('left', { alt: true })]);
+  chord.timers.advance(30);
+  expect(chord.events).toEqual([key('left', { alt: true }), paste(suffix)]);
+
+  const discard = decoder();
+  const prefix = '\x1b[' + '0'.repeat(32);
+  if (split) discard.keys.write(prefix);
+  discard.keys.write((split ? '' : prefix) + '\x03A' + suffix);
+  discard.timers.advance(30);
+  expect(discard.events).toEqual([paste(suffix)]);
+});
+
+test('escape bytes do not make a preceding Enter look like pasted text', () => {
+  const { keys, events, timers } = decoder();
+  keys.write('\r\x1bb');
+  timers.advance(30);
+  expect(events).toEqual([key('enter'), key('left', { alt: true })]);
 });
 
 test('typed CR is Enter, LF is a new line, CR LF together is one Enter; a pasted CRLF is text', () => {
@@ -186,14 +220,13 @@ test('EOF delivers a pending Esc and a pending burst, then EOF; teardown clears 
 });
 
 test('the handler can drop the rest of a chunk while paste framing is still tracked', () => {
-  // Answering a prompt with y drops the rest of that chunk: here a paste start marker. The pasted y in the next
-  // chunk is still a paste.
+  // The paste starts in the answering chunk even though both markers span chunks.
   const { keys, events } = decoder(event => event.type === 'text' && event.text.startsWith('y'));
   keys.write('y' + start.slice(0, 4));
   keys.write(start.slice(4) + 'y' + end.slice(0, 5));
   keys.write(end.slice(5));
   keys.write('y\r');
-  expect(events).toEqual([text('y'), paste('y'), text('y')]);
+  expect(events).toEqual([text('y'), text('y')]);
 });
 
 test('discarding a chunk also drops its deferred Esc and completed escape prefix', () => {
@@ -215,13 +248,22 @@ test('discarding a batch still tracks a paste, but drops its deferred payload', 
   expect(events).toEqual([text('y'), text('a')]);
 });
 
+test('a paste belongs to its start marker even when its first UTF-8 character and end marker are split', () => {
+  const { keys, events } = decoder(event => event.type === 'text' && event.text === 'y');
+  const emoji = Buffer.from('😀');
+  keys.write(Buffer.concat([Buffer.from('y' + start), emoji.subarray(0, 2)]));
+  keys.write(Buffer.concat([emoji.subarray(2), Buffer.from(end.slice(0, 5))]));
+  keys.write(end.slice(5) + '\x04');
+  expect(events).toEqual([text('y'), key('ctrl-d')]);
+});
+
 test('a deferred burst keeps the discard decision of the chunk that started it', () => {
   const { keys, events, timers } = decoder(event => event.type === 'paste' && event.text === 'first\nburst');
   keys.write('first\nburst');
   keys.write(start + end + 'second\nburst');
   timers.advance(30);
   keys.write('a');
-  expect(events).toEqual([paste('first\nburst'), text('a')]);
+  expect(events).toEqual([paste('first\nburst'), paste('second\nburst'), text('a')]);
 });
 
 test('a deferred UTF-8 character retains its chunk discard without dropping the following text', () => {

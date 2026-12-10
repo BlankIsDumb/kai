@@ -22,6 +22,7 @@ export type Timers = {
 
 // A held sequence can outlive delivery of the chunk that started it.
 type Source = { discarded: boolean };
+type HeldText = { text: string; source: Source };
 type Batch = { source: Source; events: { event: KeyEvent; source: Source }[] };
 
 const realTimers: Timers = {
@@ -74,16 +75,15 @@ export class KeyDecoder {
   private readonly timers: Timers;
   private readonly escMs: number;
   // An incomplete escape sequence waiting for its next byte.
-  private pendingEscape?: { text: string; source: Source };
+  private pendingEscape?: HeldText;
   private escapeTimer: unknown;
   // An overlong CSI being dropped through its final byte.
   private discarding = false;
-  private paste: string[] | undefined;
-  private pasteSource?: Source;
+  private paste?: { parts: string[]; source: Source };
   private endHold = '';
   private burst?: { parts: string[]; source: Source };
   private burstTimer: unknown;
-  private markerHold = '';
+  private markerHold?: HeldText;
   private markerTimer: unknown;
   private batch?: Batch;
   private ended = false;
@@ -130,9 +130,9 @@ export class KeyDecoder {
     this.clearTimers();
     this.burst = undefined;
     this.paste = undefined;
-    this.pasteSource = this.pendingEscape = undefined;
+    this.pendingEscape = this.markerHold = undefined;
     this.utf8Source = undefined;
-    this.markerHold = this.endHold = '';
+    this.endHold = '';
   }
 
   private clearTimers() {
@@ -149,9 +149,9 @@ export class KeyDecoder {
     try { work(); } finally { this.batch = outer; }
     for (const { event, source } of batch.events) {
       if (event.type === 'eof') this.deliver(event);
-      else if (!this.destroyed && !batch.source.discarded && !source.discarded && this.deliver(event) === true) {
+      else if (!this.destroyed && !source.discarded && this.deliver(event) === true) {
+        // The chunk that completed decoding can also contain fresh input.
         source.discarded = true;
-        batch.source.discarded = true;
       }
     }
   }
@@ -189,40 +189,38 @@ export class KeyDecoder {
     if (!text) return;
     while (text) {
       if (this.paste) {
+        const paste = this.paste;
         const combined = this.endHold + text;
         this.endHold = '';
         const index = combined.indexOf(pasteEnd);
         if (index < 0) {
           const hold = partialMarker(combined, pasteEnd);
           const part = combined.slice(0, combined.length - hold);
-          if (part) {
-            this.pasteSource ??= this.source;
-            this.paste.push(part);
-          }
+          if (part) paste.parts.push(part);
           this.endHold = combined.slice(combined.length - hold);
           return;
         }
-        this.paste.push(combined.slice(0, index));
-        const pasted = normalizePaste(this.paste.join(''));
+        paste.parts.push(combined.slice(0, index));
+        const pasted = normalizePaste(paste.parts.join(''));
         this.paste = undefined;
-        if (pasted) this.emit({ type: 'paste', text: pasted }, this.pasteSource);
-        this.pasteSource = undefined;
+        if (pasted) this.emit({ type: 'paste', text: pasted }, paste.source);
         text = combined.slice(index + pasteEnd.length);
         continue;
       }
       const pending = this.pendingEscape;
-      const combined = (pending?.text ?? '') + this.markerHold + text;
+      const held = pending ?? this.markerHold;
+      const combined = (held?.text ?? '') + text;
       this.pendingEscape = undefined;
-      this.markerHold = '';
+      this.markerHold = undefined;
       this.cancel('escapeTimer');
       this.cancel('markerTimer');
       const index = combined.indexOf(pasteStart);
       if (index < 0) {
-        this.typed(combined, true, pending?.source);
+        this.keys(combined, false, pending?.source, held);
         return;
       }
       this.finishBurst();
-      this.typed(combined.slice(0, index), false, pending?.source);
+      this.keys(combined.slice(0, index), true, pending?.source);
       if (this.discarding) {
         // The apparent marker's '[' is the final byte of the overlong CSI.
         // Its remaining bytes belong to normal input.
@@ -231,48 +229,47 @@ export class KeyDecoder {
         text = combined.slice(index + 2);
         continue;
       }
-      this.paste = [];
+      // The marker's first byte owns the paste, even if the payload starts
+      // in another chunk or begins with a held UTF-8 character.
+      this.paste = { parts: [], source: held && index < held.text.length ? held.source : this.source };
       text = combined.slice(index + pasteStart.length);
     }
   }
 
-  private typed(text: string, fallback: boolean, escapeSource?: Source) {
-    if (!text) return;
-    // Escape chords and CSI discard can contain control bytes that would otherwise start a burst.
-    const escape = text.indexOf(ESC);
-    const beforeEscape = this.discarding ? '' : escape < 0 ? text : text.slice(0, escape);
-    const lineBreak = fallback && /\r\n?|\n/.exec(beforeEscape);
-    // A tab followed by printable text can start a paste burst. A lone or trailing Tab is a key.
-    const pastedTab = fallback && /\t[^\x00-\x1f\x7f-\x9f]/.test(beforeEscape);
-    if (fallback && (this.burst || pastedTab || (lineBreak && lineBreak.index + lineBreak[0].length < text.length))) {
-      const hold = partialMarker(text, pasteStart);
-      this.discarding = false;
-      (this.burst ??= { parts: [], source: this.source }).parts.push(text.slice(0, text.length - hold));
-      this.schedule('burstTimer', burstMs, () => this.finishBurst());
-      if (hold) {
-        this.markerHold = text.slice(text.length - hold);
-        this.schedule('markerTimer', burstMs, () => this.flushMarker());
-      }
-      return;
+  private captureBurst(text: string, start: number, held?: HeldText) {
+    if (!this.burst) {
+      const escape = text.indexOf(ESC, start);
+      const ordinary = text.slice(start, escape < 0 ? text.length : escape);
+      const lineBreak = /\r\n?|\n/.exec(ordinary);
+      // A tab followed by printable text can start a burst. A lone or trailing Tab is a key.
+      const pastedTab = /\t[^\x00-\x1f\x7f-\x9f]/.test(ordinary);
+      if (!pastedTab && !(lineBreak && lineBreak.index + lineBreak[0].length < ordinary.length)) return false;
     }
-    this.keys(text, !fallback, escapeSource);
+    const end = text.length - partialMarker(text, pasteStart);
+    (this.burst ??= { parts: [], source: this.source }).parts.push(text.slice(start, end));
+    this.schedule('burstTimer', burstMs, () => this.finishBurst());
+    if (end < text.length) {
+      this.markerHold = { text: text.slice(end), source: held && end < held.text.length ? held.source : this.source };
+      this.schedule('markerTimer', burstMs, () => this.flushMarker());
+    }
+    return true;
   }
 
   private flushMarker() {
     const marker = this.markerHold;
-    this.markerHold = '';
+    this.markerHold = undefined;
     if (!marker) return;
     if (this.burst) {
-      this.burst.parts.push(marker);
+      this.burst.parts.push(marker.text);
       this.schedule('burstTimer', burstMs, () => this.finishBurst());
-    } else this.keys(marker, false);
+    } else this.keys(marker.text, false, marker.source);
   }
 
   private finishBurst() {
     this.cancel('burstTimer');
     if (this.markerHold && this.burst) {
-      this.burst.parts.push(this.markerHold);
-      this.markerHold = '';
+      this.burst.parts.push(this.markerHold.text);
+      this.markerHold = undefined;
       this.cancel('markerTimer');
     }
     const burst = this.burst;
@@ -298,13 +295,17 @@ export class KeyDecoder {
   }
 
   // final: no more bytes can complete a trailing sequence (a paste marker or the end of input follows).
-  private keys(text: string, final: boolean, escapeSource?: Source) {
+  private keys(text: string, final: boolean, escapeSource?: Source, held?: HeldText) {
+    if (!text) return;
+    // Once recognized, a burst owns its continuation bytes.
+    if (!final && this.burst && this.captureBurst(text, 0, held)) return;
     let run = '';
     const flush = () => {
       if (run) this.emit({ type: 'text', text: run });
       run = '';
     };
     let i = 0;
+    let checkBurst = !final;
     while (i < text.length) {
       if (this.discarding) {
         let j = i;
@@ -316,6 +317,7 @@ export class KeyDecoder {
         this.discarding = false;
         this.cancel('escapeTimer');
         i = j + 1;
+        checkBurst = !final;
         continue;
       }
       const char = text[i]!;
@@ -323,7 +325,14 @@ export class KeyDecoder {
         flush();
         i = this.escape(text, i, final, (i === 0 ? escapeSource : undefined) ?? this.source);
         if (i < 0) return;
+        checkBurst = !final;
         continue;
+      }
+      // Start looking for paste conditions only in ordinary input, including
+      // the suffix after a chord or the final byte of a discarded CSI.
+      if (checkBurst) {
+        checkBurst = false;
+        if (this.captureBurst(text, i, held)) return;
       }
       if (char === '\r' && text[i + 1] === '\n') {
         flush();

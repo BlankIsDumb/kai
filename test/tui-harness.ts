@@ -19,14 +19,17 @@ export function emulator(columns: number, rows: number) {
     });
   }
   let chain = Promise.resolve();
-  const feed = (data: string) => {
-    chain = chain.then(() => new Promise<void>(done => term.write(data, done)));
+  const feed = (data: string, callback?: () => void) => {
+    chain = chain.then(() => new Promise<void>(done => term.write(data, () => {
+      callback?.();
+      done();
+    })));
   };
   const output = {
-    write(data: string | Uint8Array) {
+    write(data: string | Uint8Array, callback?: (error?: Error | null) => void) {
       const text = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
       frames.push(text);
-      feed(text);
+      feed(text, callback);
       return true;
     },
   };

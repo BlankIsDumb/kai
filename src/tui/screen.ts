@@ -3,14 +3,15 @@ import { graphemeWidth, rowText, segments, type Row, type Span } from '../render
 import type { Timers } from './keys.js';
 
 // The full interface's writer. Finished rows go to the terminal's normal scrollback; only a live region at the
-// bottom of the viewport is redrawn. Every drawn row is positioned absolutely and cleared first; the only \n bytes
-// are scrolls, written with the cursor on the last viewport row.
+// bottom of the viewport is redrawn. Every drawn row is positioned absolutely and cleared first. Line feeds
+// scroll at the last viewport row or reset soft-wrap metadata during a resize.
 
 export type Tier = 'normal' | 'minimal' | 'none';
 export type Geometry = { rows: number; columns: number; width: number; tier: Tier };
-export type LiveFrame = { rows: Row[]; cursor?: { row: number; col: number }; onDraw?: () => void };
+export type LiveFrame = { rows: Row[]; cursor?: { row: number; col: number }; onDraw?: (generation: number) => void };
 type Physical = { id: number; start: number; row: Row };
-type Output = { write(data: string): unknown };
+type WriteCallback = (error?: Error | null) => void;
+type Output = { write(data: string, callback?: WriteCallback): unknown };
 
 export const SYNC_ON = '\x1b[?2026h';
 export const SYNC_OFF = '\x1b[?2026l';
@@ -120,14 +121,14 @@ export class Screen {
   private readonly resizeMs: number;
   private geometry: Geometry;
   // Keep the latest 500 logical rows and any older rows still in the viewport.
-  private readonly model = new Map<number, Row>();
+  private model = new Map<number, Row>();
   private nextId = 0;
   // The physical conversation rows in the viewport, top-aligned from row 1.
   private viewport: Physical[] = [];
   private padding = 0;
   private liveHeight = 0;
   private pending: (Row | typeof clearViewport)[] = [];
-  private painted?: { geometry: Geometry; liveHeight: number; conversationHeight: number };
+  private painted?: { geometry: Geometry; liveHeight: number; conversationHeight: number; generation: number };
   private overlay: Row[] | undefined;
   private overlayDrawn = 0;
   private overlayChanged = false;
@@ -136,6 +137,7 @@ export class Screen {
   private frameTimer: unknown;
   private resizeTimer: unknown;
   private lastFrame = -Infinity;
+  private resizeGeneration = 0;
   private resizing = false;
   private composing = false;
   private invalid = false;
@@ -153,10 +155,9 @@ export class Screen {
 
   get isClosed() { return this.closed; }
   get size() { return this.geometry; }
-  get hasCurrentFrame() {
-    if (!this.painted || this.resizing || this.invalid) return false;
-    const { rows, columns } = this.measure();
-    return rows === this.painted.geometry.rows && columns === this.painted.geometry.columns;
+  hasCurrentFrame(generation?: number) {
+    return generation === this.resizeGeneration && generation === this.painted?.generation &&
+      !this.resizing && !this.invalid && this.geometryMatches();
   }
 
   private measure() {
@@ -164,16 +165,25 @@ export class Screen {
     return geometry(size.columns ?? 80, size.rows ?? 24);
   }
 
+  private geometryMatches() {
+    const { rows, columns } = this.measure();
+    return rows === this.geometry.rows && columns === this.geometry.columns;
+  }
+
   /** Takes the screen: the current viewport is pushed into the scrollback untouched (nothing is erased). */
   start() {
     if (this.started || this.closed) return;
     this.started = true;
-    this.geometry = this.measure();
-    const { rows } = this.geometry;
     this.viewport = [];
     this.liveHeight = 0;
-    this.padding = rows;
-    this.write(PUSH_TITLE + PASTE_ON + SYNC_ON + HIDE_CURSOR + this.at(rows, 1) + '\n'.repeat(rows) + SYNC_OFF);
+    let out: string;
+    do {
+      this.geometry = this.measure();
+      const { rows } = this.geometry;
+      this.padding = rows;
+      out = PUSH_TITLE + PASTE_ON + SYNC_ON + HIDE_CURSOR + this.at(rows, 1) + '\n'.repeat(rows) + SYNC_OFF;
+    } while (!this.geometryMatches());
+    this.write(out);
     this.rememberPainted();
   }
 
@@ -235,6 +245,8 @@ export class Screen {
 
   resized() {
     if (this.closed || !this.started) return;
+    this.resizeGeneration++;
+    this.invalid = true;
     this.resizing = true;
     this.cancelFrame();
     if (this.resizeTimer !== undefined) this.timers.clearTimeout(this.resizeTimer);
@@ -242,7 +254,6 @@ export class Screen {
       this.resizeTimer = undefined;
       this.resizing = false;
       this.overlay = undefined;
-      this.invalid = true;
       this.flushScheduled();
     }, this.resizeMs);
   }
@@ -251,11 +262,50 @@ export class Screen {
   flushNow() {
     if (this.closed || !this.started || this.resizing) return;
     this.cancelFrame();
-    const { out, live, title } = this.frame();
-    this.write(SYNC_ON + HIDE_CURSOR + out);
+    if (this.painted?.generation === this.resizeGeneration && !this.geometryMatches()) {
+      this.resized();
+      return;
+    }
+    const composed = this.composeAtCurrentSize(() => this.frame());
+    if (!composed) {
+      if (!this.resizing) this.resized();
+      return;
+    }
+    const { generation, frame: { out, live, title } } = composed;
+    const onDraw = live.onDraw;
+    this.trimModel();
+    this.write(SYNC_ON + HIDE_CURSOR + out, onDraw && (error => {
+      if (!error && !this.closed && generation === this.resizeGeneration) onDraw(generation);
+    }));
     this.titleShown = title;
-    this.rememberPainted();
-    live.onDraw?.();
+    this.rememberPainted(generation);
+  }
+
+  private composeAtCurrentSize<T>(compose: () => T) {
+    const generation = this.resizeGeneration;
+    const { geometry, viewport, padding, liveHeight, pending, nextId, overlay, overlayDrawn, overlayChanged } = this;
+    const viewLength = viewport.length;
+    // A repaint can update existing logical rows through redaction. Ordinary
+    // frames only add new IDs, and scrolling replaces the viewport array.
+    const model = this.invalid ? new Map(this.model) : undefined;
+    const frame = compose();
+    if (generation === this.resizeGeneration && this.geometryMatches()) return { frame, generation };
+
+    // No bytes were submitted. Keep the pre-frame viewport and pending
+    // appends (including /clear) so the resize can compose them again.
+    if (model) this.model = model;
+    else for (let id = nextId; id < this.nextId; id++) this.model.delete(id);
+    viewport.length = viewLength;
+    this.geometry = geometry;
+    this.viewport = viewport;
+    this.padding = padding;
+    this.liveHeight = liveHeight;
+    this.pending = pending;
+    this.nextId = nextId;
+    this.overlay = overlay;
+    this.overlayDrawn = overlayDrawn;
+    this.overlayChanged = overlayChanged;
+    this.invalid = true;
   }
 
   private schedule() {
@@ -275,8 +325,9 @@ export class Screen {
     }
   }
 
-  private rememberPainted() {
-    this.painted = { geometry: this.geometry, liveHeight: this.liveHeight, conversationHeight: this.viewport.length };
+  private rememberPainted(generation = this.resizeGeneration) {
+    this.painted = { geometry: this.geometry, liveHeight: this.liveHeight, conversationHeight: this.viewport.length,
+      generation };
   }
 
   private cancelFrame() {
@@ -284,10 +335,10 @@ export class Screen {
     this.frameTimer = undefined;
   }
 
-  private write(data: string) {
+  private write(data: string, callback?: WriteCallback) {
     this.lastFrame = this.now();
     try {
-      this.options.output.write(data);
+      this.options.output.write(data, callback);
     } catch (error) {
       // The terminal may not have what kai thinks it has: repaint everything on the next frame.
       this.invalid = true;
@@ -304,6 +355,8 @@ export class Screen {
   }
 
   private physical(row: Row): Physical[] {
+    // The registry may have changed while this logical row was buffered.
+    row = redactRow(row, this.options.redact);
     const id = this.nextId++;
     this.model.set(id, row);
     return splitRow(row, this.geometry.width).map(part => ({ id, start: part.start, row: part.row }));
@@ -321,7 +374,7 @@ export class Screen {
   private scroll(s: number) {
     if (s <= 0) return '';
     const out = this.restoreOverlay() + this.clearLive() + this.at(this.geometry.rows, 1) + '\n'.repeat(s);
-    this.viewport.splice(0, s);
+    this.viewport = this.viewport.slice(s);
     return out;
   }
 
@@ -463,6 +516,14 @@ export class Screen {
     return out;
   }
 
+  private repaintAtCurrentSize(live: LiveFrame) {
+    // Windows Terminal's EL2 keeps the stored wrap flag. A hard CRLF clears
+    // it, and the last one scrolls a blank row into the existing history.
+    const reset = this.painted?.generation !== this.resizeGeneration
+      ? this.at(1, 1) + (CLEAR_ROW + '\r\n').repeat(this.geometry.rows) : '';
+    return reset + this.repaint(live);
+  }
+
   private frame() {
     let out = '';
     const repaint = this.invalid;
@@ -476,7 +537,7 @@ export class Screen {
     }
     if (repaint) {
       this.invalid = false;
-      out += this.repaint(live);
+      out += this.repaintAtCurrentSize(live);
     }
     const height = Math.min(live.rows.length, this.geometry.rows);
     // A closed or changed overlay, or rows arriving under it: put the covered rows back first.
@@ -484,7 +545,6 @@ export class Screen {
     this.overlayChanged = false;
     out += this.resizeLive(height);
     out += this.flushPending();
-    this.trimModel();
     const top = this.geometry.rows - height + 1;
     live.rows.slice(0, height).forEach((row, index) => {
       out += this.draw(top + index, splitRow(row, this.geometry.width)[0]!.row);
@@ -512,30 +572,41 @@ export class Screen {
       this.closed = true;
       return;
     }
-    let out = SYNC_ON + HIDE_CURSOR;
     try {
-      if (this.resizing || this.invalid) {
-        this.resizing = false;
-        this.invalid = false;
-        this.geometry = this.measure();
-        out += this.repaint({ rows: [] });
+      this.resizing = false;
+      if (!this.geometryMatches()) {
+        this.resizeGeneration++;
+        this.invalid = true;
       }
-      out += this.flushPending();
-      out += this.restoreOverlay();
-      this.overlay = undefined;
-      out += this.resizeLive(0);
-      for (const row of finalRows) this.pending.push(row);
-      out += this.flushPending();
-      out += this.cursorAfterLast();
-      out += SYNC_OFF + SHOW_CURSOR + POP_TITLE + PASTE_OFF;
+      let composed = this.composeAtCurrentSize(() => this.closeFrame(finalRows));
+      while (!composed) {
+        this.resizeGeneration++;
+        composed = this.composeAtCurrentSize(() => this.closeFrame(finalRows));
+      }
       this.closed = true;
-      this.write(out);
+      this.write(composed.frame);
       this.restored = true;
     } catch (error) {
       this.closed = true;
       this.restoreSync();
       throw error;
     }
+  }
+
+  private closeFrame(finalRows: readonly Row[]) {
+    let out = SYNC_ON + HIDE_CURSOR;
+    if (this.invalid) {
+      this.invalid = false;
+      this.geometry = this.measure();
+      out += this.repaintAtCurrentSize({ rows: [] });
+    }
+    out += this.flushPending();
+    out += this.restoreOverlay();
+    this.overlay = undefined;
+    out += this.resizeLive(0);
+    for (const row of finalRows) this.pending.push(row);
+    out += this.flushPending();
+    return out + this.cursorAfterLast() + SYNC_OFF + SHOW_CURSOR + POP_TITLE + PASTE_OFF;
   }
 
   private cursorAfterLast(rows = this.geometry.rows, conversationHeight = this.viewport.length) {

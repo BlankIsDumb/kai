@@ -167,13 +167,12 @@ export async function openFull(site: Site, flags: Partial<Parameters<typeof chat
   const stdout = Object.assign(sized, {
     isTTY: true,
     getColorDepth: () => 24,
-    write(data: string) {
+    write(data: string, callback?: (error?: Error | null) => void) {
       if (!failed && failWrite?.(data)) {
         failed = true;
         throw new Error('Synthetic write failure');
       }
-      term.output.write(data);
-      return true;
+      return term.output.write(data, callback);
     },
   });
   const stderr = Object.assign(new PassThrough(), { isTTY: true });

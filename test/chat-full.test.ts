@@ -2,7 +2,7 @@ import { appendFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, expect, test, vi } from 'vitest';
 import { Http } from '../src/api/http.js';
@@ -56,11 +56,17 @@ afterEach(async () => {
 const textOf = (site: Awaited<ReturnType<typeof fakeSite>>) => site.chats.map(chat => chat.message.parts.at(-1)?.text);
 const lines = async (chat: Awaited<ReturnType<typeof openFull>>) => (await chat.term.all()).map(line => line.trimEnd());
 
-function withScreen(columns: number, rows: number) {
+function withScreen(columns: number, rows: number, holdWrite?: (bytes: string, write: () => void) => void) {
   const term = emulator(columns, rows);
   const timers = manualTimers();
   const stdin = new PassThrough();
-  const stdout = Object.assign(new EventEmitter(), { write: term.output.write });
+  const stdout = holdWrite ? new Writable({
+    highWaterMark: 1,
+    write(chunk: Buffer, _encoding, done) {
+      const bytes = chunk.toString();
+      holdWrite(bytes, () => { term.output.write(bytes, done); });
+    },
+  }) : Object.assign(new EventEmitter(), { write: term.output.write });
   Object.defineProperties(stdout, {
     columns: { get: () => term.size.columns }, rows: { get: () => term.size.rows },
   });
@@ -433,6 +439,48 @@ test('an attachment prompt during resize ignores y until its frame is written at
     expect((await term.viewport()).join('\n')).toContain('Attach the fixture anyway? [y/N]');
     stdin.write('y');
     expect(await answer).toBe(true);
+  } finally {
+    ui.beginClosing();
+    ui.close();
+  }
+});
+
+test.each([false, true])('a confirmation waits for delivery of its current frame (resize: %s)', async resizePrompt => {
+  const oldWrite = deferred();
+  const newWrite = deferred();
+  const held: (() => void)[] = [];
+  const { ui, stdin, term, timers, resize } = withScreen(80, 24, (bytes, write) => {
+    if (bytes.includes('Attach the fixture anyway?')) {
+      held.push(write);
+      (held.length === 1 ? oldWrite : newWrite).resolve();
+    } else write();
+  });
+  const answered = vi.fn();
+  try {
+    const answer = ui.confirm('Attach the fixture anyway?', new AbortController().signal);
+    void answer.then(answered);
+    await oldWrite.promise;
+    expect((await term.viewport()).join('\n')).not.toContain('[y/N]');
+    stdin.write('y');
+    await delay(0);
+    expect(answered).not.toHaveBeenCalled();
+    if (resizePrompt) {
+      await resize(40);
+      await resize(80);
+      timers.advance(100);
+      held[0]!();
+      await newWrite.promise;
+      // The old frame's bytes have arrived at the original dimensions, but
+      // the generation that repainted the viewport is still backpressured.
+      expect((await term.viewport()).join('\n')).toContain('[y/N]');
+      stdin.write('y');
+      await delay(0);
+      expect(answered).not.toHaveBeenCalled();
+    }
+    held.at(-1)!();
+    await term.settle();
+    stdin.write('n');
+    expect(await answer).toBe(false);
   } finally {
     ui.beginClosing();
     ui.close();

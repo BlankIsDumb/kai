@@ -30,13 +30,15 @@ export function hasSavedCharge(messages: Message[], ids: readonly (string | null
 }
 
 export async function readUsageSnapshot(read: (signal: AbortSignal) => Promise<Message[]>,
-  charged: (messages: Message[]) => boolean, signal: AbortSignal, initial?: Message[]) {
+  charged: (messages: Message[]) => boolean, signal: AbortSignal, initial?: Message[],
+  onSnapshot?: (messages: Message[]) => void) {
   const readOnce = () => {
     signal.throwIfAborted();
     return abortable(read(signal), signal);
   };
   // An unsuccessful first read follows the caller's existing error path.
   let messages = initial ?? await readOnce();
+  onSnapshot?.(messages);
   for (let n = 0; n < tuning.usageRereads && !signal.aborted && !charged(messages); n++) {
     try {
       await abortable(delay(tuning.usageRereadMs, undefined, { signal }), signal);
@@ -45,6 +47,7 @@ export async function readUsageSnapshot(read: (signal: AbortSignal) => Promise<M
       // A failed reread leaves the last successful snapshot available for accounting.
       break;
     }
+    onSnapshot?.(messages);
   }
   return { messages, cutShort: signal.aborted };
 }

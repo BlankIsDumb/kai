@@ -208,8 +208,10 @@ test('the default config overview matches the displayed text and effective JSON'
   expect((await run({ action: 'overview' })).stdout).toBe([
     'Config: ' + paths().configFile, '', 'Defaults', '  model       gpt-6-1-sol', '  effort      medium',
     '  max cost    none', '  weekly cap  20%', '  web         off', '', 'Profiles (use with --profile <name>)',
-    '  reviewer    gpt-6-1-sol · high', '  cheap       gpt-6-luna · low', '', 'Chat', '  autopull      off', '  confirm cost  on', '',
-    'Display', '  markdown    on', '  theme       default', '  long words  keep', '', 'Sign-in', '  username    not saved', '',
+    '  reviewer    gpt-6-1-sol · high', '  cheap       gpt-6-luna · low', '', 'Chat', '  autopull      off', '  confirm cost  on',
+    '  ui            full', '',
+    'Display', '  markdown    on', '  theme       default', '  long words  keep', '  width       auto', '', 'Sign-in',
+    '  username    not saved', '',
     'Change a setting: kai config set <key> <value> · all keys: kai config keys · step by step: kai config edit', '',
   ].join('\n'));
   expect(payload(await run({ action: 'overview' }, true))).toEqual(defaults());
@@ -236,7 +238,7 @@ test('list, get and keys render aligned human rows or raw JSON, and get names mi
   await set('profiles.coder', '{"maxCost":20,"web":true}');
   expect(payload(await run({ action: 'list' }, true))).toEqual(await read());
   const { stdout } = await run({ action: 'list' });
-  expect(stdout).toMatch(/^auth\.username +none\nchat\.autopull +off\nchat\.confirmCost +on\ndefaults\.effort +medium\n/);
+  expect(stdout).toMatch(/^auth\.username +none\nchat\.autopull +off\nchat\.confirmCost +on\nchat\.ui +full\ndefaults\.effort +medium\n/);
   expect(stdout).toMatch(/profiles\.coder\.maxCost +20% \*\nprofiles\.coder\.web +on \*\n/);
   expect(stdout).toMatch(/\n\n\* changed from the default\n$/);
   expect(stdout).not.toContain('profiles.reviewer.maxCost');
@@ -256,7 +258,7 @@ test('list, get and keys render aligned human rows or raw JSON, and get names mi
 test('display.markdown merges into older config and is visible, validated and resettable', async () => {
   const { configFile } = paths();
   await writeFile(configFile, '{"chat":{"autopull":true}}');
-  expect((await read()).display).toEqual({ markdown: true, theme: 'default', longWords: 'keep' });
+  expect((await read()).display).toEqual({ markdown: true, theme: 'default', longWords: 'keep', width: 'auto' });
   expect((await run({ action: 'list' })).stdout).toMatch(/^display\.markdown +on$/mu);
   expect((await get('display.markdown')).stdout).toBe('on\n');
   expect(payload(await run({ action: 'keys' }, true))).toContainEqual(expect.objectContaining({
@@ -521,4 +523,74 @@ test('display.longWords shares its choices across validation, keys and the edito
   menus('Back', 'Done');
   await run({ action: 'edit' });
   expect((await read()).display.longWords).toBe('break');
+});
+
+test('chat.ui loads, sets and rejects other values, and the editor offers its choices', async () => {
+  const { configFile } = paths();
+  expect((await get('chat.ui')).stdout).toBe('full\n');
+  expect((await run({ action: 'keys' })).stdout).toMatch(/chat\.ui +full, line +full/u);
+  await writeFile(configFile, '{"chat":{"ui":"line"}}');
+  expect((await read()).chat.ui).toBe('line');
+  await writeFile(configFile, '{"chat":{"ui":"fancy"}}');
+  await expect(read()).rejects.toMatchObject({ message: 'chat.ui must be full, line.' });
+  await writeFile(configFile, '{}');
+  for (const bad of ['', 'Full ', 'box']) {
+    await expect(set('chat.ui', bad)).rejects.toMatchObject({ message: 'chat.ui must be full, line.' });
+  }
+  expect((await set('chat.ui', 'line')).stdout).toBe('chat.ui: full → line\n');
+  expect((await read()).chat.ui).toBe('line');
+  withTty(true, true);
+  menus('Chat', /^ui /);
+  vi.mocked(select).mockImplementationOnce(async ({ choices }) => {
+    expect(choices.map(choice => 'name' in choice && choice.name)).toEqual(['full', 'line']);
+    return 'full';
+  });
+  menus('Back', 'Done');
+  await run({ action: 'edit' });
+  expect((await read()).chat.ui).toBe('full');
+});
+
+test('display.width accepts auto, full or 40–400 on load and set, and rejects blank, fractional, 39 and 401', async () => {
+  const { configFile } = paths();
+  expect((await get('display.width')).stdout).toBe('auto\n');
+  expect((await run({ action: 'keys' })).stdout).toMatch(/display\.width +auto, full or 40–400 +auto/u);
+  for (const [stored, value] of [['"full"', 'full'], ['100', 100], ['40', 40], ['400', 400]] as const) {
+    await writeFile(configFile, '{"display":{"width":' + stored + '}}');
+    expect((await read()).display.width).toBe(value);
+  }
+  for (const stored of ['""', '99.5', '39', '401', '"wide"', 'null']) {
+    await writeFile(configFile, '{"display":{"width":' + stored + '}}');
+    await expect(read()).rejects.toMatchObject({ message: 'display.width must be auto, full or 40–400.' });
+  }
+  await writeFile(configFile, '{}');
+  for (const bad of ['', '  ', '99.5', '39', '401', 'none', '"100"']) {
+    await expect(set('display.width', bad)).rejects.toMatchObject({ message: 'display.width must be auto, full or 40–400.' });
+  }
+  expect((await set('display.width', '100')).stdout).toBe('display.width: auto → 100\n');
+  expect((await read()).display.width).toBe(100);
+  expect((await set('display.width', 'FULL')).stdout).toBe('display.width: 100 → full\n');
+  expect((await set('display.width', 'auto')).stdout).toBe('display.width: full → auto\n');
+  expect((await unset('display.width')).stdout).toBe('display.width: auto → auto (default)\n');
+});
+
+test('display.width round-trips auto, full and 100 through the editor; empty input keeps the current value', async () => {
+  withTty(true, true);
+  const typed: string[] = [];
+  for (const value of ['100', 'full', '', 'auto']) {
+    menus('Display', /^width /);
+    vi.mocked(input).mockImplementationOnce(async ({ message, validate }) => {
+      expect(message).toBe('width (auto, full or 40–400)');
+      expect(await validate?.('39')).toBe('display.width must be auto, full or 40–400.');
+      expect(await validate?.('')).toBe(true);
+      typed.push(value);
+      return value;
+    });
+    menus('Back', 'Done');
+    const { stdout } = await run({ action: 'edit' });
+    const expected = { '100': 'display.width: auto → 100\n', full: 'display.width: 100 → full\n',
+      '': 'display.width: full → full\n', auto: 'display.width: full → auto\n' }[value];
+    expect(stdout).toBe(expected);
+  }
+  expect(typed).toEqual(['100', 'full', '', 'auto']);
+  expect((await read()).display.width).toBe('auto');
 });

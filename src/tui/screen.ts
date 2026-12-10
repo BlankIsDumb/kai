@@ -1,0 +1,576 @@
+import { redactRow } from '../render/markdown.js';
+import { graphemeWidth, rowText, segments, type Row, type Span } from '../render/width.js';
+import type { Timers } from './keys.js';
+
+// The full interface's writer. Finished rows go to the terminal's normal scrollback; only a live region at the
+// bottom of the viewport is redrawn. Every drawn row is positioned absolutely and cleared first; the only \n bytes
+// are scrolls, written with the cursor on the last viewport row.
+
+export type Tier = 'normal' | 'minimal' | 'none';
+export type Geometry = { rows: number; columns: number; width: number; tier: Tier };
+export type LiveFrame = { rows: Row[]; cursor?: { row: number; col: number }; onDraw?: () => void };
+type Physical = { id: number; start: number; row: Row };
+type Output = { write(data: string): unknown };
+
+export const SYNC_ON = '\x1b[?2026h';
+export const SYNC_OFF = '\x1b[?2026l';
+export const HIDE_CURSOR = '\x1b[?25l';
+export const SHOW_CURSOR = '\x1b[?25h';
+export const PUSH_TITLE = '\x1b[22;0t';
+export const POP_TITLE = '\x1b[23;0t';
+export const PASTE_ON = '\x1b[?2004h';
+export const PASTE_OFF = '\x1b[?2004l';
+const CLEAR_ROW = '\x1b[2K';
+const controls = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+const maxModelRows = 500;
+const clearViewport = Symbol('clear viewport');
+
+const realTimers: Timers = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/** Layout tiers by viewport size: the box and status bar; one input row and the status bar; nothing. */
+export function geometry(columns: number, rows: number): Geometry {
+  columns = Math.max(1, Math.floor(columns || 0));
+  rows = Math.max(1, Math.floor(rows || 0));
+  const tier: Tier = rows <= 2 || columns < 20 ? 'none' : rows < 8 ? 'minimal' : 'normal';
+  return { rows, columns, width: Math.max(1, columns - 1), tier };
+}
+
+/**
+ * Splits a logical row into physical rows of at most `width` cells at grapheme boundaries, keeping all content.
+ * A grapheme wider than the whole row (or a control character) is drawn as ·. `start` is the code-unit offset of
+ * each physical row in the logical row's text.
+ */
+export function splitRow(row: Row, width: number): { start: number; row: Row }[] {
+  width = Math.max(1, width);
+  const out: { start: number; row: Row }[] = [];
+  let current: Span[] = [];
+  let used = 0;
+  let start = 0;
+  let pieceIndex = 0;
+  let pieceOffset = 0;
+  let lastPiece = -1;
+  for (const { segment, index } of segments(rowText(row))) {
+    const cells = graphemeWidth(segment);
+    const replace = controls.test(segment) || cells > width;
+    const shownWidth = replace ? 1 : cells;
+    if (used + shownWidth > width && used > 0) {
+      out.push({ start, row: current });
+      current = [];
+      lastPiece = -1;
+      used = 0;
+      start = index;
+    }
+    // Decide the physical row for the whole grapheme, then copy its styled pieces.
+    for (let remaining = segment.length; remaining > 0;) {
+      const piece = row[pieceIndex]!;
+      const take = Math.min(remaining, piece.text.length - pieceOffset);
+      const text = replace ? (remaining === segment.length && take > 0 ? '·' : '')
+        : piece.text.slice(pieceOffset, pieceOffset + take);
+      if (text) {
+        if (lastPiece === pieceIndex) current.at(-1)!.text += text;
+        else current.push(piece.styles?.length ? { text, styles: piece.styles } : { text });
+        lastPiece = pieceIndex;
+      }
+      remaining -= take;
+      pieceOffset += take;
+      if (pieceOffset === piece.text.length) {
+        pieceIndex++;
+        pieceOffset = 0;
+      }
+    }
+    used += shownWidth;
+  }
+  out.push({ start, row: current });
+  return out;
+}
+
+/** The part of a row from a code-unit offset of its text. */
+export function sliceRow(row: Row, from: number): Row {
+  if (from <= 0) return row;
+  const out: Row = [];
+  let offset = 0;
+  for (const piece of row) {
+    const end = offset + piece.text.length;
+    if (end > from) out.push({ ...piece, text: piece.text.slice(Math.max(0, from - offset)) });
+    offset = end;
+  }
+  return out;
+}
+
+export type ScreenOptions = {
+  output: Output;
+  size: () => { columns?: number; rows?: number };
+  paint: (row: Row) => string;
+  redact?: (text: string) => string;
+  live: (geometry: Geometry) => LiveFrame;
+  timers?: Timers;
+  now?: () => number;
+  frameMs?: number;
+  resizeMs?: number;
+  onError?: (error: unknown) => void;
+};
+
+export class Screen {
+  private readonly timers: Timers;
+  private readonly now: () => number;
+  private readonly frameMs: number;
+  private readonly resizeMs: number;
+  private geometry: Geometry;
+  // Keep the latest 500 logical rows and any older rows still in the viewport.
+  private readonly model = new Map<number, Row>();
+  private nextId = 0;
+  // The physical conversation rows in the viewport, top-aligned from row 1.
+  private viewport: Physical[] = [];
+  private padding = 0;
+  private liveHeight = 0;
+  private pending: (Row | typeof clearViewport)[] = [];
+  private painted?: { geometry: Geometry; liveHeight: number; conversationHeight: number };
+  private overlay: Row[] | undefined;
+  private overlayDrawn = 0;
+  private overlayChanged = false;
+  private title: string | undefined;
+  private titleShown: string | undefined;
+  private frameTimer: unknown;
+  private resizeTimer: unknown;
+  private lastFrame = -Infinity;
+  private resizing = false;
+  private composing = false;
+  private invalid = false;
+  private started = false;
+  private closed = false;
+  private restored = false;
+
+  constructor(private readonly options: ScreenOptions) {
+    this.timers = options.timers ?? realTimers;
+    this.now = options.now ?? (() => Date.now());
+    this.frameMs = options.frameMs ?? 16;
+    this.resizeMs = options.resizeMs ?? 100;
+    this.geometry = this.measure();
+  }
+
+  get isClosed() { return this.closed; }
+  get size() { return this.geometry; }
+  get hasCurrentFrame() {
+    if (!this.painted || this.resizing || this.invalid) return false;
+    const { rows, columns } = this.measure();
+    return rows === this.painted.geometry.rows && columns === this.painted.geometry.columns;
+  }
+
+  private measure() {
+    const size = this.options.size();
+    return geometry(size.columns ?? 80, size.rows ?? 24);
+  }
+
+  /** Takes the screen: the current viewport is pushed into the scrollback untouched (nothing is erased). */
+  start() {
+    if (this.started || this.closed) return;
+    this.started = true;
+    this.geometry = this.measure();
+    const { rows } = this.geometry;
+    this.viewport = [];
+    this.liveHeight = 0;
+    this.padding = rows;
+    this.write(PUSH_TITLE + PASTE_ON + SYNC_ON + HIDE_CURSOR + this.at(rows, 1) + '\n'.repeat(rows) + SYNC_OFF);
+    this.rememberPainted();
+  }
+
+  append(rows: readonly Row[]) {
+    if (this.closed) return;
+    for (const row of rows) this.pending.push(row);
+    this.schedule();
+  }
+
+  /** The live region's content changed. */
+  invalidate() {
+    if (this.closed) return;
+    this.schedule();
+  }
+
+  setTitle(title: string) {
+    if (this.closed) return;
+    this.title = title;
+    if (!this.composing && title !== this.titleShown) this.schedule();
+  }
+
+  openOverlay(rows: readonly Row[]) {
+    if (this.closed) return;
+    this.overlay = rows.slice();
+    this.overlayChanged = true;
+    this.schedule();
+  }
+
+  closeOverlay() {
+    if (!this.overlay) return;
+    this.overlay = undefined;
+    this.schedule();
+  }
+
+  /** /clear: the viewport (after the frame is cleared) goes to the scrollback; the model is kept. */
+  clear() {
+    if (this.closed || !this.started) return;
+    // During a resize, the clear waits in the same stream as the appends.
+    this.pending.push(clearViewport);
+    this.overlay = undefined;
+    this.flushNow();
+  }
+
+  private pushViewport() {
+    let out = this.restoreOverlay() + this.clearLive();
+    const { rows } = this.geometry;
+    out += this.at(rows, 1) + '\n'.repeat(rows);
+    this.viewport = [];
+    this.padding = rows - this.liveHeight;
+    return out;
+  }
+
+  /** Ctrl+L: repaint the viewport from the model and redraw the live region. */
+  redraw() {
+    if (this.closed || !this.started) return;
+    this.invalid = true;
+    this.flushNow();
+  }
+
+  resized() {
+    if (this.closed || !this.started) return;
+    this.resizing = true;
+    this.cancelFrame();
+    if (this.resizeTimer !== undefined) this.timers.clearTimeout(this.resizeTimer);
+    this.resizeTimer = this.timers.setTimeout(() => {
+      this.resizeTimer = undefined;
+      this.resizing = false;
+      this.overlay = undefined;
+      this.invalid = true;
+      this.flushScheduled();
+    }, this.resizeMs);
+  }
+
+  /** Draws now (not coalesced). */
+  flushNow() {
+    if (this.closed || !this.started || this.resizing) return;
+    this.cancelFrame();
+    const { out, live, title } = this.frame();
+    this.write(SYNC_ON + HIDE_CURSOR + out);
+    this.titleShown = title;
+    this.rememberPainted();
+    live.onDraw?.();
+  }
+
+  private schedule() {
+    if (!this.started || this.closed || this.resizing || this.frameTimer !== undefined) return;
+    const wait = Math.max(0, this.lastFrame + this.frameMs - this.now());
+    this.frameTimer = this.timers.setTimeout(() => {
+      this.frameTimer = undefined;
+      this.flushScheduled();
+    }, wait);
+  }
+
+  private flushScheduled() {
+    try {
+      this.flushNow();
+    } catch (error) {
+      this.options.onError?.(error);
+    }
+  }
+
+  private rememberPainted() {
+    this.painted = { geometry: this.geometry, liveHeight: this.liveHeight, conversationHeight: this.viewport.length };
+  }
+
+  private cancelFrame() {
+    if (this.frameTimer !== undefined) this.timers.clearTimeout(this.frameTimer);
+    this.frameTimer = undefined;
+  }
+
+  private write(data: string) {
+    this.lastFrame = this.now();
+    try {
+      this.options.output.write(data);
+    } catch (error) {
+      // The terminal may not have what kai thinks it has: repaint everything on the next frame.
+      this.invalid = true;
+      throw error;
+    }
+  }
+
+  private at(row: number, column: number) {
+    return '\x1b[' + row + ';' + column + 'H';
+  }
+
+  private draw(y: number, row: Row | undefined) {
+    return this.at(y, 1) + CLEAR_ROW + (row?.length ? this.options.paint(row) : '');
+  }
+
+  private physical(row: Row): Physical[] {
+    const id = this.nextId++;
+    this.model.set(id, row);
+    return splitRow(row, this.geometry.width).map(part => ({ id, start: part.start, row: part.row }));
+  }
+
+  private trimModel() {
+    const first = this.viewport[0]?.id ?? Infinity;
+    for (const id of this.model.keys()) {
+      if (this.model.size <= maxModelRows || id >= first) break;
+      this.model.delete(id);
+    }
+  }
+
+  // Scroll by s: the top s viewport rows enter the terminal's scrollback.
+  private scroll(s: number) {
+    if (s <= 0) return '';
+    const out = this.restoreOverlay() + this.clearLive() + this.at(this.geometry.rows, 1) + '\n'.repeat(s);
+    this.viewport.splice(0, s);
+    return out;
+  }
+
+  private clearLive() {
+    let out = '';
+    const { rows } = this.geometry;
+    for (let y = rows - this.liveHeight + 1; y <= rows; y++) out += this.at(y, 1) + CLEAR_ROW;
+    return out;
+  }
+
+  private rowAt(y: number) {
+    return y <= this.viewport.length ? this.viewport[y - 1]?.row : undefined;
+  }
+
+  private restoreOverlay() {
+    if (!this.overlayDrawn) return '';
+    let out = '';
+    const bottom = this.geometry.rows - this.liveHeight;
+    for (let y = bottom - this.overlayDrawn + 1; y <= bottom; y++) out += this.draw(y, this.rowAt(y));
+    this.overlayDrawn = 0;
+    return out;
+  }
+
+  private drawOverlay() {
+    if (!this.overlay?.length) return '';
+    const bottom = this.geometry.rows - this.liveHeight;
+    const height = Math.min(this.overlay.length, bottom);
+    let out = '';
+    const shown = this.overlay.slice(this.overlay.length - height);
+    shown.forEach((row, index) => {
+      out += this.draw(bottom - height + 1 + index, splitRow(row, this.geometry.width)[0]!.row);
+    });
+    this.overlayDrawn = height;
+    return out;
+  }
+
+  // Appends rows in batches of at most rows − L: into the padding when it has room, else scrolling first.
+  private appendPhysical(rows: Physical[]) {
+    let out = '';
+    let index = 0;
+    while (index < rows.length) {
+      const room = Math.max(1, this.geometry.rows - this.liveHeight);
+      const batch = rows.slice(index, index + room);
+      index += batch.length;
+      const b = batch.length;
+      if (b <= this.padding) {
+        const top = this.viewport.length + 1;
+        batch.forEach((row, k) => { out += this.draw(top + k, row.row); });
+        this.padding -= b;
+      } else {
+        out += this.scroll(b - this.padding);
+        const top = this.geometry.rows - this.liveHeight - b + 1;
+        batch.forEach((row, k) => { out += this.draw(top + k, row.row); });
+        this.padding = 0;
+      }
+      this.viewport.push(...batch);
+    }
+    return out;
+  }
+
+  private flushPending() {
+    const pending = this.pending;
+    this.pending = [];
+    let out = '';
+    let batch: Physical[] = [];
+    for (const row of pending) {
+      if (row === clearViewport) {
+        out += this.appendPhysical(batch) + this.pushViewport();
+        batch = [];
+      } else {
+        for (const part of this.physical(row)) batch.push(part);
+      }
+    }
+    return out + this.appendPhysical(batch);
+  }
+
+  // Moves the live region to a new height: growth takes padding first and scrolls for the rest; a shrink adds
+  // padding (the released rows are cleared).
+  private resizeLive(height: number) {
+    const g = height - this.liveHeight;
+    if (!g) return '';
+    let out = this.restoreOverlay();
+    if (g > 0) {
+      const take = Math.min(this.padding, g);
+      this.padding -= take;
+      if (g > take) out += this.scroll(g - take);
+    } else {
+      const { rows } = this.geometry;
+      for (let y = rows - this.liveHeight + 1; y <= rows - height; y++) out += this.at(y, 1) + CLEAR_ROW;
+      this.padding -= g;
+    }
+    this.liveHeight = height;
+    return out;
+  }
+
+  // Repaints the viewport's own rows top-aligned at the current geometry; rows that no longer fit are appended
+  // so the oldest scroll into the scrollback.
+  private repaint(live: LiveFrame) {
+    const first = this.viewport[0];
+    const ids = [...this.model.keys()];
+    const rows: Physical[] = [];
+    const redact = this.options.redact;
+    if (first) {
+      for (const id of ids) {
+        if (id < first.id) continue;
+        const original = this.model.get(id)!;
+        const row = redactRow(original, redact);
+        let from = id === first.id ? first.start : 0;
+        if (redact && row !== original) {
+          if (from > 0) {
+            // Rebase the viewport start on the safe prefix. If it fell inside a new
+            // redaction, stop at the replacement instead of cutting past it.
+            const prefix = redact(rowText(original).slice(0, from));
+            const safe = rowText(row);
+            from = 0;
+            for (const { segment, index } of segments(safe)) {
+              if (!prefix.startsWith(segment, index)) break;
+              from = index + segment.length;
+            }
+          }
+          this.model.set(id, row);
+        }
+        for (const part of splitRow(sliceRow(row, from), this.geometry.width)) {
+          rows.push({ id, start: from + part.start, row: part.row });
+        }
+      }
+    }
+    const { rows: height } = this.geometry;
+    const area = Math.max(0, height - live.rows.length);
+    let out = '';
+    const shown = rows.slice(0, area);
+    shown.forEach((row, index) => { out += this.draw(index + 1, row.row); });
+    for (let y = shown.length + 1; y <= height; y++) out += this.at(y, 1) + CLEAR_ROW;
+    this.viewport = shown;
+    this.liveHeight = live.rows.length;
+    this.padding = area - shown.length;
+    this.overlayDrawn = 0;
+    if (rows.length > shown.length) out += this.appendPhysical(rows.slice(shown.length));
+    return out;
+  }
+
+  private frame() {
+    let out = '';
+    const repaint = this.invalid;
+    if (repaint) this.geometry = this.measure();
+    this.composing = true;
+    let live: LiveFrame;
+    try {
+      live = this.options.live(this.geometry);
+    } finally {
+      this.composing = false;
+    }
+    if (repaint) {
+      this.invalid = false;
+      out += this.repaint(live);
+    }
+    const height = Math.min(live.rows.length, this.geometry.rows);
+    // A closed or changed overlay, or rows arriving under it: put the covered rows back first.
+    if (this.overlayDrawn && (!this.overlay || this.overlayChanged || this.pending.length)) out += this.restoreOverlay();
+    this.overlayChanged = false;
+    out += this.resizeLive(height);
+    out += this.flushPending();
+    this.trimModel();
+    const top = this.geometry.rows - height + 1;
+    live.rows.slice(0, height).forEach((row, index) => {
+      out += this.draw(top + index, splitRow(row, this.geometry.width)[0]!.row);
+    });
+    if (this.overlay && !this.overlayDrawn) out += this.drawOverlay();
+    const title = this.title;
+    if (title !== undefined && title !== this.titleShown) {
+      out += '\x1b]0;' + title + '\x07';
+    }
+    const cursor = live.cursor && height ? this.at(top + live.cursor.row, live.cursor.col + 1) + SHOW_CURSOR : '';
+    return { out: out + cursor + SYNC_OFF, live, title };
+  }
+
+  /**
+   * The close sequence's screen part: flush committed rows, cancel frames, close any overlay and clear the live
+   * region, write the final rows (the session line), put the cursor at column 1 of the row after the last written
+   * row, end synchronized output, show the cursor, pop the title and disable bracketed paste. Idempotent.
+   */
+  close(finalRows: readonly Row[] = []) {
+    if (this.closed) return;
+    this.cancelFrame();
+    if (this.resizeTimer !== undefined) this.timers.clearTimeout(this.resizeTimer);
+    this.resizeTimer = undefined;
+    if (!this.started) {
+      this.closed = true;
+      return;
+    }
+    let out = SYNC_ON + HIDE_CURSOR;
+    try {
+      if (this.resizing || this.invalid) {
+        this.resizing = false;
+        this.invalid = false;
+        this.geometry = this.measure();
+        out += this.repaint({ rows: [] });
+      }
+      out += this.flushPending();
+      out += this.restoreOverlay();
+      this.overlay = undefined;
+      out += this.resizeLive(0);
+      for (const row of finalRows) this.pending.push(row);
+      out += this.flushPending();
+      out += this.cursorAfterLast();
+      out += SYNC_OFF + SHOW_CURSOR + POP_TITLE + PASTE_OFF;
+      this.closed = true;
+      this.write(out);
+      this.restored = true;
+    } catch (error) {
+      this.closed = true;
+      this.restoreSync();
+      throw error;
+    }
+  }
+
+  private cursorAfterLast(rows = this.geometry.rows, conversationHeight = this.viewport.length) {
+    const next = conversationHeight + 1;
+    if (next <= rows) return this.at(next, 1);
+    // The viewport is full: open a fresh row below the last one.
+    return this.at(rows, 1) + '\n';
+  }
+
+  /**
+   * Best-effort synchronous restore (the exit hook, a failed write): clear the live region's rows, put the cursor
+   * below the last conversation row, end synchronized output, show the cursor, pop the title and disable
+   * bracketed paste. Raw mode is the caller's.
+   */
+  restoreSync() {
+    this.closed = true;
+    this.cancelFrame();
+    if (this.resizeTimer !== undefined) this.timers.clearTimeout(this.resizeTimer);
+    this.resizeTimer = undefined;
+    if (!this.started || this.restored) return;
+    this.restored = true;
+    // Frame composition updates the model before writing. Restore the footprint of
+    // the last successful write if a later frame (including close) failed.
+    const { rows } = this.measure();
+    const footprint = this.painted;
+    let out = SYNC_OFF;
+    if (footprint) {
+      const bottom = footprint.geometry.rows;
+      for (let y = Math.max(1, bottom - footprint.liveHeight + 1); y <= Math.min(rows, bottom); y++) {
+        out += this.at(y, 1) + CLEAR_ROW;
+      }
+    }
+    out += this.cursorAfterLast(rows, footprint?.conversationHeight ?? 0) + SHOW_CURSOR + POP_TITLE + PASTE_OFF;
+    try {
+      this.options.output.write(out);
+    } catch { /* Nothing more can be done for the terminal. */ }
+  }
+}

@@ -15,6 +15,12 @@ import { formatPercent, formatUsd } from '../util/history.js';
 import { emptyAnswer, lastWrittenFiles, namedVersions, savedLine, saveWorkspace, titleForPull, workspaceLines } from '../util/workspace.js';
 import { completeAttachment, detachPaths, pathArgs, stagePaths } from './attachments.js';
 import { resolvePendingUsage, type ChatServices, type ChatState } from './turn.js';
+import type { ChatUI } from './ui.js';
+
+// The key line of /help in the full interface (line mode keeps its own).
+export const fullKeys = 'Enter sends · Ctrl+J or \\ + Enter for a new line · Enter during an answer queues the message · ' +
+  'Esc twice stops an answer · Ctrl+C clears the box; on an empty box with nothing running, twice exits · ' +
+  'Ctrl+D on an empty box with nothing running exits';
 
 const descriptions = {
   help: 'Show commands and keys.',
@@ -33,6 +39,7 @@ const descriptions = {
   list: 'List recent chats, show more, or search titles.',
   select: 'Switch to a chat by id or list number.',
   new: 'Start a new chat with the current settings.',
+  clear: 'Clear the screen. The chat itself is kept.',
   exit: 'Exit the session.',
   quit: 'Exit the session.',
 };
@@ -54,6 +61,8 @@ const details: Record<keyof typeof descriptions, [string, string]> = {
   list: ['/list [--more | --search <text>] lists recent chats, loads the next page or searches titles.', 'Example: /list --search project notes'],
   select: ['/select <chat> switches to the specified chat id or list number and shows its recent history.', 'Example: /select 2'],
   new: ['/new opens a fresh chat with the current settings. It takes no arguments.', 'Example: /new'],
+  clear: ["/clear moves the screen into the terminal's scrollback and keeps the chat. It needs the full interface.",
+    'Example: /clear'],
   exit: ['/exit leaves chat and prints session costs. It takes no arguments.', 'Example: /exit'],
   quit: ['/quit leaves chat and prints session costs. It takes no arguments.', 'Example: /quit'],
 };
@@ -117,13 +126,10 @@ export function mapHistoryModel(model: string, estimates: Estimates) {
 export { newestAssistant } from '../util/conversation.js';
 
 export function showHistory(
-  thread: Parameters<typeof renderHistory>[0], messages: Message[], render: ChatServices['render'],
+  thread: Parameters<typeof renderHistory>[0], messages: Message[], ui: ChatUI,
   limit: number | undefined, reasoning: boolean, full?: boolean,
 ) {
-  render.out(renderHistory(thread, messages, { limit, full, reasoning, style: render.terminalStyle, redact: render.redact,
-    longWords: render.longWords,
-    terminal: render.rendered ? { width: render.width(), style: render.terminalStyle, hint: '/reasoning on' } : undefined,
-  }).join('\n'));
+  ui.history(thread, messages, limit, reasoning, full);
 }
 
 export function sessionTotals(state: ChatState) {
@@ -148,7 +154,7 @@ function modelList(estimates: Estimates, economy: Economy | undefined, model: st
 }
 
 async function listChats(args: string[], line: string, deps: ChatServices, signal: AbortSignal) {
-  const { auth, refs, storage, render } = deps;
+  const { auth, refs, storage, ui: render } = deps;
   const more = args.length === 1 && args[0] === '--more';
   const search = args[0] === '--search' ? /^\s*\/list\s+--search\s+([\s\S]+)$/i.exec(line)?.[1]?.trim() : undefined;
   if (args.length && !more && !search) usage('/list [--more | --search <text>]');
@@ -161,8 +167,7 @@ async function listChats(args: string[], line: string, deps: ChatServices, signa
   }
   await abortable(auth.ensure(signal), signal);
   const page = await abortable(refs.pageList(state, 10, previous, false, signal), signal);
-  if (page.rows.length) printRows(page.rows, text => render.safeLine(text), text => render.io.stdout.write(text),
-    render.io.stdout.columns ?? 100);
+  if (page.rows.length) printRows(page.rows, text => render.safeLine(text), text => render.write(text), render.columns());
   else render.out(more ? 'No more chats.' : search
     ? 'No chats match ' + JSON.stringify(render.redact(search)) + '.' : 'No chats yet.');
   if (page.more && page.cacheUpdated && !render.quiet) render.note('More: kai list --more');
@@ -173,10 +178,12 @@ export async function dispatchSlash(
   command: SlashCommand, line: string, state: ChatState, deps: ChatServices, allowSwap: boolean, signal: AbortSignal,
 ) {
   const { name, args } = command;
-  const { auth, data, threads, refs, render } = deps;
+  const { auth, data, threads, refs, ui: render } = deps;
   const arg = args[0];
   const noArgs = () => { if (args.length) usage('/' + name); };
   const say = (text: string) => render.out(render.safeLine(text));
+  // A setting that changed or was shown: the same line in line mode, a notice in the full interface.
+  const setting = (text: string, saved = false) => render.setting(text, saved);
   const wait = <T>(promise: Promise<T>) => abortable(promise, signal);
   switch (name) {
     case 'help': {
@@ -190,8 +197,10 @@ export async function dispatchSlash(
       const commands = Object.entries(descriptions);
       const fileCommands = new Set(['attach', 'detach', 'pull', 'files', 'autopull']);
       const row = ([verb, description]: [string, string]) => ('/' + verb).padEnd(Math.max(10, verb.length + 2)) + description;
+      const keys = render.mode === 'full' ? fullKeys
+        : 'Enter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits';
       render.out(commands.filter(([verb]) => !fileCommands.has(verb)).map(row).join('\n') +
-        '\nEnter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits' +
+        '\n' + keys +
         '\nUse // for a literal slash.\n\n' + commands.filter(([verb]) => fileCommands.has(verb)).map(row).join('\n') +
         '\n/help <command> for details.');
       return;
@@ -206,12 +215,12 @@ export async function dispatchSlash(
     case 'autopull': {
       if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/autopull [on|off]');
       if (arg === undefined) {
-        say('Autopull: ' + (state.autopull ? 'on' : 'off'));
+        setting('Autopull: ' + (state.autopull ? 'on' : 'off'));
       } else {
         const autopull = arg === 'on';
         await updateConfig(deps.storage.configFile, config => { config.chat.autopull = autopull; });
         state.autopull = autopull;
-        say('Autopull: ' + arg + ' (saved; applies to future kai chat sessions)');
+        setting('Autopull: ' + arg + ' (saved; applies to future kai chat sessions)', true);
       }
       return;
     }
@@ -258,25 +267,25 @@ export async function dispatchSlash(
       const swap = economySwapMessage(state.economy, id);
       if (swap && !allowSwap) throw new KaiError('MODEL_SWAP', swap);
       state.model = id;
-      say('Model: ' + id + ' (≈' + state.estimates[id]!.weeklyPercentPer100kTokens + '% of the week per 100k tokens)');
+      setting('Model: ' + id + ' (≈' + state.estimates[id]!.weeklyPercentPer100kTokens + '% of the week per 100k tokens)');
       return;
     }
     case 'effort':
       if (args.length > 1 || (arg !== undefined && !efforts.includes(arg as Effort))) usage('/effort [low|medium|high]');
       if (arg !== undefined) state.effort = arg as Effort;
-      say('Effort: ' + state.effort);
+      setting('Effort: ' + state.effort);
       return;
     case 'reasoning':
       if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/reasoning [on|off]');
       if (arg !== undefined) state.reasoning = arg === 'on';
-      say('Reasoning: ' + (state.reasoning ? 'on' : 'off'));
+      setting('Reasoning: ' + (state.reasoning ? 'on' : 'off'));
       return;
     case 'web': {
       if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/web [on|off]');
       const enabled = arg === undefined ? !state.web : arg === 'on';
       if (state.web !== enabled) state.lastAnswerAt = null;
       state.web = enabled;
-      say('Web search: ' + (state.web ? 'on' : 'off'));
+      setting('Web search: ' + (state.web ? 'on' : 'off'));
       return;
     }
     case 'quota': {
@@ -343,7 +352,14 @@ export async function dispatchSlash(
       state.title = '';
       state.lastWritten = null;
       Object.assign(state, unknownContext, { imageStatus: 'no' });
-      say('New chat.');
+      setting('New chat.');
+      return;
+    case 'clear':
+      noArgs();
+      if (render.mode === 'full') {
+        render.clearScreen();
+        setting('Cleared');
+      } else say('/clear needs the full interface');
       return;
     case 'exit': case 'quit':
       noArgs();

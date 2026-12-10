@@ -151,6 +151,7 @@ requestOptions(program.command('check').description('Check plans or briefs again
 
 program.command('chat').description('Open an interactive chat (new, or --select an existing one)')
   .option('--raw', 'use the plain chat prompt and print answers without terminal formatting')
+  .option('--line', 'use the line interface (the plain prompt) instead of the full one')
   .option('--reasoning', 'show model reasoning')
   .allowExcessArguments(true) // The action supplies chat's own positional-argument diagnostic.
   .option('--select <chat>', 'open a chat by id or last-list number')

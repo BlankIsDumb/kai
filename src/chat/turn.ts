@@ -23,9 +23,8 @@ import { takeLock } from '../util/lock.js';
 import { hasSavedCharge, readUsageSnapshot } from '../util/usage-reread.js';
 import { savedLine, saveWorkspace, titleForPull, writtenFiles, writtenLine } from '../util/workspace.js';
 import { resolveMessageAttachments } from './attachments.js';
-import type { ChatInput } from './input.js';
-import type { ChatRenderer } from './render.js';
 import { chatEstimates } from './slash.js';
+import type { ChatUI } from './ui.js';
 
 export type ChatState = AnswerContext & {
   model: string; effort: Effort; web: boolean; reasoning: boolean; maxCost: number | null;
@@ -33,18 +32,24 @@ export type ChatState = AnswerContext & {
   dailyRemaining: number; dailyAtStart: number; estimates: Estimates; economy: Economy | undefined;
   weeklyRemaining: number; weeklyAtStart: number; pots: PotSizes;
   count: number; usdMicros: number; unknownCost: number; reloadBeforeTurn: boolean;
-  pendingUsage: { threadId: string; ids: string[] }[];
+  // Session tokens of sent turns, each counted once when first known (the full interface's status bar).
+  tokens: number;
+  // A sent turn whose price or tokens were unknown at its end. price: the USD is still
+  // outstanding (the default); tokens: the token count is still outstanding.
+  pendingUsage: { threadId: string; ids: string[]; price?: boolean; tokens?: boolean }[];
   title: string; base: string; staged: LocalAttachment[]; autopull: boolean;
   lastWritten: ReturnType<typeof writtenFiles> | null;
 };
 
 export type ChatServices = {
-  auth: Auth; data: SiteData; discovery: Discovery; threads: Threads; refs: ChatReferences; storage: Paths; render: ChatRenderer;
+  auth: Auth; data: SiteData; discovery: Discovery; threads: Threads; refs: ChatReferences; storage: Paths; ui: ChatUI;
 };
 
 type TurnDeps = ChatServices & {
-  input: ChatInput; signal: AbortSignal; maxInput: number; lockWait: number; timeout: number;
+  signal: AbortSignal; maxInput: number; lockWait: number; timeout: number;
   force: boolean; allowSwap: boolean;
+  // Set once the first chat transport attempt starts: the one fact every later outcome uses.
+  outcome?: { sent: boolean };
 };
 
 export type TurnResult = { sent: false } | { sent: true; before: Quota; usage: Usage | null; stopped: boolean };
@@ -53,12 +58,19 @@ function applyPendingUsage(state: ChatState, threadId: string, messages: Message
   state.pendingUsage = state.pendingUsage.filter(entry => {
     if (entry.threadId !== threadId) return true;
     const usage = exactUsage(messages, entry.ids, 0, { fallback: false });
-    if (usage?.usd == null) return true;
-    state.usdMicros += usage.usdMicros ?? 0;
-    state.unknownCost--;
-    // Leave the remainders alone: the site billed this answer before the next quota read, so a fresh quota
-    // (the next turn's preflight, or /cost) already includes it.
-    return false;
+    // Each value is applied once, the first time it is known (a price of 0 included).
+    if (entry.price !== false && usage?.usd != null) {
+      state.usdMicros += usage.usdMicros ?? 0;
+      state.unknownCost--;
+      entry.price = false;
+      // Leave the remainders alone: the site billed this answer before the next quota read, so a fresh quota
+      // (the next turn's preflight, or /cost) already includes it.
+    }
+    if (entry.tokens && usage?.totalTokens != null) {
+      state.tokens += usage.totalTokens;
+      entry.tokens = false;
+    }
+    return entry.price !== false || !!entry.tokens;
   });
 }
 
@@ -91,12 +103,14 @@ async function waitForPrevious(state: ChatState, deps: TurnDeps, signal: AbortSi
         return;
       }
       if (!announced) {
-        deps.render.note('The site is still finishing the previous answer; waiting… (Ctrl-C to cancel)');
+        endWait = deps.ui.waiting('the site is still finishing the previous answer',
+          'The site is still finishing the previous answer; waiting… (Ctrl-C to cancel)');
         announced = true;
       }
       await delay(2000, undefined, { signal: pollSignal });
     }
   }
+  let endWait: (() => void) | undefined;
   try {
     await abortable(poll(id), pollSignal);
   } catch (error) {
@@ -104,11 +118,13 @@ async function waitForPrevious(state: ChatState, deps: TurnDeps, signal: AbortSi
       throw new KaiError('API_ERROR', 'The site is still finishing the previous answer. Try again in a moment.');
     }
     throw error;
+  } finally {
+    endWait?.();
   }
 }
 
 export async function runTurn(state: ChatState, text: string, deps: TurnDeps): Promise<TurnResult> {
-  const { auth, data, threads, storage, render, input } = deps;
+  const { auth, data, threads, storage, ui } = deps;
   inputGuard(text, deps.maxInput, false);
   const turn = new AbortController();
   const accounting = new AbortController();
@@ -119,7 +135,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     if (sendComplete) accounting.abort();
     else turn.abort();
   };
-  const stream = new ChatStream(render.event, render.redact);
+  const stream = new ChatStream(ui.event, ui.redact);
   const originalThread = state.threadId;
   let release: (() => Promise<void>) | undefined;
   let sent: { before: Quota; checked: ReturnType<typeof preflight>; startedAt: number; timerStart: number } | undefined;
@@ -128,10 +144,12 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   let attached = false;
   let attachedImage = false;
   let endedAt: number | null = null;
+  let transported = false;
 
-  input.setBusy(true, interrupt, () => sendComplete);
+  ui.setBusy(true, interrupt, () => sendComplete);
+  ui.setPhase('preparing');
   try {
-    render.startSpinner();
+    ui.activity();
     await abortable(waitForPrevious(state, deps, signal), signal);
     signal.throwIfAborted();
     // If auth failed before we reached the lock last time, pick up an external login here too.
@@ -142,43 +160,43 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     await abortable(auth.ensure(signal), signal);
     state.reloadBeforeTurn = false;
     signal.throwIfAborted();
-    const resolved = await resolveMessageAttachments(state.base, text, state.staged, input, render, signal);
+    const resolved = await resolveMessageAttachments(state.base, text, state.staged, ui, signal);
     text = resolved.prompt;
     const attachments = resolved.files.map(({ file }) => file);
     const [quota, rawEstimates, economy, history] = await abortable(allSettledOrThrow([
       data.quota(true), data.estimates(), data.economy(), readHistory(storage.history),
     ] as const), signal);
     signal.throwIfAborted();
-    const estimates = chatEstimates(rawEstimates, render.redact);
+    const estimates = chatEstimates(rawEstimates, ui.redact);
     Object.assign(state, { estimates, economy, dailyRemaining: quota.daily.remainingPercent,
       weeklyRemaining: quota.weekly.remainingPercent });
     const checked = preflight({ quota, estimates, economy, history, model: state.model, command: 'chat',
       pre: { v: 1, ...attachmentSize(text, attachments), ...preSendContext(originalThread === null, state.model, state),
         autoFiles: null },
       maxCost: state.maxCost, weeklyCap: null, confirmCost: state.confirmCost,
-      allowSwap: deps.allowSwap, warn: render.warn });
+      allowSwap: deps.allowSwap, warn: ui.warn });
     const checkedEpoch = auth.store.loadedEpoch;
     state.pots = checked.estimated.pots;
 
     const question = deps.force ? undefined : checked.guard.fired[0];
     if (question === 'G4') {
-      preflightWarnings(checked, render.warn, { goingAhead: false, seen: state.budgetNotices });
+      preflightWarnings(checked, ui.warn, { goingAhead: false, seen: state.budgetNotices });
       enforceBudget(checked, false, true);
     }
     if (question) {
       const reason = question === 'G5'
         ? ' (chat context ≈' + Math.round((state.contextTokens ?? 0) / 1000) + 'k tokens).'
         : '. ' + budgetReason(checked, question);
-      render.stopSpinner();
-      const yes = await input.confirm('This message is estimated at ' + budgetEstimateText(checked) + reason + ' Send? [y/N] ', signal);
+      ui.endActivity();
+      const yes = await ui.confirm('This message is estimated at ' + budgetEstimateText(checked) + reason + ' Send?', signal);
       if (!yes) {
-        preflightWarnings(checked, render.warn, { goingAhead: false, seen: state.budgetNotices });
-        render.out('Not sent.');
+        preflightWarnings(checked, ui.warn, { goingAhead: false, seen: state.budgetNotices });
+        ui.notSent();
         return { sent: false };
       }
-      render.startSpinner();
+      ui.activity();
     }
-    preflightWarnings(checked, render.warn, { goingAhead: true, question, seen: state.budgetNotices });
+    preflightWarnings(checked, ui.warn, { goingAhead: true, question, seen: state.budgetNotices });
 
     // Keep resolved mentions available for a retry, including when upload or lock acquisition fails.
     const previouslyStaged = new Set(state.staged);
@@ -187,25 +205,30 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     let files;
     try {
       files = await uploadAttachments(auth.http, attachments, signal, (n, name) =>
-        render.startSpinner('uploading ' + n + '/' + attachments.length + ' ' + name));
+        ui.activity('uploading ' + n + '/' + attachments.length + ' ' + name));
     } catch (error) {
       if (!signal.aborted) {
         const problem = failure(error);
-        render.diagnostic('kai: ' + problem.message, 'error');
-        render.note('Nothing was sent; your attachments are still staged.');
+        ui.diagnostic('kai: ' + problem.message, 'error');
+        ui.note('Nothing was sent; your attachments are still staged.');
         if (problem.code === 'AUTH_REQUIRED' || problem.code === 'AUTH_BAD_CREDENTIALS') {
           state.reloadBeforeTurn = true;
-          render.diagnostic('Sign in from another terminal (kai login), then send again.');
+          ui.diagnostic('Sign in from another terminal (kai login), then send again.');
         }
         return { sent: false };
       }
       throw error;
     }
-    if (files.length) render.startSpinner();
+    if (files.length) ui.activity();
     const uploadEpoch = auth.store.loadedEpoch;
 
-    release = await takeLock(storage.lock, deps.lockWait, signal, error => lockLost.abort(error),
-      () => render.note('Waiting for another kai request… (Ctrl-C to cancel)'));
+    let endWait: (() => void) | undefined;
+    try {
+      release = await takeLock(storage.lock, deps.lockWait, signal, error => lockLost.abort(error),
+        () => { endWait = ui.waiting('waiting for another kai request', 'Waiting for another kai request… (Ctrl-C to cancel)'); });
+    } finally {
+      endWait?.();
+    }
     signal.throwIfAborted();
     await auth.reload();
     signal.throwIfAborted();
@@ -218,13 +241,21 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     sent = { before: quota, checked, startedAt: Date.now(), timerStart: performance.now() };
     attached = files.length > 0;
     attachedImage = files.some(file => file.mimeType.startsWith('image/'));
-    render.beginAnswer(state.model, state.reasoning, () => auth.http.redactionNeedsLines());
-    const sending = sendChat(auth.http, stream, {
+    ui.beginAnswer(state.model, state.reasoning, () => auth.http.redactionNeedsLines());
+    ui.setPhase('streaming');
+    // "Sent" means the first chat transport attempt. A 401 retry calls this again and nothing repeats.
+    const beforeFetch = () => {
+      ui.beforeSend();
+      if (transported) return;
+      transported = true;
+      if (deps.outcome) deps.outcome.sent = true;
+      ui.userMessage(files.map(file => file.filename));
+      state.staged.length = 0;
+    };
+    await sendChat(auth.http, stream, {
       model: state.model, effort: state.effort, prompt: text, thread: originalThread ?? undefined,
-      web: state.web, signal, files,
+      web: state.web, signal, files, beforeFetch,
     }, deps.timeout);
-    state.staged.length = 0;
-    await sending;
     endedAt = Date.now();
   } catch (error) {
     caught = { error: lockLost.signal.aborted ? lockLost.signal.reason : error };
@@ -233,24 +264,25 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     if (sent) durationSec = round((performance.now() - sent.timerStart) / 1000);
     if (sent) {
       // Display errors still take the normal accounting path and release the request lock.
-      try { render.endAnswer(); } catch (error) { caught ??= { error }; }
+      try { ui.endAnswer(); } catch (error) { caught ??= { error }; }
     }
-    render.stopSpinner();
+    ui.endActivity();
     if (release) {
       // The turn can stop waiting for a 401 retry while command-scoped login still owns the session.
       await auth.http.whenIdle();
-      try { await release(); } catch { render.warn('Could not release the request lock cleanly.'); }
+      try { await release(); } catch { ui.warn('Could not release the request lock cleanly.'); }
     }
   }
 
   const cancelled = turn.signal.aborted && !lockLost.signal.aborted && !deps.signal.aborted;
-  if (!sent) {
+  if (!sent || !transported) {
     if (cancelled) {
-      render.note('(cancelled; not sent)');
+      ui.note('(cancelled; not sent)');
       return { sent: false };
     }
     throw caught?.error;
   }
+  ui.setPhase('accounting');
 
   const { before, checked, startedAt } = sent;
   const threadId = stream.threadId ?? originalThread;
@@ -265,7 +297,18 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   const stopped = cancelled && requestError?.code === 'INTERRUPTED';
   const ids = [stream.messageId, stream.proposedId].filter(id => id !== null);
   let messages: Message[] | undefined;
-  let usage: Usage | null = null;
+  const seen: { usage: Usage | null } = { usage: null };
+  const collectUsage = (snapshot: Message[]) => {
+    const current = exactUsage(snapshot, ids, startedAt, { fallback: false });
+    if (!current) return;
+    // The saved answer can expose a charge and total token count on different reads.
+    seen.usage = {
+      ...current,
+      usdMicros: seen.usage?.usdMicros ?? current.usdMicros,
+      usd: seen.usage?.usd ?? current.usd,
+      totalTokens: seen.usage?.totalTokens ?? current.totalTokens,
+    };
+  };
   if (createdThread && !deps.signal.aborted) await deps.discovery.forgetEmptyThreadProbe();
   if (threadId && !deps.signal.aborted) {
     try {
@@ -274,13 +317,13 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
         // The first read still settles on its own. Ctrl-C only cuts short the extra accounting reads.
         const readSignal = AbortSignal.any([deps.signal, accounting.signal]);
         ({ messages } = await readUsageSnapshot(signal => threads.getMessages(threadId, signal),
-          snapshot => hasSavedCharge(snapshot, ids), readSignal, messages));
-      }
-      usage = exactUsage(messages, ids, startedAt, { fallback: false });
+          snapshot => hasSavedCharge(snapshot, ids), readSignal, messages, collectUsage));
+      } else collectUsage(messages);
     } catch (error) {
-      if (!failed && !deps.signal.aborted) render.warn('Could not read the exact cost: ' + failure(error).message);
+      if (!failed && !deps.signal.aborted) ui.warn('Could not read the exact cost: ' + failure(error).message);
     }
   }
+  const { usage } = seen;
   const previousImages = threadId === originalThread ? state.imageStatus : 'no';
   if (threadId) {
     state.imageStatus = messages ? historyHasImage(messages) ? 'yes' : previousImages
@@ -295,42 +338,42 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
       const thread = await threads.getThread(threadId);
       state.title = thread?.title ?? '';
       if (thread?.title.trim() && !deps.signal.aborted) {
-        render.note('Chat: ' + (render.rendered ? unquote(thread.title) : thread.title) + ' · ' + threadId);
+        ui.note('Chat: ' + (ui.rendered ? unquote(thread.title) : thread.title) + ' · ' + threadId);
       }
     } catch { /* The server can fill the title in later. */ }
   }
   if (showAccounting && !deps.signal.aborted) {
-    if (actualSwap) render.warn('The site used ' + modelUsed + ' for a request to ' + state.model + '.');
-    if (truncated) render.note('(cut off at the output limit)');
-    if (stopped) render.stopped();
-    else render.footer(modelUsed ?? state.model, usage, durationSec, charged, checked.estimated.pots);
+    if (actualSwap) ui.warn('The site used ' + modelUsed + ' for a request to ' + state.model + '.');
+    if (truncated) ui.note('(cut off at the output limit)');
+    if (stopped) ui.stopped(usage);
+    else ui.footer(modelUsed ?? state.model, usage, durationSec, charged, checked.estimated.pots, state.effort);
     if (writes.length) {
       if (state.autopull && threadId) {
         try {
           if (!createdThread && !state.title) state.title = await titleForPull(threads, threadId, deps.signal);
           await saveWorkspace(threads, writes, { base: state.base, id: threadId, title: state.title },
-            render.warn, file => render.note(savedLine(file)), deps.signal);
+            ui.warn, file => ui.note(savedLine(file)), deps.signal);
         } catch (error) {
-          if (!deps.signal.aborted) render.warn(failure(error).message);
+          if (!deps.signal.aborted) ui.warn(failure(error).message);
         }
-      } else render.note(writtenLine(writes));
+      } else ui.note(writtenLine(writes));
     }
-    render.io.stderr.write('\n');
+    ui.turnEnd();
   }
 
-  const safe = (value: string | null) => value === null ? null : render.redact(value);
+  const safe = (value: string | null) => value === null ? null : ui.redact(value);
   try {
     await appendHistory(storage.history, {
-      ts: new Date().toISOString(), cmd: 'chat', model: render.redact(state.model), effort: state.effort,
+      ts: new Date().toISOString(), cmd: 'chat', model: ui.redact(state.model), effort: state.effort,
       modelUsed: safe(modelUsed), threadId: safe(threadId), promptChars: text.length,
       ...historyEstimate(checked),
       cost: null, usage: usage && { ...usage, modelId: safe(usage.modelId) }, durationSec,
       finishReason: safe(stream.finishReason), swapped: checked.swapped || actualSwap, ok: !requestError,
-      sends: 1, turns: [{ ...historyTurn(messages ?? [], ids, render.redact), chars: checked.pre.textChars }],
+      sends: 1, turns: [{ ...historyTurn(messages ?? [], ids, ui.redact), chars: checked.pre.textChars }],
       ...(requestError ? { errorCode: requestError.code } : {}),
     });
   } catch {
-    if (!deps.signal.aborted) render.warn('Could not append to request history.');
+    if (!deps.signal.aborted) ui.warn('Could not append to request history.');
   }
 
   state.threadId = threadId;
@@ -345,14 +388,17 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   state.count++;
   state.usdMicros += usage?.usdMicros ?? 0;
   if (usage?.usd == null) state.unknownCost++;
+  if (usage?.totalTokens != null) state.tokens += usage.totalTokens;
   state.dailyRemaining = Math.max(0, before.daily.remainingPercent - charged.daily / state.pots.dailyUsd * 100);
   state.weeklyRemaining = Math.max(0, before.weekly.remainingPercent - charged.weekly / state.pots.weeklyUsd * 100);
   if (threadId && messages && state.pendingUsage.some(entry => entry.threadId === threadId)) {
     // Apply older charges after setting this turn's remaining budget.
     applyPendingUsage(state, threadId, messages);
   }
-  // A stopped answer can have token metadata before its price arrives; retry until the USD is known.
-  if (stopped && threadId && usage?.usd == null) state.pendingUsage.push({ threadId, ids });
+  // Both interfaces track late usage for any sent turn. Only full mode displays session tokens.
+  if (threadId && (usage?.usd == null || usage?.totalTokens == null)) {
+    state.pendingUsage.push({ threadId, ids, price: usage?.usd == null, tokens: usage?.totalTokens == null });
+  }
 
   if (caught && !stopped) throw caught.error;
   return { sent: true, before, usage, stopped };

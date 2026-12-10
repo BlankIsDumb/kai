@@ -37,6 +37,9 @@ export const tuning = {
   chatWeeklyConfirmPct: 5, chatConfirmDayPct: 5, dailyLowPct: 10, weeklyLowPct: 20, weeklyCap: 20,
   bigReviewTokens: 150_000,
   usageRereads: 4, usageRereadMs: 2000,
+  // kai chat's full interface: a lone Esc waits this long for the rest of a key sequence; notices stay this
+  // long (key prompts such as 'Press Esc again to stop' use keyNoticeMs, also their double-press window).
+  escMs: 50, noticeMs: 5000, keyNoticeMs: 2000,
   check: {
     allowanceMaxUsd: 0.70, // Full daily share; change only with the check spending policy.
     allowanceMinUsd: 0.40, // Floor for days with little daily quota left.
@@ -92,6 +95,7 @@ export function validateTuning(table: Tuning) {
   check(['maxRounds'], 0, 20);
   fields(['usageRereads'], 0, 20, false, true);
   fields(['usageRereadMs'], 0, 60_000, false, true);
+  fields(['escMs', 'noticeMs', 'keyNoticeMs'], 1, 60_000, false, true);
   check(['maxRequestsPerRound', 'searchPerFile', 'searchMaxLines', 'listMaxLines', 'quoteMinChars'], 1, 100_000);
   check(['searchLineChars'], 10, 100_000);
   check(['requestFileBytes', 'searchFileBytes', 'searchScanBytes'], 1, 2 ** 40);

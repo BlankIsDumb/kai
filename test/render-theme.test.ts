@@ -67,6 +67,20 @@ test('light palette, xterm cube and greys, lower-index ties and depth fallback',
   }
 });
 
+test('palette C applies mint user text, neutral dim text and non-bold gold notices', () => {
+  const dark = themeStyle('default', tty);
+  expect(dark.user('x')).toBe(fg('196;239;217', 'x'));
+  expect(dark.dim('x')).toBe(fg('143;150;158', 'x'));
+  expect(dark.notice('x')).toBe(fg('255;198;88', 'x'));
+  const light = themeStyle('light', tty);
+  expect(light.user('x')).toBe(fg('59;139;104', 'x'));
+  expect(light.dim('x')).toBe(fg('95;102;112', 'x'));
+  expect(light.notice('x')).toBe(fg('164;113;40', 'x'));
+  expect(themeStyle('basic', tty).notice('x')).toBe('\x1b[33mx\x1b[39m');
+  vi.stubEnv('NO_COLOR', '');
+  expect(themeStyle('default', tty).notice('x')).toBe('x');
+});
+
 function chat(outTTY: boolean, errTTY: boolean) {
   const stdin = new PassThrough();
   const stdout = Object.assign(new PassThrough(), { isTTY: outTTY, columns: 40 });
@@ -85,14 +99,14 @@ test.each([[true, true], [true, false], [false, true], [false, false]])(
     render.out(renderHistory(thread, [{ ...user, parts: [...user.parts] }], {
       now: new Date(0), terminal: { width: 39, hint: '--reasoning', style: render.terminalStyle },
     }).join('\n'));
-    expect(log.out).toContain(outTTY ? fg('167;136;217', '▌') : '▌');
-    expect(render.status('status')).toBe(outTTY ? fg('184;161;201', 'status') : 'status');
+    expect(log.out).toContain(outTTY ? fg('196;239;217', '▌') : '▌');
+    expect(render.status('status')).toBe(outTTY ? fg('143;150;158', 'status') : 'status');
     render.beginAnswer('model', false);
     render.event({ type: 'text', delta: 'answer\n' });
     render.endAnswer();
     render.note('note');
-    expect(log.out).toContain(outTTY ? fg('184;161;201', '── model ' + '─'.repeat(30)) : '── model');
-    expect(log.err).toContain(errTTY ? fg('184;161;201', 'note') : 'note');
+    expect(log.out).toContain(outTTY ? fg('143;150;158', '── model ' + '─'.repeat(30)) : '── model');
+    expect(log.err).toContain(errTTY ? fg('143;150;158', 'note') : 'note');
     expect(log.out.includes('\x1b[38;')).toBe(outTTY);
     expect(log.err.includes('\x1b[38;')).toBe(errTTY);
   },

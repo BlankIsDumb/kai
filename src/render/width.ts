@@ -114,7 +114,7 @@ export function answerHeader(width: number, name: string, time?: string, usd?: s
 }
 
 export type StyleName = 'heading' | 'bold' | 'dim' | 'italic' | 'strikethrough' | 'code' | 'user' | 'math' |
-  'rule' | 'frame' | 'bullet' | 'link' | 'error' | 'warning';
+  'rule' | 'frame' | 'bullet' | 'link' | 'error' | 'warning' | 'notice';
 export type Style = Record<StyleName, (text: string) => string>;
 export type Span = { text: string; styles?: readonly StyleName[] };
 export type Row = Span[];
@@ -122,7 +122,7 @@ export type Row = Span[];
 const plain = (text: string) => text;
 export const plainStyle: Style = {
   heading: plain, bold: plain, dim: plain, italic: plain, strikethrough: plain, code: plain, user: plain, math: plain,
-  rule: plain, frame: plain, bullet: plain, link: plain, error: plain, warning: plain,
+  rule: plain, frame: plain, bullet: plain, link: plain, error: plain, warning: plain, notice: plain,
 };
 export const span = (text: string, ...styles: StyleName[]): Span => ({ text, styles });
 export const rowText = (row: Row) => row.map(piece => piece.text).join('');
@@ -253,4 +253,15 @@ function wrapLine(row: Row, width: number, longWords: LongWords): Row[] {
   }
   emit(start, end);
   return rows;
+}
+
+export type WidthSetting = 'auto' | 'full' | number;
+
+// kai chat's full interface: answers use the largest of 60, 80, 100 and 120 columns that fits (the usable width
+// below 61), the whole usable width, or a fixed number capped at the usable width.
+export function answerWidth(usable: number, setting: WidthSetting = 'auto') {
+  usable = Math.max(1, usable);
+  if (setting === 'full') return usable;
+  if (typeof setting === 'number') return Math.max(1, Math.min(setting, usable));
+  return [120, 100, 80, 60].find(step => step <= usable) ?? usable;
 }

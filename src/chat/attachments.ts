@@ -7,8 +7,7 @@ import { isMissing } from '../paths.js';
 import { expandAttachment, looksSecret, readAttachment, uniqueAttachments, workspacePath, type Attachment,
   type LocalAttachment } from '../util/attachments.js';
 import { formatSize } from '../util/workspace.js';
-import type { ChatInput } from './input.js';
-import type { ChatRenderer } from './render.js';
+import type { ChatUI } from './ui.js';
 
 export function pathArgs(input: string) {
   const args: string[] = [];
@@ -28,7 +27,7 @@ export function stagedCount(count: number) {
 }
 
 export async function stagePaths(
-  base: string, paths: string[], staged: LocalAttachment[], render: ChatRenderer, signal: AbortSignal,
+  base: string, paths: string[], staged: LocalAttachment[], render: ChatUI, signal: AbortSignal,
 ) {
   if (!paths.length) {
     if (!staged.length) render.out('No files staged.');
@@ -59,7 +58,7 @@ async function realPathIfPresent(path: string) {
   }
 }
 
-export async function detachPaths(base: string, paths: string[], staged: LocalAttachment[], render: ChatRenderer) {
+export async function detachPaths(base: string, paths: string[], staged: LocalAttachment[], render: ChatUI) {
   if (paths.includes('--all') && paths.length !== 1) throw new KaiError('USAGE', 'Usage: /detach <path> | --all');
   const names = new Set(paths);
   const insensitive = process.platform === 'win32' || process.platform === 'darwin';
@@ -83,7 +82,7 @@ type Resolved = { local: LocalAttachment; file: Attachment };
 type Mention = { start: number; end: number; files: Resolved[] };
 
 export async function resolveMessageAttachments(
-  base: string, text: string, staged: LocalAttachment[], input: ChatInput, render: ChatRenderer, signal: AbortSignal,
+  base: string, text: string, staged: LocalAttachment[], ui: ChatUI, signal: AbortSignal,
 ) {
   const files: Resolved[] = [];
   for (const local of staged) {
@@ -93,7 +92,7 @@ export async function resolveMessageAttachments(
       const current = await realPathIfPresent(local.absolute);
       const rel = current && relative(local.folder.source, current);
       if (!current || !rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
-        render.note('· skipped ' + local.path + ' (it moved outside ' + workspacePath(base, local.folder.absolute) + ')');
+        ui.note('· skipped ' + local.path + ' (it moved outside ' + workspacePath(base, local.folder.absolute) + ')');
         continue;
       }
       // Read through the checked path so the original parent cannot redirect the read.
@@ -107,7 +106,7 @@ export async function resolveMessageAttachments(
   for (const match of text.matchAll(/(^|\s)@(?:"([^"\r\n]+)"|([^"\s]+))/g)) {
     signal.throwIfAborted();
     const path = match[2] ?? match[3]!;
-    const found = await expandAttachment(base, resolve(base, path), message => render.note(message), signal);
+    const found = await expandAttachment(base, resolve(base, path), message => ui.note(message), signal);
     if (!found) continue;
     mentions.push({ start: match.index + match[1]!.length, end: match.index + match[0].length, files: found });
     // The first reference to a recovered mention reuses its existing staging entry on a retry.
@@ -124,18 +123,18 @@ export async function resolveMessageAttachments(
   }
   const declined = new Set<string>();
   if (groups.size) {
-    render.stopSpinner();
+    ui.endActivity();
     for (const entries of groups.values()) {
       const names = [...new Set(entries.map(({ path, folder }) => folder ? path : basename(path)))];
-      const question = names.length === 1 ? names[0] + ' looks like it may contain secrets. Attach it anyway? [y/N] '
-        : names.join(', ') + ' look like they may contain secrets. Attach them anyway? [y/N] ';
-      if (!await input.confirm(render.safeLine(question), signal)) {
+      const question = names.length === 1 ? names[0] + ' looks like it may contain secrets. Attach it anyway?'
+        : names.join(', ') + ' look like they may contain secrets. Attach them anyway?';
+      if (!await ui.confirm(question, signal)) {
         for (const { absolute } of entries) declined.add(absolute);
         const remaining = staged.filter(local => !declined.has(local.absolute));
         staged.splice(0, staged.length, ...remaining);
       }
     }
-    render.startSpinner();
+    ui.activity();
   }
 
   const kept = files.filter(({ local }) => !declined.has(local.absolute));

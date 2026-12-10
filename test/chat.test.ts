@@ -13,7 +13,9 @@ import { decodeServerFn } from '../src/api/seroval.js';
 import { ChatStream } from '../src/api/sse.js';
 import type { Message, Thread } from '../src/api/threads.js';
 import { SITE, SSO, SessionStore } from '../src/auth/cookies.js';
+import { ChatInput } from '../src/chat/input.js';
 import { ChatRenderer } from '../src/chat/render.js';
+import { LineUI } from '../src/chat/ui.js';
 import { chatCommand } from '../src/commands/chat.js';
 import * as request from '../src/commands/request.js';
 import { paths } from '../src/paths.js';
@@ -228,7 +230,7 @@ async function setup() {
     prompt = flags.raw === false ? '▌ ' : '› ') {
     const tty = terminal(prompt, columns);
     const controller = new AbortController();
-    const exit = chatCommand({ timeout: 30, lockWait: 0, raw: true, ...flags }, controller.signal, tty.io, home);
+    const exit = chatCommand({ timeout: 30, lockWait: 0, raw: true, ui: 'line', ...flags }, controller.signal, tty.io, home);
     running.push({ controller, exit });
     // If startup unexpectedly ends, surface its diagnostic instead of waiting for a prompt.
     await Promise.race([tty.waitFor(prompt), exit.then(code => {
@@ -694,11 +696,11 @@ test('invalid select references fail before fetch and unknown models fail before
   const api = await setup();
   const signal = new AbortController().signal;
   const invalid = terminal();
-  expect(await chatCommand({ timeout: 30, select: 'junk' }, signal, invalid.io)).toBe(1);
+  expect(await chatCommand({ timeout: 30, select: 'junk', ui: 'line' }, signal, invalid.io)).toBe(1);
   expect(api.fetcher).not.toHaveBeenCalled();
   expect(invalid.log.stderr).toContain('kai: Not a chat id or list number: junk');
   const unknown = terminal();
-  expect(await chatCommand({ timeout: 30, model: 'unknown' }, signal, unknown.io)).toBe(1);
+  expect(await chatCommand({ timeout: 30, model: 'unknown', ui: 'line' }, signal, unknown.io)).toBe(1);
   expect(unknown.log.stderr).toContain('kai: Unknown model. Valid ids: ');
   expect(unknown.io.stdin.setRawMode).not.toHaveBeenCalled();
   expect(unknown.log.stdout).not.toContain('kai chat ·');
@@ -725,7 +727,7 @@ test('unsafe and redacted server model ids stay out of readline completion, list
   await tty.send('');
   await tty.quit();
   const unknown = terminal();
-  expect(await chatCommand({ timeout: 30, model: 'gpt-x' }, tty.controller.signal, unknown.io)).toBe(1);
+  expect(await chatCommand({ timeout: 30, model: 'gpt-x', ui: 'line' }, tty.controller.signal, unknown.io)).toBe(1);
   expect(unknown.log.stderr).toContain('Unknown model. Valid ids:');
   for (const output of [tty.log.all, unknown.log.all]) {
     expect(output).not.toContain(escapeId);
@@ -745,8 +747,9 @@ test('slash settings stay local, list commands cache a generation, /select resol
   expect(help[0]).toBe('/help     Show commands and keys.');
   expect(help[3]).toBe("/reasoning Show or hide the model's thinking.");
   expect(help[7]).toBe('/history  Show the last 10 messages, or specify a count.');
-  expect(help.slice(0, 13).map(line => line.search(/\s\S/) + 1)).toEqual([10, 10, 10, 11, ...Array(9).fill(10)]);
-  expect(help.slice(13, 15)).toEqual([
+  expect(help[11]).toBe('/clear    Clear the screen. The chat itself is kept.');
+  expect(help.slice(0, 14).map(line => line.search(/\s\S/) + 1)).toEqual([10, 10, 10, 11, ...Array(10).fill(10)]);
+  expect(help.slice(14, 16)).toEqual([
     'Enter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits',
     'Use // for a literal slash.',
   ]);
@@ -973,6 +976,42 @@ test('chat reads a late charge into the footer and saved turn', async () => {
   expect(await readHistory(api.storage.history)).toMatchObject([{ usage: { usd: 0.002134 },
     turns: [{ usdMicros: 2134 }] }]);
   await tty.quit();
+});
+
+test('line mode resolves an unstopped turn’s late price on /cost', async () => {
+  const api = await setup();
+  api.options.silenceUsage = true;
+  const tty = await api.open();
+  await tty.send('fake question');
+  expect((await readHistory(api.storage.history))[0]).toMatchObject({ ok: true, usage: null });
+  expect(api.chats).toHaveLength(1);
+  api.options.silenceUsage = false;
+  const beforeCost = tty.log.all.length;
+  await tty.send('/cost');
+  const cost = tty.log.all.slice(beforeCost);
+  expect(cost).toContain('This session: 1 message · $0.0021');
+  expect(cost).not.toContain('without exact cost');
+  await tty.quit();
+  expect(tty.log.all).toContain('Session: 1 message · $0.0021 · continue with:');
+});
+
+test('line confirmation redacts the question and its suffix together before readline writes it', async () => {
+  const tty = terminal();
+  const redact = (text: string) => text.replaceAll('fixture? [y/N]', '[redacted]');
+  const ui = new LineUI(new ChatRenderer(tty.io, redact));
+  ui.input = new ChatInput(tty.io, {
+    prompt: () => '› ', dim: text => text, completer: text => [[], text], submit: vi.fn(), close: vi.fn(),
+  });
+  ui.input.start();
+  try {
+    const answer = ui.confirm('Send fixture?', new AbortController().signal);
+    expect(tty.log.stdout).toContain('Send [redacted] ');
+    expect(tty.log.stdout).not.toContain('fixture? [y/N]');
+    tty.io.stdin.write('n\r');
+    expect(await answer).toBe(false);
+  } finally {
+    ui.input.close();
+  }
 });
 
 test('Ctrl-C cuts short a pending chat reread without stopping the answer or discarding the first snapshot', async () => {

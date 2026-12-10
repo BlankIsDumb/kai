@@ -97,7 +97,18 @@ kai chat --model claude-opus-5-5 --effort high
 kai chat --profile cheap --web
 kai chat --select 2
 kai chat --select CHAT_ID --history 4 --full
+kai chat --line
 ```
+
+Chat has two interfaces. The **full interface** (the default) keeps a framed input box and a status bar at the
+bottom of the terminal. Everything else (your messages, answers, notes and command output) goes to the terminal's
+normal scrollback, so you can scroll back and copy as usual. On start, the screen is moved up into the scrollback,
+and on exit the box and status bar are erased and a session line stays. The status bar shows the model, effort, web
+search, today's and the week's allowance and this session's spend; parts drop when the window is narrow. Answers wrap
+at the width `display.width` sets. The window title shows the chat's title while chat runs.
+
+The **line interface** is the plain prompt. It is used with `--line` or `--raw`, with `display.markdown` off, under
+`TERM=dumb`, in a window under 40 columns or 8 rows, or when `kai config set chat.ui line` is set.
 
 | Flag | What it does |
 |---|---|
@@ -106,6 +117,7 @@ kai chat --select CHAT_ID --history 4 --full
 | `--all` | Show all messages on open. Requires `--select`. Choose this or `--history`. |
 | `--full` | Show the full text on open. Requires `--select`. |
 | `--raw` | Use the original prompt and print answers without terminal formatting. |
+| `--line` | Use the line interface instead of the full one. |
 | `--reasoning` | Show thinking in formatted answers and include available reasoning in history. |
 | `-m, --model <id>` | Select the starting model by ID or unique substring. |
 | `-e, --effort <level>` | Set `low`, `medium` or `high` reasoning effort. |
@@ -137,6 +149,7 @@ kai chat --select CHAT_ID --history 4 --full
 | `/list`, `/list --more`, `/list --search <text>` | List, page through or search chats. |
 | `/select <chat>` | Switch chats by ID or recent list number. |
 | `/new` | Start a new chat in the same session. |
+| `/clear` | Clear the screen (the full interface moves it into the scrollback). The chat is kept. |
 | `/exit` or `/quit` | Leave chat and print session totals. |
 
 ```text
@@ -147,11 +160,33 @@ kai chat --select CHAT_ID --history 4 --full
 Explain @src/cli.ts and @"notes with spaces.md"
 ```
 
-Enter sends. End a line with one backslash to continue on the next line. Ctrl-C stops an answer or clears the input.
-Ctrl-D or two Ctrl-C presses at an empty prompt exit. Up and Down recall input from this session.
-Tab completes slash commands, model IDs and paths after `@`, `/attach` or `/detach`.
-Use `//` to send a literal leading slash. A folder attachment expands to at most 10 Git-tracked files.
+Keys in the full interface:
 
+| Key | What it does |
+|---|---|
+| Enter | Send the message. While an answer or a command is running, Enter queues it instead (one message). |
+| Ctrl+J, `\` + Enter, Alt+Enter | Insert a new line. Shift+Enter also works where the terminal reports it. |
+| Up, Down | Move between rows of the box; on its first or last row, recall input from this session. |
+| Left, Right, Ctrl+Left, Ctrl+Right, Home, End | Move by character, by word, or to the start or end of the row. |
+| Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K, Ctrl+W | Start or end of the line; delete to its start or end; delete the word before the cursor. |
+| Esc | Pull a queued message back into the box. Otherwise, during an answer, press it twice to stop the answer; after the answer it cuts short the cost lookup; it cancels a cancellable command. |
+| Ctrl+C | Clear the box. On an empty box it stops what is running (twice during an answer); with nothing running, press it twice to exit. |
+| Ctrl+D | On an empty box with nothing running, exit. After an answer has finished streaming, exit once its cost is read. |
+| Ctrl+L | Redraw the screen. |
+
+A queued message shows as a dim `queued:` row above the box and is sent when the answer before it finishes normally.
+If that answer is not sent, stops, or fails, or a command fails or is cancelled, the queued message goes back into the
+box (`queued message kept`) and nothing is sent. A slash command can't be queued. A message being prepared shows as a
+dim `sending:` row until it is sent; files staged with `/attach` show in an `attached:` row. Questions such as a cost
+confirmation replace the box until you answer: `y` sends, `n`, Enter or Esc doesn't, and Ctrl+C cancels the message.
+Short notices, such as setting changes or `Press Esc again to stop`, replace the right part of the status bar for a
+few seconds. Tab does nothing in the full interface yet.
+
+In the line interface, Enter sends. End a line with one backslash to continue on the next line. Ctrl-C stops an answer
+or clears the input. Ctrl-D or two Ctrl-C presses at an empty prompt exit. Up and Down recall input from this session.
+Tab completes slash commands, model IDs and paths after `@`, `/attach` or `/detach`. Input is ignored while an answer runs.
+
+In both, use `//` to send a literal leading slash. A folder attachment expands to at most 10 Git-tracked files.
 Multi-line pastes appear as `[Pasted text #k …]` and expand on send. Model, effort and web settings apply to this session.
 The request lock is taken per message, so agents can run `kai ask` between messages.
 

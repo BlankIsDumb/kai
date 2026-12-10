@@ -3,7 +3,10 @@ import { allowedUrl, SessionStore, SITE, SSO } from '../auth/cookies.js';
 import { authRequired, KaiError, readObject } from '../errors.js';
 import { chatRefusal, refusalCode } from './refusal.js';
 
-type RequestOptions = RequestInit & { bearer?: boolean; chat?: boolean; recover?: false; beforeSend?: () => void };
+// beforeFetch runs immediately before each transport attempt (after the cookie lookup), so a caller can tell
+// whether a request was ever attempted. It may throw to stop the attempt.
+type RawOptions = RequestInit & { beforeFetch?: () => void };
+type RequestOptions = RawOptions & { bearer?: boolean; chat?: boolean; recover?: false; beforeSend?: () => void };
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
 const storageHost = /^[a-z0-9-]+\.s3\.kmitl\.ac\.th$/i;
 const httpsUrl = /https:\/\/[^\s<>"'`]+/gi;
@@ -78,7 +81,7 @@ export class Http {
     return new KaiError('NETWORK', signal.aborted ? 'The request timed out.' : 'The connection failed.');
   }
 
-  async raw(url: URL, init: RequestInit = {}): Promise<Response> {
+  async raw(url: URL, { beforeFetch, ...init }: RawOptions = {}): Promise<Response> {
     if (!allowedUrl(url)) throw new KaiError('SITE_CHANGED', 'The site returned an unexpected destination.');
     const signal = this.signal(init.signal ?? undefined);
     const headers = new Headers(init.headers);
@@ -95,6 +98,10 @@ export class Http {
     const cookies = await this.session.jar.getCookies(url.href);
     for (const cookie of cookies) this.hide(cookie.value);
     if (cookies.length) headers.set('cookie', cookies.map(cookie => cookie.cookieString()).join('; '));
+    if (beforeFetch) {
+      signal.throwIfAborted();
+      beforeFetch();
+    }
     let response: Response;
     try {
       response = await this.fetcher(url, { ...init, headers, signal, redirect: 'manual' });
@@ -205,7 +212,7 @@ export class Http {
   }
 
   async request(path: string, options: RequestOptions = {}): Promise<Response> {
-    const { bearer, chat, recover, beforeSend, ...init } = options;
+    const { bearer, chat, recover, beforeSend, beforeFetch, ...init } = options;
     const url = new URL(path, SITE);
     if (url.origin !== SITE) throw new KaiError('INTERNAL', 'Invalid API destination.');
     const signal = this.signal(init.signal ?? undefined);
@@ -215,7 +222,7 @@ export class Http {
       beforeSend?.();
       const headers = new Headers(init.headers);
       if (bearer && this.session.jwt) headers.set('authorization', 'Bearer ' + this.session.jwt.token);
-      return this.raw(url, { ...init, headers, signal });
+      return this.raw(url, { ...init, headers, signal, beforeFetch });
     };
     const check = async (response: Response) => {
       if (response.status === 401) {

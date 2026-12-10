@@ -10,17 +10,22 @@ import { tuning } from './util/estimate.js';
 export const efforts = ['low', 'medium', 'high'] as const;
 export type Effort = typeof efforts[number];
 type Preferences = { model: string; effort: Effort; maxCost: number | null; weeklyCap: number | null; web: boolean };
+export const chatInterfaces = ['full', 'line'] as const;
+export type ChatInterface = typeof chatInterfaces[number];
+// The answer width in kai chat's full interface: a step that fits, the whole window, or a number of cells.
+export type DisplayWidth = 'auto' | 'full' | number;
+export const displayWidthRange = { min: 40, max: 400 } as const;
 export type Config = {
   defaults: Preferences;
   profiles: Record<string, Partial<Preferences>>;
   auth: { username: string | null };
-  chat: { autopull: boolean; confirmCost: boolean };
-  display: { markdown: boolean; theme: Theme; longWords: LongWords };
+  chat: { autopull: boolean; confirmCost: boolean; ui: ChatInterface };
+  display: { markdown: boolean; theme: Theme; longWords: LongWords; width: DisplayWidth };
 };
 
 export type ConfigSection = keyof Config;
 type ConfigKeyFields = { key: string; default: string | number | boolean | null; description: string; example: string };
-type KeyType = 'model' | 'effort' | 'boolean' | 'percent-or-none' | 'string-or-none';
+type KeyType = 'model' | 'effort' | 'boolean' | 'percent-or-none' | 'string-or-none' | 'width';
 export type ConfigKey = ConfigKeyFields & ({ type: KeyType } | { type: 'enum'; choices: readonly string[] });
 
 export const configKeys: readonly ConfigKey[] = [
@@ -41,12 +46,16 @@ export const configKeys: readonly ConfigKey[] = [
     description: 'Download the files of each new answer in kai chat automatically.', example: 'on' },
   { key: 'chat.confirmCost', type: 'boolean', default: true,
     description: 'Confirm chat messages estimated at ' + tuning.chatConfirmDayPct + "% of a day's allowance or more.", example: 'off' },
+  { key: 'chat.ui', type: 'enum', choices: chatInterfaces, default: 'full',
+    description: 'The kai chat interface: full (an input box at the bottom of the terminal) or line (the plain prompt).', example: 'line' },
   { key: 'display.markdown', type: 'boolean', default: true,
     description: 'Format answers in the terminal: wrap words, draw tables and style markdown. Off prints the raw text.', example: 'off' },
   { key: 'display.theme', type: 'enum', choices: themes, default: 'default',
     description: 'Colour theme for terminal output.', example: 'light' },
   { key: 'display.longWords', type: 'enum', choices: ['keep', 'break'], default: 'keep',
     description: 'A word wider than the window, such as a long URL: keep it whole or break it at the edge.', example: 'break' },
+  { key: 'display.width', type: 'width', default: 'auto',
+    description: 'Answer width in the full kai chat interface: auto (60, 80, 100 or 120 columns), full, or a number.', example: '100' },
   { key: 'auth.username', type: 'string-or-none', default: null,
     description: 'Saved sign-in username. kai login --save sets it.', example: 'student@example.edu' },
 ];
@@ -79,6 +88,7 @@ export function validateEffort(value: unknown): Effort {
 const keyValues: Record<KeyType, string> = {
   model: 'a nonempty string', effort: 'low, medium or high', boolean: 'on or off',
   'percent-or-none': 'a number of 0 or more, or none', 'string-or-none': 'a string or none',
+  width: 'auto, full or ' + displayWidthRange.min + '–' + displayWidthRange.max,
 };
 export const configValues = (entry: ConfigKey) => entry.type === 'enum' ? entry.choices.join(', ') : keyValues[entry.type];
 
@@ -89,6 +99,8 @@ function validateValue(entry: ConfigKey, key: string, value: unknown) {
     boolean: typeof value === 'boolean',
     'percent-or-none': value === null || typeof value === 'number' && Number.isFinite(value) && value >= 0,
     'string-or-none': value === null || typeof value === 'string',
+    width: value === 'auto' || value === 'full' || typeof value === 'number' && Number.isInteger(value) &&
+      value >= displayWidthRange.min && value <= displayWidthRange.max,
   };
   const accepted = entry.type === 'enum' ? entry.choices.some(choice => choice === value) : valid[entry.type];
   if (!accepted) throw new KaiError('USAGE', key + ' must be ' + configValues(entry) + '.');
@@ -278,6 +290,7 @@ function normalizeValue(entry: ConfigKey, key: string, value: unknown, bare = fa
       if (lower === 'none' || lower === 'null') value = null;
       else if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) value = Number(value);
     } else if (entry.type === 'string-or-none' && bare && (lower === 'none' || lower === 'null')) value = null;
+    else if (entry.type === 'width' && (lower === 'auto' || lower === 'full')) value = lower;
   }
   validateValue(entry, key, value);
   return value;

@@ -188,9 +188,11 @@ async function edit(storage: Paths, signal: AbortSignal) {
       const chosen = await menu(message, choices);
       if (chosen !== typeValue) return chosen;
     }
-    if (entry.type !== 'model') message += ' (empty for none)';
+    // A width has no "none": empty input keeps the current value.
+    if (entry.type === 'width') message += ' (' + configValues(entry) + ')';
+    else if (entry.type !== 'model') message += ' (empty for none)';
     const encode = (text: string) => entry.type === 'model' || entry.type === 'string-or-none' && text !== ''
-      ? JSON.stringify(text) : text.trim() || 'none';
+      ? JSON.stringify(text) : entry.type === 'width' ? text.trim() || String(current ?? entry.default) : text.trim() || 'none';
     signal.throwIfAborted();
     const typed = await input({ message, default: entry.type === 'model' && typeof current === 'string' ? current : undefined,
       validate: value => inputError(() => parseConfigValue(entry, key, encode(value))) }, context);

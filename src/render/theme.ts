@@ -12,14 +12,14 @@ export const hasColor = (stream: ColorStream) => stream.isTTY === true && proces
 const ansi = createColors(true);
 const basic: Style = {
   ...plainStyle, bold: ansi.bold, heading: ansi.bold, dim: ansi.dim, rule: ansi.dim,
-  italic: ansi.italic, strikethrough: ansi.strikethrough, code: ansi.yellow, user: ansi.cyan,
+  italic: ansi.italic, strikethrough: ansi.strikethrough, code: ansi.yellow, user: ansi.cyan, notice: ansi.yellow,
 };
 
 const palette = {
   heading: [0xffc658, 0xa47128], strikethrough: [0xb8a1c9, 0x6e6185], code: [0xc4efd9, 0x3b8b68],
   math: [0x93b4dd, 0x5c6eb1], rule: [0x746bae, 0xb8a1c9], frame: [0x746bae, 0xb8a1c9],
-  bullet: [0xa788d9, 0x7959ad], link: [0x7289da, 0x5c6eb1], user: [0xa788d9, 0x7959ad],
-  dim: [0xb8a1c9, 0x6e6185], error: [0xe86f6e, 0xd25050], warning: [0xf29067, 0xb85c2e],
+  bullet: [0xa788d9, 0x7959ad], link: [0x7289da, 0x5c6eb1], user: [0xc4efd9, 0x3b8b68],
+  dim: [0x8f969e, 0x5f6670], notice: [0xffc658, 0xa47128], error: [0xe86f6e, 0xd25050], warning: [0xf29067, 0xb85c2e],
 } satisfies Partial<Record<StyleName, [number, number]>>;
 
 type RGB = [number, number, number];

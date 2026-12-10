@@ -207,22 +207,22 @@ function preview(rows: Row[], full: boolean | undefined, width: number, longWord
   return shown.concat(wrap([span(note, 'dim')], width, longWords));
 }
 
-function renderTerminalHistory(thread: Thread, total: number, shown: number, messages: Message[], options: HistoryOptions) {
-  const { width, style = plainStyle, hint } = options.terminal!;
+function terminalHistoryRows(thread: Thread, total: number, shown: number, messages: Message[], options: HistoryOptions) {
+  const { width, hint } = options.terminal!;
   const { redact, reasoning, full, longWords } = options;
   const now = options.now ?? new Date();
   const title = unquote(safeMetadata(thread.title, redact));
   const id = safeMetadata(thread.id, redact);
-  const lines: string[] = [];
+  const lines: Row[] = [];
   const append = (rows: Row[]) => {
-    for (const row of rows) lines.push(paint(redact ? redactRow(row, redact) : row, style));
+    for (const row of rows) lines.push(redact ? redactRow(row, redact) : row);
   };
   append(wrap([span(title + ' · ' + id + ' · ' + total + ' ' + messageCount(total) +
     ' · updated ' + relativeTime(thread.updatedAt, now), 'bold')], width, longWords));
   if (total > shown) append(wrap([span('… ' + (total - shown) + ' earlier ' + messageCount(total - shown) +
     ' hidden (use --history or --all)', 'dim')], width, longWords));
   messages.forEach((message, index) => {
-    if (index) lines.push('');
+    if (index) lines.push([]);
     if (message.role === 'system') {
       append(renderMessages([message]).flatMap(line => wrap([span(line, 'dim')], width, longWords)));
       return;
@@ -277,10 +277,20 @@ function renderTerminalHistory(thread: Thread, total: number, shown: number, mes
   return lines;
 }
 
+// The formatted history as rows (spans with style names, each redacted), before painting.
+export function renderHistoryRows(thread: Thread, messages: Message[],
+  options: HistoryOptions & { terminal: NonNullable<HistoryOptions['terminal']> }): Row[] {
+  const { total, shown, visible } = historyWindow(messages, options.limit);
+  return terminalHistoryRows(thread, total, shown, visible, options);
+}
+
 export function renderHistory(thread: Thread, messages: Message[], options: HistoryOptions = {}) {
   const { bold, dim } = options.style ?? plain;
   const { total, shown, visible } = historyWindow(messages, options.limit);
-  if (options.terminal) return renderTerminalHistory(thread, total, shown, visible, options);
+  if (options.terminal) {
+    const style = options.terminal.style ?? plainStyle;
+    return terminalHistoryRows(thread, total, shown, visible, options).map(row => paint(row, style));
+  }
   const title = oneLine(cleanContent(thread.title, options.redact));
   const id = oneLine(cleanContent(thread.id, options.redact));
   const lines = [bold(title + ' · ' + id + ' · ' + total + ' ' + messageCount(total) +

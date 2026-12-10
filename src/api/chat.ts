@@ -26,6 +26,7 @@ export async function sendChat(
   http: Http, stream: ChatStream,
   request: Parameters<typeof chatBody>[0] & {
     signal?: AbortSignal; requireAccepted?: boolean; acceptedLabel?: string; beforeSend?: () => void;
+    beforeFetch?: () => void;
   }, timeout: number,
 ) {
   const signal = http.signal(AbortSignal.any([AbortSignal.timeout(timeout * 1000), ...(request.signal ? [request.signal] : [])]));
@@ -34,7 +35,7 @@ export async function sendChat(
   stream.proposedId = body.proposedNewAssistantId;
   try {
     const response = await http.request('/api/chat', {
-      method: 'POST', bearer: true, chat: true, signal, beforeSend: request.beforeSend,
+      method: 'POST', bearer: true, chat: true, signal, beforeSend: request.beforeSend, beforeFetch: request.beforeFetch,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });

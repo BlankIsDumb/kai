@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Discovery } from '../api/discovery.js';
 import { SiteData } from '../api/data.js';
 import { Http } from '../api/http.js';
+import type { Message, Thread } from '../api/threads.js';
 import { Threads } from '../api/threads.js';
 import { SessionStore } from '../auth/cookies.js';
 import { keychain } from '../auth/creds.js';
@@ -9,15 +10,19 @@ import { Auth } from '../auth/session.js';
 import { ChatInput, type ChatIO } from '../chat/input.js';
 import { stagedCount } from '../chat/attachments.js';
 import { ChatRenderer } from '../chat/render.js';
+import { ScreenUI } from '../chat/screen-ui.js';
 import {
   cancellableCommands, chatEstimates, dispatchSlash, mapHistoryModel, matchModel, newestAssistant, parseSlash, sessionTotals,
   showHistory, slashCompleter, withoutCost,
 } from '../chat/slash.js';
 import { resolvePendingUsage, runTurn, type ChatServices, type ChatState } from '../chat/turn.js';
-import { loadConfig, preferences, validateEffort } from '../config.js';
+import { LineUI, type ChatUI } from '../chat/ui.js';
+import { loadConfig, preferences, validateEffort, type Config } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import { paths } from '../paths.js';
+import { unquote } from '../render/markdown.js';
 import { renderEnabled } from '../render/width.js';
+import type { Submission } from '../tui/editor.js';
 import { abortable } from '../util/abortable.js';
 import { ChatReferences, parseChatRef } from '../util/chatref.js';
 import { historyHasImage } from '../util/conversation.js';
@@ -27,7 +32,9 @@ import type { AskOptions, SharedOptions } from './request.js';
 
 type ChatOptions = Pick<AskOptions, 'model' | 'effort' | 'profile' | 'maxCost' | 'timeout' | 'allowSwap' | 'web' | 'raw' | 'reasoning'> &
   Partial<Pick<SharedOptions, 'json' | 'streamJson' | 'quiet' | 'force' | 'lockWait'>> &
-  { select?: string; history?: number; all?: boolean; full?: boolean; positionals?: string[] };
+  { select?: string; history?: number; all?: boolean; full?: boolean; positionals?: string[]; line?: boolean } &
+  // Internal (not a CLI flag): tests choose the interface explicitly; it wins over everything else.
+  { ui?: 'line' | 'full' };
 
 function validate(options: ChatOptions, io: ChatIO) {
   if (options.json || options.streamJson) {
@@ -45,8 +52,20 @@ function validate(options: ChatOptions, io: ChatIO) {
   }
 }
 
-async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptions, signal: AbortSignal) {
-  const { render } = deps;
+/**
+ * Line mode with --line, --raw, display.markdown off, TERM=dumb, or a viewport under 40 columns or 8 rows;
+ * otherwise chat.ui. NO_COLOR doesn't change the mode.
+ */
+export function chatMode(options: Pick<ChatOptions, 'line' | 'raw' | 'ui'>, config: Pick<Config, 'chat' | 'display'>,
+  terminal: { columns?: number; rows?: number }, env: NodeJS.ProcessEnv = process.env): 'line' | 'full' {
+  if (options.ui) return options.ui;
+  if (options.line || options.raw || !config.display.markdown || env.TERM === 'dumb') return 'line';
+  if ((terminal.columns ?? 80) < 40 || (terminal.rows ?? 24) < 8) return 'line';
+  return config.chat.ui;
+}
+
+async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptions, signal: AbortSignal, ui: LineUI) {
+  const { render } = ui;
   const failed = new AbortController();
   const turnSignal = AbortSignal.any([signal, failed.signal]);
   let pending: Promise<void> | undefined;
@@ -78,7 +97,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
     if (signal.aborted) return;
     await resolvePendingUsage(state, deps.threads, signal);
     if (signal.aborted) return;
-    render.diagnostic('Session: ' + sessionTotals(state) + withoutCost(state) +
+    ui.session('Session: ' + sessionTotals(state) + withoutCost(state) +
       (state.threadId ? ' · continue with: kai chat --select ' + state.threadId : ''));
   };
   let finish!: (error?: Error) => void;
@@ -102,7 +121,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
       } else {
         if (render.rendered) render.out('');
         await runTurn(state, parsed.text, {
-          ...deps, input, signal: turnSignal, maxInput: 600_000, lockWait: options.lockWait ?? 600,
+          ...deps, signal: turnSignal, maxInput: 600_000, lockWait: options.lockWait ?? 600,
           timeout: options.timeout, force: !!options.force, allowSwap: !!options.allowSwap,
         });
       }
@@ -134,6 +153,7 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
       }).catch(error => input.close(error instanceof Error ? error : new Error('Chat input failed.')));
     },
   });
+  ui.input = input;
   const interrupt = () => input.close();
   signal.addEventListener('abort', interrupt, { once: true });
   try {
@@ -152,6 +172,176 @@ async function chatLoop(state: ChatState, deps: ChatServices, options: ChatOptio
   }
 }
 
+type Settled = { restoreOwn: boolean; drain: boolean };
+
+// The full interface's dispatcher: one submission at a time, at most one queued behind it.
+async function fullLoop(state: ChatState, deps: ChatServices, options: ChatOptions, signal: AbortSignal, ui: ScreenUI) {
+  const failed = new AbortController();
+  const turnSignal = AbortSignal.any([signal, failed.signal]);
+  let pending: Promise<void> | undefined;
+  let closing = false;
+
+  const complete = async (error?: Error) => {
+    closing = true;
+    ui.beginClosing();
+    if (error) failed.abort(error);
+    ui.endActivity();
+    const active = pending;
+    if (active) {
+      try {
+        await abortable(active, signal);
+      } catch (cause) {
+        if (!signal.aborted) throw cause;
+        // SIGINT has already cancelled the turn. Bound the remaining cleanup wait.
+        const timer = new AbortController();
+        try { await Promise.race([active, delay(2000, undefined, { signal: timer.signal })]); }
+        finally { timer.abort(); }
+      }
+    }
+    if (error) throw error;
+    if (signal.aborted) return;
+    await resolvePendingUsage(state, deps.threads, signal);
+    if (signal.aborted) return;
+    ui.session('Session: ' + sessionTotals(state) + withoutCost(state) +
+      (state.threadId ? ' · continue with: kai chat --select ' + state.threadId : ''));
+  };
+  let finishing = false;
+  let finish!: (error?: Error) => void;
+  const finished = new Promise<void>((resolve, reject) => {
+    finish = error => {
+      if (finishing) return;
+      finishing = true;
+      void complete(error).then(resolve, reject);
+    };
+  });
+
+  const report = (cause: unknown, command?: AbortController) => {
+    if (command?.signal.aborted && !turnSignal.aborted) ui.note('(cancelled)');
+    else if (!turnSignal.aborted) {
+      const error = failure(cause);
+      ui.diagnostic('kai: ' + error.message, 'error');
+      if (error.code === 'AUTH_REQUIRED' || error.code === 'AUTH_BAD_CREDENTIALS') {
+        state.reloadBeforeTurn = true;
+        ui.diagnostic('Sign in from another terminal (kai login), then send again.');
+      }
+    }
+  };
+
+  const run = async (submission: Submission): Promise<Settled> => {
+    const parsed = parseSlash(submission.text);
+    if (parsed.kind === 'command') {
+      // Every slash command is phase `command` until it settles.
+      let command: AbortController | undefined;
+      const cancellable = cancellableCommands.has(parsed.name);
+      try {
+        let commandSignal = turnSignal;
+        if (cancellable) {
+          const controller = new AbortController();
+          command = controller;
+          commandSignal = AbortSignal.any([turnSignal, controller.signal]);
+          ui.setBusy(true, () => controller.abort());
+        } else ui.setBusy(true);
+        ui.commandPhase(parsed.name, cancellable);
+        if ((await dispatchSlash(parsed, submission.text, state, deps, !!options.allowSwap, commandSignal)) === 'exit') finish();
+        return { restoreOwn: false, drain: !commandSignal.aborted };
+      } catch (cause) {
+        report(cause, command);
+        return { restoreOwn: false, drain: false };
+      } finally {
+        ui.setBusy(false);
+      }
+    }
+    const outcome = { sent: false };
+    ui.setPhase('preparing');
+    ui.pending(submission);
+    try {
+      const result = await runTurn(state, parsed.text, {
+        ...deps, signal: turnSignal, outcome, maxInput: 600_000, lockWait: options.lockWait ?? 600,
+        timeout: options.timeout, force: !!options.force, allowSwap: !!options.allowSwap,
+      });
+      if (!result.sent) return { restoreOwn: true, drain: false };
+      // A sent turn that returned normally and wasn't stopped lets the queue drain.
+      return { restoreOwn: false, drain: !result.stopped };
+    } catch (cause) {
+      report(cause);
+      // A turn that threw after its POST keeps its user row and accounting; only one that sent nothing goes back.
+      return { restoreOwn: !outcome.sent, drain: false };
+    } finally {
+      ui.pending(undefined);
+      ui.setBusy(false);
+    }
+  };
+
+  const dispatch = (submission: Submission) => {
+    if (closing || pending || turnSignal.aborted) return;
+    const settle = async () => {
+      try {
+        return await run(submission);
+      } finally {
+        ui.setPhase(closing ? 'closing' : 'idle');
+      }
+    };
+    pending = settle().then(settled => {
+      pending = undefined;
+      if (closing || signal.aborted || turnSignal.aborted) return;
+      const queued = ui.takeQueued();
+      const restore: Submission[] = [];
+      if (settled.restoreOwn) restore.push(submission);
+      if (queued && !settled.drain) restore.push(queued);
+      // One owner restores: A (not sent), then the queued B, before the current buffer C.
+      ui.restore(restore, !!queued && !settled.drain);
+      if (queued && settled.drain) dispatch(queued);
+    }).catch(error => finish(error instanceof Error ? error : new Error('Chat input failed.')));
+  };
+
+  ui.onSubmit = submission => dispatch(submission);
+  ui.onExit = () => finish();
+  ui.onError = error => finish(error);
+  // Input ended: closing aborts what is running, in any phase; nothing is sent after it.
+  ui.onEof = () => {
+    ui.interruptCurrent();
+    ui.beginClosing();
+    finish();
+  };
+  const interrupt = () => {
+    ui.beginClosing();
+    finish();
+  };
+  signal.addEventListener('abort', interrupt, { once: true });
+  try {
+    if (signal.aborted) interrupt();
+    await finished;
+    signal.throwIfAborted();
+    return 0;
+  } finally {
+    signal.removeEventListener('abort', interrupt);
+  }
+}
+
+async function runFull(ui: ScreenUI, state: ChatState, deps: ChatServices, options: ChatOptions, signal: AbortSignal,
+  selected: { thread: Thread; messages: Message[] } | undefined) {
+  ui.attach(state);
+  // Everything after taking the screen runs inside this try/finally, which always runs the close sequence.
+  ui.start();
+  try {
+    const title = state.title.trim() ? unquote(state.title) : 'new chat';
+    ui.header('kai chat · ' + title + ' · ' + state.model + ' · effort ' + state.effort + ' · web ' + (state.web ? 'on' : 'off'));
+    if (selected) {
+      ui.out('');
+      showHistory(selected.thread, selected.messages, ui, options.all ? undefined : options.history ?? 10,
+        !!options.reasoning, options.full);
+    }
+    ui.ready();
+    return await fullLoop(state, deps, options, signal, ui);
+  } catch (cause) {
+    const error = failure(cause, signal);
+    try { ui.diagnostic('kai: ' + error.message, 'error'); } catch { /* The close sequence still runs. */ }
+    return error.exitCode;
+  } finally {
+    ui.close();
+  }
+}
+
 export async function chatCommand(options: ChatOptions, signal: AbortSignal, io: ChatIO = process, base = process.cwd()) {
   const storage = paths();
   let auth: Auth | undefined;
@@ -159,12 +349,18 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
   const redact = (text: string) =>
     (auth?.http ?? (earlyHttp ??= new Http(new SessionStore(storage.session), signal))).redact(text);
   let render: ChatRenderer | undefined;
+  let screen: ScreenUI | undefined;
   const configLoad = loadConfig(storage.configFile);
   try {
     validate(options, io);
     const config = await configLoad;
     render = new ChatRenderer(io, redact, options.quiet, renderEnabled(io.stdout, config.display.markdown, options),
       config.display.theme, options.raw, config.display.longWords);
+    if (chatMode(options, config, io.stdout) === 'full') {
+      screen = new ScreenUI(io, { redact, quiet: options.quiet, theme: config.display.theme,
+        longWords: config.display.longWords, widthSetting: config.display.width });
+    }
+    const ui: ChatUI = screen ?? new LineUI(render);
     const selected = preferences(config, options.profile, {
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: validateEffort(options.effort) } : {}),
@@ -173,8 +369,8 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     });
     if (!selected.model.trim()) throw new KaiError('USAGE', 'Model must be a nonempty string.');
 
-    auth = new Auth(storage, config, keychain, signal, render.warn);
-    const discovery = new Discovery(storage.endpoints, auth.http, render.warn);
+    auth = new Auth(storage, config, keychain, signal, ui.warn);
+    const discovery = new Discovery(storage.endpoints, auth.http, ui.warn);
     const data = new SiteData(discovery);
     const threads = new Threads(discovery);
     const refs = new ChatReferences(threads, storage.listCache, redact);
@@ -186,16 +382,19 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     let title = '';
     let last = newestAssistant([]);
     let imageStatus: ChatState['imageStatus'] = 'no';
+    let history: { thread: Thread; messages: Message[] } | undefined;
     if (options.select !== undefined) {
       const thread = await refs.resolveChat(options.select);
       const messages = await threads.getMessages(thread.id);
-      showHistory(thread, messages, render, options.all ? undefined : options.history ?? 10, !!options.reasoning, options.full);
+      // The full interface shows the history after taking the screen; line mode shows it now.
+      if (screen) history = { thread, messages };
+      else showHistory(thread, messages, ui, options.all ? undefined : options.history ?? 10, !!options.reasoning, options.full);
       threadId = thread.id;
       title = thread.title;
       last = newestAssistant(messages);
       imageStatus = historyHasImage(messages) ? 'yes' : 'no';
     }
-    const [quota, rawEstimates, economy, history] = await allSettledOrThrow([
+    const [quota, rawEstimates, economy, requestHistory] = await allSettledOrThrow([
       data.quota(true), data.estimates(), data.economy(), readHistory(storage.history),
     ] as const);
     signal.throwIfAborted();
@@ -204,7 +403,7 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     if (last.model && options.model === undefined && options.profile === undefined) {
       const mapped = mapHistoryModel(last.model, estimates);
       if (mapped) model = mapped;
-      else render.note("(this chat last used " + last.model + "; that model isn't available now, using " + model + ')');
+      else ui.note("(this chat last used " + last.model + "; that model isn't available now, using " + model + ')');
     }
     model = matchModel(model, estimates, redact, true);
 
@@ -214,18 +413,22 @@ export async function chatCommand(options: ChatOptions, signal: AbortSignal, io:
     const state: ChatState = {
       ...selected, ...context, model, threadId, imageStatus, previousStopped: new Set(), reasoning: !!options.reasoning,
       dailyRemaining, dailyAtStart: dailyRemaining, estimates, economy, count: 0, usdMicros: 0,
-      weeklyRemaining, weeklyAtStart: weeklyRemaining, pots: potSizes(history),
+      weeklyRemaining, weeklyAtStart: weeklyRemaining, pots: potSizes(requestHistory),
       confirmCost: config.chat.confirmCost, budgetNotices: new Set(),
-      unknownCost: 0, reloadBeforeTurn: false, pendingUsage: [],
+      unknownCost: 0, tokens: 0, reloadBeforeTurn: false, pendingUsage: [],
       base, title, staged: [], autopull: config.chat.autopull, lastWritten: null,
     };
+    const deps: ChatServices = { auth, data, discovery, threads, refs, storage, ui };
+    if (screen) return await runFull(screen, state, deps, options, signal, history);
     if (options.select !== undefined) render.out('');
     render.out('kai chat · ' + render.safeLine(model) + ' · effort ' + selected.effort + ' · web ' +
       (selected.web ? 'on' : 'off') + ' · today ' + formatPercent(dailyRemaining) + ' left · week ' + formatPercent(weeklyRemaining) + ' left' +
       '\n/help for commands · Enter sends · \\ + Enter for a new line · Ctrl-C stops an answer · Ctrl-D exits\n');
-    return await chatLoop(state, { auth, data, discovery, threads, refs, storage, render }, options, signal);
+    return await chatLoop(state, deps, options, signal, ui as LineUI);
   } catch (cause) {
     const error = failure(cause, signal);
+    // Errors before the full interface is up go to stderr as today, after any rows it was holding.
+    screen?.abandon();
     if (!render) {
       const config = await configLoad.catch(() => undefined);
       render = new ChatRenderer(io, redact, options.quiet, false, config?.display.theme);

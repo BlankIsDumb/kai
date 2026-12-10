@@ -25,12 +25,14 @@ Set `KAI_HOME` to use one directory for both config and data. `kai status` shows
 | `profiles.<name>.web` | `on` or `off` | inherit | Web search for this profile. |
 | `chat.autopull` | `on` or `off` | `off` | Download the files of each new answer in `kai chat` automatically. |
 | `chat.confirmCost` | `on` or `off` | `on` | Confirm chat messages at 5% of a day's allowance or more. Weekly draw and quota confirmations still apply when off. |
+| `chat.ui` | `full` or `line` | `full` | The `kai chat` interface. `full` keeps an input box and a status bar at the bottom of the terminal, with the conversation in the normal scrollback. `line` is the plain prompt. `kai chat` also uses `line` with `--line` or `--raw`, with `display.markdown` off, under `TERM=dumb`, or in a window under 40 columns or 8 rows. |
 | `display.markdown` | `on` or `off` | `on` | Format answers in the terminal with word wrapping, tables and Markdown styling. |
 | `display.theme` | `default`, `light` or `basic` | `default` | `default` uses the accent palette on the terminal's background. `light` uses darker accents for light terminals. `basic` uses the original ANSI styling and is also the fallback at 16 colours or fewer. |
-| `display.longWords` | `keep` or `break` | `keep` | `keep` leaves words wider than the window whole, so long URLs stay clickable and copyable in one piece. `break` splits them at the window edge. |
+| `display.longWords` | `keep` or `break` | `keep` | `keep` leaves words wider than the window whole, so long URLs stay clickable and copyable in one piece. `break` splits them at the window edge. In the full `kai chat` interface, a word wider than the window is still broken at the edge by the screen. |
+| `display.width` | `auto`, `full` or a whole number 40–400 | `auto` | Answer width in the full `kai chat` interface. `auto` uses the largest of 60, 80, 100 and 120 columns that fits the window (the whole window below 61 columns), `full` uses the whole window, and a number is capped at the window width. The input box and status bar always span the window. Line mode, `ask` and `show` keep the window width. |
 | `auth.username` | String or `none` | `none` | Saved sign-in username. `kai login --save` sets it. |
 
-Boolean values also accept `true`, `false`, `yes` and `no`. Boolean and effort words are case-insensitive.
+Boolean values also accept `true`, `false`, `yes` and `no`. Boolean, effort and width words are case-insensitive.
 Cost caps must be finite. `none` and `null` clear a nullable setting. For a string, quote the JSON value
 to store those words literally. In Windows PowerShell 5.1, write each inner `"` as `\"`.
 
@@ -128,7 +130,7 @@ inherit. Unsetting a whole custom profile removes it. Unsetting `reviewer` or `c
 `edit` needs an interactive terminal. Use the arrow keys and Enter to move through the menus. Each change
 saves immediately. Ctrl-C exits with code 130 and preserves changes that already saved. For model choices,
 kai uses the saved session if available. You can type a model ID if the list is unavailable or you want a different ID.
-Choose `Inherit` in a profile picker to remove that override.
+Choose `Inherit` in a profile picker to remove that override. For `display.width`, empty input keeps the current value.
 
 Changing or clearing `auth.username` can leave the old password in the keychain. This includes replacing it
 with `kai login --save`. If a saved password exists, kai prints this note on stderr and includes it in JSON

@@ -115,8 +115,10 @@ test('tokens known before the price count at the turn end; the price arrives lat
   expect(await status(chat)).toMatch(/0\.0000 USD this session · 8\.1k tok$/u);
   priced = true;
   chat.type('/cost\r');
-  // /cost has finished once its own row is written (the status bar updates earlier, while it still runs).
-  await chat.waitFor(screen => screen.includes('This session: 1 message · $0.0021'));
+  // The panel shows the exact total while its keys occupy the status bar.
+  await chat.waitFor(screen => screen.includes('This session  1 message · 0.0021 USD · ≈0.21% of a day · 8085 tokens'));
+  chat.type('\r');
+  await chat.waitFor(screen => screen.includes('0.0021 USD this session · 8.1k tok'));
   expect(await status(chat)).toMatch(/0\.0021 USD this session · 8\.1k tok$/u);
   expect(await chat.quit()).toBe(0);
   expect((await chat.term.all()).join('\n')).toContain('Session: 1 message · $0.0021');
@@ -179,14 +181,18 @@ test('a stopped turn whose usage was unknown is reconciled later, once', async (
   await chat.turns(1);
   expect((await chat.term.all()).join('\n')).toContain('(stopped — the site may still finish and bill this answer)');
   expect(await status(chat)).toMatch(/0\.0000 USD this session$/u);
-  const costRows = (all: string) => all.match(/This session: 1 message · \$0\.0021/gu)?.length ?? 0;
+  const costRows = (all: string) => all.match(/This session  1 message · 0\.0021 USD · ≈0\.21% of a day · 8085 tokens/gu)?.length ?? 0;
   chat.type('/cost\r');
   await chat.waitFor((_screen, all) => costRows(all) === 1);
+  chat.type('\r');
+  await chat.waitFor((screen, all) => costRows(all) === 0 && screen.includes('0.0021 USD this session · 8.1k tok'));
   expect(await status(chat)).toMatch(/0\.0021 USD this session · 8\.1k tok$/u);
   expect(reads).toBe(2);
   // The entry is gone: a second /cost reads nothing more and counts nothing again.
   chat.type('/cost\r');
-  await chat.waitFor((_screen, all) => costRows(all) === 2);
+  await chat.waitFor((_screen, all) => costRows(all) === 1);
+  chat.type('\r');
+  await chat.waitFor((screen, all) => costRows(all) === 0 && screen.includes('0.0021 USD this session · 8.1k tok'));
   expect(reads).toBe(2);
   expect(await status(chat)).toMatch(/0\.0021 USD this session · 8\.1k tok$/u);
   expect(await chat.quit()).toBe(0);

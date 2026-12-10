@@ -40,6 +40,7 @@ export const tuning = {
   // kai chat's full interface: a lone Esc waits this long for the rest of a key sequence; notices stay this
   // long (key prompts such as 'Press Esc again to stop' use keyNoticeMs, also their double-press window).
   escMs: 50, noticeMs: 5000, keyNoticeMs: 2000,
+  previewRows: 12, thinkingRows: 6,
   check: {
     allowanceMaxUsd: 0.70, // Full daily share; change only with the check spending policy.
     allowanceMinUsd: 0.40, // Floor for days with little daily quota left.

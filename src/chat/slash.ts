@@ -7,6 +7,7 @@ import { efforts, updateConfig, type Effort } from '../config.js';
 import { allSettledOrThrow, KaiError } from '../errors.js';
 import { renderHistory } from '../render/history.js';
 import { quotaLines } from '../render/quota.js';
+import { span, type Row } from '../render/width.js';
 import { abortable } from '../util/abortable.js';
 import { newChatList, parseChatRef, readListSnapshot } from '../util/chatref.js';
 import { historyHasImage, newestAssistant, unknownContext } from '../util/conversation.js';
@@ -14,22 +15,32 @@ import { modelAliases } from '../util/estimate.js';
 import { formatPercent, formatUsd } from '../util/history.js';
 import { emptyAnswer, lastWrittenFiles, namedVersions, savedLine, saveWorkspace, titleForPull, workspaceLines } from '../util/workspace.js';
 import { completeAttachment, detachPaths, pathArgs, stagePaths } from './attachments.js';
+import { clipboardText, copyClipboard } from './clipboard.js';
+import { answerBlocks, lastAnswerFrom } from './last-answer.js';
 import { resolvePendingUsage, type ChatServices, type ChatState } from './turn.js';
 import type { ChatUI } from './ui.js';
 
 // The key line of /help in the full interface (line mode keeps its own).
-export const fullKeys = 'Enter sends · Ctrl+J or \\ + Enter for a new line · Enter during an answer queues the message · ' +
-  'Esc twice stops an answer · Ctrl+C clears the box; on an empty box with nothing running, twice exits · ' +
-  'Ctrl+D on an empty box with nothing running exits';
+const fullKeys = [
+  ['Enter', 'Send a message or queue one during an answer.'],
+  ['New line', 'Ctrl+J, Shift+Enter where supported, or \\ then Enter.'],
+  ['Esc', 'Close suggestions or press twice to stop an answer.'],
+  ['Ctrl+C', 'Clear the box or press twice on an empty box to stop or exit.'],
+  ['Ctrl+D', 'Exit when the box is empty and nothing is running.'],
+  ['Tab', 'Open or move through suggestions.'],
+  ['@', 'Complete a local path to attach.'],
+  ['//', 'Start a message with a literal slash.'],
+];
 
-const descriptions = {
+export const descriptions = {
   help: 'Show commands and keys.',
   model: 'Show or change the model.',
   effort: 'Show or set low, medium or high reasoning effort.',
-  reasoning: "Show or hide the model's thinking.",
+  thinking: "Show or hide the model's thinking, or show its last reasoning.",
   web: 'Toggle web search or set it on or off.',
-  quota: 'Refresh and show quota and Economy Mode.',
   cost: 'Show session costs and refresh both quota pots.',
+  copy: 'Copy the last answer or one of its code blocks.',
+  retry: 'Send the last submitted message again.',
   history: 'Show the last 10 messages, or specify a count.',
   attach: 'Stage local files or folders for the next message.',
   detach: 'Remove staged attachments.',
@@ -41,17 +52,18 @@ const descriptions = {
   new: 'Start a new chat with the current settings.',
   clear: 'Clear the screen. The chat itself is kept.',
   exit: 'Exit the session.',
-  quit: 'Exit the session.',
 };
 
-const details: Record<keyof typeof descriptions, [string, string]> = {
+const details: Record<keyof typeof descriptions | 'reasoning' | 'quit', [string, string]> = {
   help: ['/help [command] shows commands and keys or details for one command.', 'Example: /help pull'],
   model: ['/model [id or substring] lists estimates and selects a model when given an id or unique match.', 'Example: /model luna'],
   effort: ['/effort [low|medium|high] shows or sets reasoning effort for this session.', 'Example: /effort high'],
-  reasoning: ['/reasoning [on|off] shows or sets whether to display model thinking for this session.', 'Example: /reasoning on'],
+  thinking: ['/thinking [on|off|last] shows or sets thinking display, or prints the last answer’s reasoning.', 'Example: /thinking last'],
+  reasoning: ['/reasoning [on|off] is an alias for /thinking.', 'Example: /thinking on'],
   web: ['/web [on|off] toggles web search without an argument or sets it explicitly.', 'Example: /web off'],
-  quota: ['/quota refreshes the quota bars and Economy Mode. It takes no arguments.', 'Example: /quota'],
   cost: ['/cost shows this session’s spending and refreshes both quota pots. It takes no arguments.', 'Example: /cost'],
+  copy: ['/copy [n] copies the last answer or code block n (numbered from 1).', 'Example: /copy 1'],
+  retry: ['/retry sends the last submitted message again with its accepted attachments.', 'Example: /retry'],
   history: ['/history [n] shows the last n messages (1–500, default 10).', 'Example: /history 25'],
   attach: ['/attach [paths…] stages files or tracked folders. With no paths it lists staged files and sizes.', 'Example: /attach "project notes.md" src'],
   detach: ['/detach <path> | --all removes a staged path (including its folder expansion) or clears the list.', 'Example: /detach --all'],
@@ -70,7 +82,7 @@ const details: Record<keyof typeof descriptions, [string, string]> = {
 type SlashCommand = { kind: 'command'; name: string; args: string[] };
 type SlashInput = SlashCommand | { kind: 'message'; text: string };
 
-export const cancellableCommands = new Set(['files', 'pull', 'list', 'select', 'history', 'quota', 'cost']);
+export const cancellableCommands = new Set(['files', 'pull', 'list', 'select', 'history', 'cost', 'copy']);
 
 export function parseSlash(line: string): SlashInput {
   const start = line.trimStart();
@@ -104,7 +116,7 @@ export function slashCompleter(
       const hits = completeAttachment(line, state.base, state.staged, redact);
       if (hits) return [hits, line];
     }
-    return [line.startsWith('/') ? Object.keys(descriptions).map(name => '/' + name)
+    return [line.startsWith('/') ? [...Object.keys(descriptions), 'quit'].map(name => '/' + name)
       .filter(name => name.startsWith(line.toLowerCase())) : [], line];
   };
 }
@@ -144,6 +156,18 @@ function usage(syntax: string): never {
   throw new KaiError('USAGE', 'Usage: ' + syntax);
 }
 
+export function retryRefusal(state: ChatState) {
+  if (state.staged.length) return 'Send or /detach the staged files first.';
+  if (!state.lastSent) return 'Nothing to retry yet.';
+}
+
+export function retryRecord(command: SlashCommand, state: ChatState) {
+  if (command.args.length) usage('/retry');
+  const refusal = retryRefusal(state);
+  if (refusal) throw new KaiError('USAGE', refusal);
+  return state.lastSent!;
+}
+
 function modelList(estimates: Estimates, economy: Economy | undefined, model: string) {
   const entries = Object.entries(estimates).sort(([a, left], [b, right]) =>
     left.weeklyPercentPer100kTokens - right.weeklyPercentPer100kTokens || a.localeCompare(b));
@@ -176,7 +200,7 @@ async function listChats(args: string[], line: string, deps: ChatServices, signa
 
 export async function dispatchSlash(
   command: SlashCommand, line: string, state: ChatState, deps: ChatServices, allowSwap: boolean, signal: AbortSignal,
-) {
+): Promise<'exit' | Row[] | undefined | void> {
   const { name, args } = command;
   const { auth, data, threads, refs, ui: render } = deps;
   const arg = args[0];
@@ -191,14 +215,22 @@ export async function dispatchSlash(
       if (arg !== undefined) {
         const command = arg.replace(/^\//, '').toLowerCase();
         if (!Object.hasOwn(details, command)) say('No help for /' + command + '. Type /help.');
-        else render.out(details[command as keyof typeof details].join('\n'));
+        else {
+          const rows = details[command as keyof typeof details];
+          if (render.mode === 'full') return rows.map(text => [span(text)]);
+          render.out(rows.join('\n'));
+        }
         return;
       }
       const commands = Object.entries(descriptions);
       const fileCommands = new Set(['attach', 'detach', 'pull', 'files', 'autopull']);
       const row = ([verb, description]: [string, string]) => ('/' + verb).padEnd(Math.max(10, verb.length + 2)) + description;
-      const keys = render.mode === 'full' ? fullKeys
-        : 'Enter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits';
+      if (render.mode === 'full') return [
+        ...commands.sort(([a], [b]) => a.localeCompare(b)).map(item => [span(row(item))]), [],
+        ...fullKeys.map(([key, detail]) => [span(key!.padEnd(10), 'user'), span(detail!)]),
+      ];
+      commands.push(['quit', descriptions.exit]);
+      const keys = 'Enter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits';
       render.out(commands.filter(([verb]) => !fileCommands.has(verb)).map(row).join('\n') +
         '\n' + keys +
         '\nUse // for a literal slash.\n\n' + commands.filter(([verb]) => fileCommands.has(verb)).map(row).join('\n') +
@@ -229,7 +261,10 @@ export async function dispatchSlash(
       if (!state.threadId) say('No chat yet; nothing in the workspace.');
       else {
         await wait(auth.ensure(signal));
-        render.out(workspaceLines(await wait(threads.listWorkspace(state.threadId, signal)), text => render.safeLine(text)).join('\n'));
+        const files = await wait(threads.listWorkspace(state.threadId, signal));
+        state.workspaceSeen ??= new Map();
+        for (const file of files) state.workspaceSeen.set(file.path, file);
+        render.out(workspaceLines(files, text => render.safeLine(text)).join('\n'));
       }
       return;
     case 'pull': {
@@ -275,11 +310,41 @@ export async function dispatchSlash(
       if (arg !== undefined) state.effort = arg as Effort;
       setting('Effort: ' + state.effort);
       return;
-    case 'reasoning':
-      if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/reasoning [on|off]');
+    case 'thinking': case 'reasoning':
+      if (name === 'thinking' && args.length === 1 && arg === 'last') {
+        const reasoning = state.lastAnswer?.reasoning;
+        if (reasoning?.length) render.thinkingLast(reasoning);
+        else say('No thinking in the last answer.');
+        return;
+      }
+      if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) {
+        usage(name === 'thinking' ? '/thinking [on|off|last]' : '/reasoning [on|off]');
+      }
       if (arg !== undefined) state.reasoning = arg === 'on';
-      setting('Reasoning: ' + (state.reasoning ? 'on' : 'off'));
+      setting('Thinking: ' + (state.reasoning ? 'on' : 'off'));
       return;
+    case 'copy': {
+      const answer = state.lastAnswer?.text;
+      if (!answer) { setting('Nothing to copy yet.'); return; }
+      let text = answer;
+      let success = 'Copied the last answer';
+      if (arg !== undefined) {
+        const blocks = answerBlocks(state.lastAnswer, render.redact);
+        if (args.length !== 1 || !/^\d+$/u.test(arg) || Number(arg) < 1) usage('/copy [1–' + blocks.length + ']');
+        const block = blocks[Number(arg) - 1];
+        if (!block) { setting('No code block ' + arg + ' in the last answer.'); return; }
+        text = block.text;
+        success = 'Copied code block ' + Number(arg) + ' (' + (block.language ? block.language + ', ' : '') +
+          block.lines + (block.lines === 1 ? ' line)' : ' lines)');
+      }
+      text = clipboardText(text, render.redact);
+      if (!text) { setting('Nothing to copy yet.'); return; }
+      const unavailable = await copyClipboard(text, signal);
+      if (!unavailable) setting(success);
+      else if (render.mode === 'full') setting(render.terminalClipboard(text));
+      else setting('Could not copy: ' + unavailable);
+      return;
+    }
     case 'web': {
       if (args.length > 1 || (arg !== undefined && arg !== 'on' && arg !== 'off')) usage('/web [on|off]');
       const enabled = arg === undefined ? !state.web : arg === 'on';
@@ -288,27 +353,41 @@ export async function dispatchSlash(
       setting('Web search: ' + (state.web ? 'on' : 'off'));
       return;
     }
-    case 'quota': {
+    case 'quota':
+      throw new KaiError('USAGE', 'Unknown command /quota. Did you mean /cost?');
+    case 'cost': {
       noArgs();
+      if (render.mode === 'full') render.activity('reading quota');
+      await wait(resolvePendingUsage(state, threads, signal));
       await wait(auth.ensure(signal));
-      const [quota, economy] = await wait(allSettledOrThrow([data.quota(true, signal), data.economy(signal)] as const));
+      const [quota, economy] = await wait(allSettledOrThrow([data.quota(true, signal), data.economy(signal, true)] as const));
       state.economy = economy;
       state.dailyRemaining = quota.daily.remainingPercent;
       state.weeklyRemaining = quota.weekly.remainingPercent;
-      for (const row of quotaLines(quota, economy)) say(row);
-      return;
-    }
-    case 'cost': {
-      noArgs();
-      await wait(resolvePendingUsage(state, threads, signal));
-      await wait(auth.ensure(signal));
-      const quota = await wait(data.quota(true, signal));
-      state.dailyRemaining = quota.daily.remainingPercent;
-      state.weeklyRemaining = quota.weekly.remainingPercent;
-      say('This session: ' + sessionTotals(state) + ' (≈' + formatPercent(state.usdMicros / 1e6 / state.pots.dailyUsd * 100) +
+      const dayShare = formatPercent(state.usdMicros / 1e6 / state.pots.dailyUsd * 100);
+      const quotaText = quotaLines(quota, economy);
+      if (render.mode === 'full') {
+        const limits = [
+          ['Today', quota.daily, state.dailyAtStart], ['Week', quota.weekly, state.weeklyAtStart],
+          ['Total', quota.combined, state.totalAtStart],
+        ] as const;
+        const bars = limits.map(([name, bucket, start], index): Row => {
+          const bars = Math.max(0, Math.min(20, Math.round(bucket.remainingPercent / 5)));
+          const reset = quotaText[index]!.split(' · resets ')[1];
+          return [span(name.padEnd(14), 'heading'), span('█'.repeat(bars), 'user'), span('░'.repeat(20 - bars), 'frame'),
+            span('  ' + formatPercent(bucket.remainingPercent) + ' left'),
+            span(' · was ' + formatPercent(start) + ' at the start · refills ' + reset, 'dim')];
+        });
+        return [[span('This session  ', 'heading'), span(sessionTotals(state).replace(/\$([\d.]+)/u, '$1 USD')),
+          span(' · ≈' + dayShare + ' of a day · ' + state.tokens + ' tokens' + withoutCost(state), 'dim')], [], ...bars,
+          [], [span('Economy Mode  ', 'heading'), span(render.safeLine(quotaText[4]!.slice('Economy Mode: '.length)))],
+          [span(quotaText[3]!, 'dim')]];
+      }
+      say('This session: ' + sessionTotals(state) + ' (≈' + dayShare +
         ' of a day) · today ' + formatPercent(state.dailyRemaining) + ' left (was ' + formatPercent(state.dailyAtStart) +
         ') · week ' + formatPercent(state.weeklyRemaining) + ' left (was ' + formatPercent(state.weeklyAtStart) +
         ')' + withoutCost(state));
+      for (const row of quotaText) say(row);
       return;
     }
     case 'history': {
@@ -336,7 +415,9 @@ export async function dispatchSlash(
       const last = newestAssistant(messages);
       state.threadId = thread.id;
       state.title = thread.title;
-      state.lastWritten = null;
+      state.lastWritten = lastWrittenFiles(messages);
+      state.lastAnswer = lastAnswerFrom(messages);
+      state.workspaceSeen?.clear();
       const { model: lastModelUsed, ...context } = last;
       Object.assign(state, context, { imageStatus: historyHasImage(messages) ? 'yes' : 'no' });
       if (lastModelUsed) {
@@ -351,6 +432,8 @@ export async function dispatchSlash(
       state.threadId = null;
       state.title = '';
       state.lastWritten = null;
+      state.lastAnswer = undefined;
+      state.workspaceSeen?.clear();
       Object.assign(state, unknownContext, { imageStatus: 'no' });
       setting('New chat.');
       return;

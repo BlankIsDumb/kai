@@ -237,8 +237,12 @@ test('readline forwards resize during confirmation and closes the gate on answer
   expect(stdout.listenerCount('resize')).toBe(0);
 });
 
-test('completes /reasoning as a slash command', () => {
-  expect(slashCompleter(() => [])('/rea')).toEqual([['/reasoning'], '/rea']);
+test('completes /thinking and omits the old command names', () => {
+  const complete = slashCompleter(() => []);
+  expect(complete('/thi')).toEqual([['/thinking'], '/thi']);
+  expect(complete('/rea')).toEqual([[], '/rea']);
+  expect(complete('/quo')).toEqual([[], '/quo']);
+  expect(complete('/qui')).toEqual([['/quit'], '/qui']);
 });
 
 test('spinner advances every 100 ms and erases immediately at the first tool event', () => {

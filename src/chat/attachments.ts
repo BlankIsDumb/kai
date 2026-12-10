@@ -82,7 +82,7 @@ type Resolved = { local: LocalAttachment; file: Attachment };
 type Mention = { start: number; end: number; files: Resolved[] };
 
 export async function resolveMessageAttachments(
-  base: string, text: string, staged: LocalAttachment[], ui: ChatUI, signal: AbortSignal,
+  base: string, text: string, staged: LocalAttachment[], ui: ChatUI, signal: AbortSignal, resolveMentions = true,
 ) {
   const files: Resolved[] = [];
   for (const local of staged) {
@@ -103,7 +103,7 @@ export async function resolveMessageAttachments(
 
   const recovered = new Set(staged.filter(file => file.recovered).map(file => file.absolute));
   const mentions: Mention[] = [];
-  for (const match of text.matchAll(/(^|\s)@(?:"([^"\r\n]+)"|([^"\s]+))/g)) {
+  for (const match of resolveMentions ? text.matchAll(/(^|\s)@(?:"([^"\r\n]+)"|([^"\s]+))/g) : []) {
     signal.throwIfAborted();
     const path = match[2] ?? match[3]!;
     const found = await expandAttachment(base, resolve(base, path), message => ui.note(message), signal);

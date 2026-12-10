@@ -1,14 +1,16 @@
 import { appendFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, expect, test, vi } from 'vitest';
 import { Http } from '../src/api/http.js';
+import { ChatStream, type ChatEvent } from '../src/api/sse.js';
 import { SSO } from '../src/auth/cookies.js';
 import type { ChatIO } from '../src/chat/input.js';
 import { ScreenUI } from '../src/chat/screen-ui.js';
+import type { ChatState } from '../src/chat/turn.js';
 import { chatMode } from '../src/commands/chat.js';
 import { defaults } from '../src/config.js';
 import { tuning } from '../src/util/estimate.js';
@@ -102,6 +104,151 @@ function heldStream(events: string, release: Promise<void>, sent: () => void) {
     },
   }), { headers: { 'content-type': 'text/event-stream' } });
 }
+
+test('chat tool activity follows outstanding call IDs through text commits and stream end', async () => {
+  const site = await fakeSite();
+  const chat = await openFull(site);
+  const start = (id: string, toolName: string) => ({ type: 'tool-input-start', toolCallId: id, toolName });
+  const input = (id: string) => ({ type: 'tool-input-available', toolCallId: id, toolName: 'read_fixture', input: { path: id + '.txt' } });
+  const end = (id: string) => ({ type: 'tool-output-available', toolCallId: id, output: 'ok' });
+  const batches = [
+    sse({ type: 'start', messageId: 'fixture-message' }, start('older', 'outer_fixture'), start('a', 'read_fixture'),
+      input('a'), start('b', 'read_fixture'), input('b'), { type: 'text-delta', id: 'txt', delta: 'committed answer\n' }),
+    sse(end('b')),
+    sse(end('a')),
+    sse(end('older'), start('start-only', 'temporary_fixture')),
+    sse({ type: 'finish', finishReason: 'stop' }, '[DONE]'),
+  ];
+  const events: ChatEvent[] = [];
+  const parser = new ChatStream(event => events.push(event), undefined, { chatEvents: true });
+  const encoded = batches.map(batch => new TextEncoder().encode(batch));
+  await parser.consume((async function* () { yield* encoded; })());
+  expect(events.filter(event => event.type === 'tool-start' || event.type === 'tool-end')).toEqual([
+    { type: 'tool-start', toolCallId: 'older', name: 'outer_fixture' },
+    { type: 'tool-start', toolCallId: 'a', name: 'read_fixture' },
+    { type: 'tool-start', toolCallId: 'b', name: 'read_fixture' },
+    { type: 'tool-end', toolCallId: 'b' }, { type: 'tool-end', toolCallId: 'a' },
+    { type: 'tool-end', toolCallId: 'older' }, { type: 'tool-start', toolCallId: 'start-only', name: 'temporary_fixture' },
+    { type: 'tool-end', toolCallId: 'start-only' },
+  ]);
+  expect(parser.toolCalls.map(tool => tool.toolCallId)).toEqual(['a', 'b', 'older']);
+
+  const body = deferred<ReadableStreamDefaultController<Uint8Array>>();
+  site.options.hook = url => url.pathname === '/api/chat' ? new Response(new ReadableStream<Uint8Array>({
+    start(controller) { body.resolve(controller); },
+  }), { headers: { 'content-type': 'text/event-stream' } }) : undefined;
+  await chat.ready();
+  chat.type('test tools\r');
+  const controller = await chat.within(body.promise, 'the tool stream');
+  controller.enqueue(encoded[0]);
+  await chat.waitFor(screen => screen.includes('using read_fixture') && screen.includes('committed answer'));
+  controller.enqueue(encoded[1]);
+  await chat.waitFor(screen => screen.includes('using read_fixture') && screen.includes('· read_fixture b.txt'));
+  controller.enqueue(encoded[2]);
+  await chat.waitFor(screen => screen.includes('using outer_fixture') && screen.includes('· read_fixture a.txt'));
+  controller.enqueue(encoded[3]);
+  await chat.waitFor(screen => screen.includes('using temporary_fixture'));
+  controller.enqueue(encoded[4]);
+  controller.close();
+  await chat.turns(1);
+  expect(await chat.view()).not.toContain('using ');
+  expect(await chat.quit()).toBe(0);
+});
+
+test('popup filters commands, dismisses through movement, and preserves argument suffixes', async () => {
+  const site = await fakeSite();
+  const chat = await openFull(site);
+  await chat.ready();
+  chat.type('/');
+  await chat.waitFor(screen => screen.includes('› /attach') && screen.includes('more'));
+  const afterDraw = chat.term.frames.length;
+  await delay(100);
+  expect(chat.term.frames.length).toBe(afterDraw);
+  chat.type('co extra\x01\x1b[C\x1b[C\x1b[C');
+  await chat.waitFor(screen => screen.includes('› /copy') && screen.includes('/cost'));
+  chat.type('\x1b');
+  await chat.waitFor(screen => !screen.includes('› /copy'));
+  chat.type('\x1b[D\x1b[C');
+  await delay(80);
+  expect(await chat.view()).not.toContain('› /copy');
+  chat.type('\t');
+  await chat.waitFor(screen => screen.includes('› /copy'));
+  chat.type('\x1b[B');
+  await chat.waitFor(screen => screen.includes('› /cost'));
+  chat.type('\r');
+  await chat.waitFor((_screen, all) => all.includes('Usage: /cost'));
+  expect(site.chats).toHaveLength(0);
+  expect(await chat.quit()).toBe(0);
+});
+
+test('held popup frame does not own Enter or Tab until its selected entry is delivered', async () => {
+  let release: (() => void) | undefined;
+  const held = deferred();
+  const { ui, stdin, term, timers } = withScreen(80, 24, (bytes, write) => {
+    if (frameText(bytes).includes('› /copy') && !release) { release = write; held.resolve(); }
+    else write();
+  });
+  const submit = vi.fn();
+  ui.onSubmit = submit;
+  ui.attach({ title: '', model: 'fixture-model', effort: 'medium', usdMicros: 0, estimates: {}, pots: { weeklyUsd: 5 } } as ChatState,
+    'fixture-list-cache.json');
+  try {
+    await term.settle();
+    stdin.write('/co');
+    timers.advance(32);
+    await held.promise;
+    stdin.write('\t');
+    expect(ui.editor.text).toBe('/co');
+    stdin.write('\r');
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ text: '/co' }));
+    release!();
+    await term.settle();
+    stdin.write('/co');
+    timers.advance(32);
+    await term.settle();
+    stdin.write('\r');
+    // The delivered /copy command-name entry inserts a space and opens the argument list.
+    expect(ui.editor.text).toBe('/copy ');
+    expect(submit).toHaveBeenCalledTimes(1);
+  } finally { ui.close(); }
+});
+
+test('popup picks only delivered selections in an 80 by 8 viewport', async () => {
+  const site = await fakeSite();
+  const chat = await openFull(site, {}, { rows: 8 });
+  await chat.ready();
+  chat.type('/model ');
+  await chat.waitFor(screen => screen.includes('› gpt-6-1-sol'));
+  chat.type('\x1b[B');
+  await chat.waitFor(screen => /› (?!gpt-6-1-sol)\S+/u.test(screen));
+  const selected = /› (\S+)/u.exec(await chat.view())?.[1];
+  chat.type('\r');
+  await chat.waitFor(screen => screen.includes('Model: ' + selected));
+  expect(site.chats).toHaveLength(0);
+  expect(await chat.quit()).toBe(0);
+});
+
+test('local completion keeps placeholder and grapheme units, quotes paths and hides dotfiles', async () => {
+  const site = await fakeSite();
+  await mkdir(join(site.home, 'fixture-dir'));
+  await writeFile(join(site.home, 'fixture-dir', 'my notes.txt'), 'text');
+  await writeFile(join(site.home, 'fixture-dir', '.hidden.txt'), 'hidden');
+  const chat = await openFull(site);
+  await chat.ready();
+  chat.type('\x1b[200~line one\nline two\x1b[201~ 👩‍💻 @fixture-d');
+  await chat.waitFor(screen => screen.includes('› fixture-dir'));
+  chat.type('\r');
+  await chat.waitFor(screen => screen.includes('› my notes.txt'));
+  expect(await chat.view()).not.toContain('.hidden.txt');
+  chat.type('.');
+  await chat.waitFor(screen => screen.includes('› .hidden.txt'));
+  chat.type('\x7f');
+  await chat.waitFor(screen => screen.includes('› my notes.txt'));
+  chat.type('\r');
+  await chat.waitFor(screen => screen.includes('@"fixture-dir/my notes.txt"') && screen.includes('[Pasted text #1'));
+  chat.type('\x03');
+  expect(await chat.quit()).toBe(0);
+});
 
 test('mode selection: line for TERM=dumb, --raw, --line, markdown off, chat.ui line, under 40 columns or 8 rows', () => {
   const config = defaults();
@@ -869,6 +1016,57 @@ test('a successful 401 retry makes two POST attempts, writes one user row and cl
   expect(await chat.quit()).toBe(0);
 });
 
+test('/retry preserves the sent prompt and accepted files, skips moved folder members and retries 401 once', async () => {
+  const site = await fakeSite();
+  const auth = await recoveryFixture(loginRedirect);
+  const acceptedBytes: string[] = [];
+  site.options.hook = async (url, init) => {
+    if (url.pathname === '/api/chat' && site.chats.length === 2) return new Response(null, { status: 401 });
+    if (url.pathname === '/api/files/upload') {
+      const form = init.body as FormData;
+      if (form.get('fileName') === 'accepted.txt') acceptedBytes.push(await (form.get('file') as File).text());
+    }
+    return auth(url, init);
+  };
+  await runGit(site.home, ['init', '-q']);
+  const folder = join(site.home, 'folder');
+  const moved = join(site.home, 'moved');
+  await mkdir(folder);
+  await writeFile(join(folder, 'member.txt'), 'folder content');
+  await writeFile(join(site.home, 'accepted.txt'), 'original bytes');
+  await writeFile(join(site.home, '.env'), 'fake-not-a-real-secret');
+  await runGit(site.home, ['add', '-f', '--', 'folder']);
+  const chat = await openFull(site, {}, { columns: 120 });
+  await chat.ready();
+  chat.type('/retry\r');
+  await chat.waitFor(screen => screen.includes('Nothing to retry yet.') && screen.includes('> /retry'));
+  chat.type('\x03/attach folder\r');
+  await chat.waitFor(screen => screen.includes('attached: folder/member.txt'));
+  chat.type('/retry\r');
+  await chat.waitFor(screen => screen.includes('Send or /detach the staged files first.') && screen.includes('> /retry'));
+  chat.type('\x03//help @accepted.txt @.env @created-later.txt\r');
+  await chat.waitFor(screen => screen.includes('Attach it anyway?'));
+  chat.type('n');
+  await chat.turns(1);
+  const before = site.chats[0]!.message.parts;
+  expect(before.at(-1)?.text).toBe('/help `accepted.txt` @.env @created-later.txt');
+  expect(site.uploads).toEqual(['folder/member.txt', 'accepted.txt']);
+  await writeFile(join(site.home, 'created-later.txt'), 'new file');
+  await writeFile(join(site.home, 'accepted.txt'), 'new bytes');
+  await rename(folder, moved);
+  await symlink(moved, folder, process.platform === 'win32' ? 'junction' : 'dir');
+  chat.type('/retry\r');
+  await chat.turns(2);
+  expect(site.chats).toHaveLength(3);
+  expect(site.chats.slice(1).map(body => body.message.parts.at(-1)?.text)).toEqual([before.at(-1)?.text, before.at(-1)?.text]);
+  expect(site.uploads).toEqual(['folder/member.txt', 'accepted.txt', 'accepted.txt']);
+  expect(acceptedBytes).toEqual(['original bytes', 'new bytes']);
+  const all = (await chat.term.all()).join('\n');
+  expect(all).toContain('it moved outside folder');
+  expect(all.match(/▌ \/\/help @accepted\.txt @\.env @created-later\.txt/gu)).toHaveLength(2);
+  expect(await chat.quit()).toBe(0);
+});
+
 test('a failing quota read for a selected chat happens before the screen is taken and prints to stderr', async () => {
   const site = await fakeSite();
   site.options.hook = url => {
@@ -989,7 +1187,7 @@ test('the window title follows the chat and is popped at exit', async () => {
   expect(chat.term.frames.at(-1)).toContain('\x1b[23;0t');
 });
 
-test('settings show as notices; /autopull also leaves a row; /help shows the full keys; /clear empties the viewport', async () => {
+test('settings show as notices; /autopull leaves a row; /help displays a panel; /clear empties the viewport', async () => {
   const site = await fakeSite();
   const chat = await openFull(site, {}, { columns: 120 });
   await chat.ready();
@@ -1001,20 +1199,24 @@ test('settings show as notices; /autopull also leaves a row; /help shows the ful
   await chat.waitFor(screen => screen.includes('│  Autopull: on (saved'));
   expect((await lines(chat)).slice(0, -1).join('\n')).toContain('Autopull: on (saved; applies to future kai chat sessions)');
   chat.type('/help\r');
-  await chat.waitFor(screen => screen.includes('/help <command> for details.'));
+  await chat.waitFor(screen => screen.includes('/clear    Clear the screen.'));
   const help = (await lines(chat)).join('\n');
   expect(help).toContain('/clear    Clear the screen. The chat itself is kept.');
-  // The key line wraps at word boundaries.
-  expect(help.replace(/\n/gu, ' ')).toContain('Enter sends · Ctrl+J or \\ + Enter for a new line · Enter during an answer ' +
-    'queues the message · Esc twice stops an answer · Ctrl+C clears the box; on an empty box with nothing running, twice ' +
-    'exits · Ctrl+D on an empty box with nothing running exits');
+  chat.type('\x1b[6~');
+  await chat.waitFor(screen => screen.includes('Start a message with a literal slash.'));
+  expect(await chat.view()).toContain('Ctrl+J, Shift+Enter where supported');
+  chat.type('discard this');
+  await chat.waitFor(screen => !screen.includes('Start a message with a literal slash.'));
+  expect(await chat.view()).not.toContain('discard this');
   await chat.term.resize(120, 40);
   chat.stdout.emit('resize');
   chat.type('/clear\r');
   await chat.waitFor(screen => screen.includes('Cleared'));
   const view = await chat.term.viewport();
   expect(view.slice(0, -4).every(line => line === '')).toBe(true);
-  expect((await chat.term.scrollback()).join('\n')).toContain('/help <command> for details.');
+  const scrollback = (await chat.term.scrollback()).join('\n');
+  expect(scrollback).not.toContain('Start a message with a literal slash.');
+  expect(scrollback).toContain('Autopull: on (saved');
   expect(await chat.quit()).toBe(0);
 });
 

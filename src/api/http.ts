@@ -46,6 +46,29 @@ export class Http {
     return this.redactionSecrets().some(secret => secret !== undefined && /[ \t]/.test(secret));
   }
 
+  redactionHasLineBreak() {
+    return this.redactionSecrets().some(secret => secret !== undefined && /[\r\n]/u.test(secret));
+  }
+
+  /** Check the same secret spellings as redact(), including matches across an editor splice. */
+  redactionOverlaps(text: string, from: number, to: number) {
+    if (to <= from) return false;
+    for (const secret of this.redactionSecrets()) {
+      if (!secret) continue;
+      for (const spelling of this.secretSpellings(secret)) {
+        const hit = text.indexOf(spelling, Math.max(0, from - spelling.length + 1));
+        if (hit !== -1 && hit < to) return true;
+      }
+    }
+    return false;
+  }
+
+  private secretSpellings(secret: string) {
+    // Raw answer text can contain a fenced JSON string that escaped the secret.
+    return [...new Set([JSON.stringify(secret).slice(1, -1), secret, encodeURIComponent(secret),
+      new URLSearchParams({ v: secret }).toString().slice(2)])];
+  }
+
   redact(message: string) {
     message = message.replace(httpsUrl, url => {
       if (storageSignature.test(url)) return '[redacted]';

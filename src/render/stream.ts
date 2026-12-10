@@ -12,6 +12,7 @@ export class StreamRenderer {
 
   get holdingTable() { return this.parser.holdingTable; }
   get holding() { return this.parser.holding; }
+  pendingProse() { return this.parser.pendingProse(); }
 
   private styled(rows: Row[]) {
     return rows.map(row => paint(row, this.options.style));

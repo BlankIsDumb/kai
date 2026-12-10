@@ -53,8 +53,8 @@ export class SiteData {
     }));
   }
 
-  async economy(signal?: AbortSignal): Promise<Economy | undefined> {
-    const value = await this.get('economy', false, signal);
+  async economy(signal?: AbortSignal, fresh = false): Promise<Economy | undefined> {
+    const value = await this.get('economy', fresh, signal);
     if (value === undefined) return;
     const data = readObject(value);
     if (typeof data?.enabled !== 'boolean' || !Array.isArray(data.allowedModelIds) ||

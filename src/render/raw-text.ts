@@ -1,3 +1,8 @@
+export function lastRelease(text: string, linesOnly: boolean) {
+  const newline = text.lastIndexOf('\n');
+  return linesOnly ? newline : Math.max(newline, text.lastIndexOf(' '), text.lastIndexOf('\t'));
+}
+
 export class RawTextBuffer {
   private pending: string[] = [];
   private lineBoundaries?: boolean;
@@ -9,8 +14,7 @@ export class RawTextBuffer {
     this.lineBoundaries ??= this.needsLines();
     // A raw secret containing a newline can still span releases. Keep CR and other
     // stripped controls inside the pending text so they can't hide a joined secret.
-    const newline = delta.lastIndexOf('\n');
-    const end = this.lineBoundaries ? newline : Math.max(newline, delta.lastIndexOf(' '), delta.lastIndexOf('\t'));
+    const end = lastRelease(delta, this.lineBoundaries);
     if (end === -1) {
       this.pending.push(delta);
       return '';

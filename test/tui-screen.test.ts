@@ -481,11 +481,13 @@ test('the best-effort restore clears the live region, parks the cursor below the
 });
 
 test('a failed close restores the painted footprint and parks the cursor after the last painted row', async () => {
-  const { term, screen } = setup(80, 24);
+  const { term, screen } = setup(80, 8);
   const write = vi.spyOn(term.output, 'write');
   screen.start();
   screen.append(plainRows(numbered('row', 3)));
+  screen.openOverlay(plainRows(['overlay 1', 'overlay 2', 'overlay 3']));
   screen.flushNow();
+  expect((await term.viewport()).slice(1, 4)).toEqual(['overlay 1', 'overlay 2', 'overlay 3']);
   write.mockImplementationOnce(() => { throw new Error('fixture write failure'); });
   screen.append(plainRows(['pending']));
   expect(() => screen.close(plainRows(['Session']))).toThrow('fixture write failure');
@@ -503,6 +505,48 @@ test('best-effort restore on a full viewport scrolls once to leave room for the 
   screen.restoreSync();
   term.feed('$');
   expect((await term.all()).filter(Boolean)).toEqual(['first', 'last', '$']);
+});
+
+test('live frame overlay restores late-redacted rows on ordinary close, scroll, height change and clear', async () => {
+  let overlay: Row[] | undefined;
+  let redact = false;
+  let height = 1;
+  const { term, screen } = setup(80, 12, 1, {
+    live: g => ({ ...box(height)(g), overlay }),
+    redact: text => redact ? text.replaceAll('fixtureTOKEN', '[redacted]') : text,
+  });
+  screen.start();
+  screen.append(plainRows([...numbered('row', 7), 'safe fixtureTOKEN']));
+  overlay = plainRows(['fixture popup']);
+  screen.flushNow();
+  expect((await term.viewport())[7]).toBe('fixture popup');
+  redact = true;
+  overlay = undefined;
+  screen.flushNow();
+  expect((await term.viewport())[7]).toBe('safe [redacted]');
+  overlay = plainRows(['fixture popup']);
+  screen.flushNow();
+  height++;
+  screen.append(plainRows(['later']));
+  screen.flushNow();
+  screen.clear();
+  expect((await term.scrollback()).join('\n')).not.toContain('fixture popup');
+  expect((await term.viewport()).join('\n')).toContain('fixture popup');
+});
+
+test('a host height shrink can move covered rows before the settled reset, which adds none', async () => {
+  const overlay = plainRows(numbered('fixture popup', 10));
+  const { term, screen, timers } = setup(80, 18, 1, { live: g => ({ ...box(1)(g), overlay: overlay.slice(-g.rows + 4) }) });
+  screen.start();
+  screen.append(plainRows(numbered('row', 14)));
+  screen.flushNow();
+  await term.resize(80, 8);
+  const host = (await term.scrollback()).filter(row => row.startsWith('fixture popup'));
+  screen.resized();
+  timers.advance(100);
+  const after = (await term.scrollback()).filter(row => row.startsWith('fixture popup'));
+  expect(after).toEqual(host);
+  expect((await term.viewport()).slice(0, 4)).toEqual(numbered('fixture popup', 4, 7));
 });
 
 test('a resize timer reports a write error through the scheduled frame error handler', async () => {

@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import lockfile from 'proper-lockfile';
@@ -992,6 +993,26 @@ test('ask keeps piped and machine bytes, drops the internal SSE marker, and hono
   const shown = await withStdoutTty(true, () => capture(() => run({ json: false }, true), false));
   expect(shown.stdout).toBe('before\n  private\nafter\n');
   expect(shown.stderr).toEqual([]);
+});
+
+test('ask stream JSON preserves the bytes of interleaved reasoning, tools and partial words', async () => {
+  await setup(sse(
+    { type: 'reasoning-start', id: 'reason' }, { type: 'reasoning-delta', id: 'reason', delta: 'fixture thought' },
+    { type: 'tool-input-start', toolCallId: 'a', toolName: 'read_file' },
+    { type: 'tool-input-available', toolCallId: 'a', toolName: 'read_file', input: { path: 'a.txt' } },
+    { type: 'text-delta', id: 'text', delta: 'par' },
+    { type: 'tool-input-start', toolCallId: 'b', toolName: 'read_file' },
+    { type: 'tool-input-available', toolCallId: 'b', toolName: 'read_file', input: { path: 'b.txt' } },
+    { type: 'tool-output-available', toolCallId: 'b', output: { content: 'B' } },
+    { type: 'reasoning-end', id: 'reason' },
+    { type: 'tool-input-start', toolCallId: 'c', toolName: 'start_only' },
+    { type: 'text-delta', id: 'text', delta: 'tial' },
+    { type: 'tool-output-available', toolCallId: 'a', output: { content: 'A' } },
+    { type: 'finish', finishReason: 'stop' }, '[DONE]',
+  ));
+  vi.spyOn(performance, 'now').mockReturnValue(1234);
+  const { stdout } = await capture(() => runRequest({ ...shared, json: false, streamJson: true }, ask, ['question'], signal()));
+  expect(stdout).toMatchSnapshot();
 });
 
 test('ask reads display.longWords from config and only breaks words in formatted output', async () => {

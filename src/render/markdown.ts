@@ -546,7 +546,10 @@ export function redactRow(row: Row, redact: Redact = identity): Row {
 export type MarkdownOptions = {
   width: number; style: Style; reasoning: boolean; hint: string; redact?: Redact; longWords?: LongWords;
 };
-type ParserOptions = Omit<MarkdownOptions, 'width' | 'style'> & { width: () => number };
+export type FenceEvent = { kind: 'open'; info: string } | { kind: 'line'; text: string } | { kind: 'close' };
+type ParserOptions = Omit<MarkdownOptions, 'width' | 'style'> & {
+  width: () => number; fenceEvent?: (event: FenceEvent) => void;
+};
 type Table = { header: Row[]; align: Alignment[]; body: Row[][]; chars: number; headingChars: number; drawn: boolean; owner?: ListLevel };
 const tableStart = /^ {0,3}\|/;
 const fenceStart = /^( *)(`{3,}|~{3,})(.*)$/u;
@@ -609,6 +612,7 @@ type ListLevel = {
 type ParagraphLine = { text: string; prefix: Row; hang: number; owner?: ListLevel; sourceBreak: boolean };
 type InlineHold = { lines: ParagraphLine[]; text: string; opener: InlineOpener };
 type SourceLine = { text: string; chars: number; sourceBreak: boolean };
+export type PendingProse = { text: string; indent: { hang: number; quote: number }; prefix: string };
 const displayOpen = /^( *)(\\\[|\$\$)\s*$/u;
 const displayLine = /^( *)(\\\[|\$\$)(.*)(\\\]|\$\$)([.,;:]?)\s*$/u;
 const closers: Record<string, string> = { '\\[': '\\]', $$: '$$' };
@@ -785,6 +789,37 @@ export class MarkdownParser {
         this.hidden(text.slice(index + 1));
       }
     }
+  }
+
+  /** Read the current source line without advancing a block, inline hold, or pending CR. */
+  pendingProse(): PendingProse | undefined {
+    return this.pendingLine(this.chunks.join(''), 0, '');
+  }
+
+  private pendingLine(source: string, depth: number, prefix: string): PendingProse | undefined {
+    if (!source || this.ended || this.thinking || this.hiddenOnLine || this.fence || this.display || this.comment ||
+        this.hold || this.candidate || this.table) return;
+    const indent = leadingSpaces(source);
+    const bare = source.slice(indent);
+    if (!bare || bare.startsWith('\t')) return;
+    const quote = this.quotePrefix(source);
+    if (quote && depth < 8) {
+      const child = this.quote?.child;
+      const nested = child ?? this;
+      const rest = source.slice(quote.length);
+      const result = nested.pendingLine(rest, depth + 1, prefix + quote);
+      if (result) result.indent.hang += (this.quote?.owner ?? this.listAt(indent))?.hang ?? 0;
+      return result;
+    }
+    if (this.quote?.child.lazyQuoteLine(source)) return this.quote.child.pendingLine(source, depth + 1, prefix);
+    const list = listStart.exec(source);
+    const owner = this.paragraph?.owner ?? this.listAt(indent);
+    if (!list && (this.code && indent >= this.code.column || !this.paragraph && indent >= (owner?.contentColumn ?? 0) + 4)) return;
+    const text = list ? list[3]! : bare;
+    // Block prefixes may still become an opener. Decline a preview until the suffix disambiguates it.
+    if (!text.trim() || /^(?:[<>|`~\\]|\$\$|\$\s*$|#{1,6}(?:\s|$)|[-*+=_]+\s*$|\d+[.)]?$)/u.test(text)) return;
+    const hang = list ? source.length - text.length : owner?.hang ?? Math.min(indent, 8, Math.floor(this.options.width() / 3));
+    return { text, indent: { hang, quote: depth }, prefix: prefix + source.slice(0, source.length - text.length) };
   }
 
   private complete(sourceBreak: boolean) {
@@ -1078,9 +1113,12 @@ export class MarkdownParser {
       const { marker, indent } = this.fence;
       if (closing && closing[2]![0] === marker[0] && closing[2]!.length >= marker.length && !closing[3]!.trim()) {
         this.fence = undefined;
+        this.options.fenceEvent?.({ kind: 'close' });
       } else {
         const leading = leadingSpaces(text);
-        this.emit([span(' '.repeat(2 + Math.min(indent, 8)) + text.slice(Math.min(leading, indent)), 'code')]);
+        const content = text.slice(Math.min(leading, indent));
+        this.options.fenceEvent?.({ kind: 'line', text: content });
+        this.emit([span(' '.repeat(2 + Math.min(indent, 8)) + content, 'code')]);
       }
       return;
     }
@@ -1189,6 +1227,7 @@ export class MarkdownParser {
       this.endParagraph();
       this.dedent(indent);
       this.fence = { marker: fence[2]!, indent: fence[1]!.length };
+      this.options.fenceEvent?.({ kind: 'open', info: fence[3]!.trim() });
       return;
     }
     if (!this.paragraph && indent >= 4) {

@@ -13,6 +13,10 @@ export type ChatEvent =
   | { type: 'model'; modelUsed: string }
   | { type: 'text'; delta: string }
   | { type: 'text-end' }
+  | { type: 'reasoning'; id: string; delta: string }
+  | { type: 'reasoning-end'; id: string }
+  | { type: 'tool-start'; toolCallId: string; name: string }
+  | { type: 'tool-end'; toolCallId: string }
   | ({ type: 'tool' } & Omit<ToolCall, 'toolCallId'>);
 
 export class ChatStream {
@@ -29,14 +33,21 @@ export class ChatStream {
   private readonly tools = new Map<string, ToolCall>();
   private readonly emitted = new Set<string>();
   private readonly outputs = new Set<string>();
+  // Starts may never get an input or output. Keep them out of the legacy tool list.
+  private readonly runningTools = new Set<string>();
+  private readonly reasoning = new Map<string, { parts: string[]; opened: boolean; ended: boolean }>();
+  private readonly reasoningOrder: string[] = [];
   private lastTextId: string | undefined;
 
   constructor(
     private readonly emit: (event: ChatEvent) => void = () => {},
     private readonly redact: (message: string) => string = message => message,
+    private readonly options: { chatEvents?: boolean } = {},
   ) {}
 
   get text() { return Array.from(this.texts.values()).join(''); }
+  get answerText() { return Array.from(this.texts.values()).filter(Boolean).join('\n'); }
+  get reasoningText() { return this.reasoningOrder.map(id => this.reasoning.get(id)!.parts.join('')); }
   get toolCalls() { return Array.from(this.tools.values()); }
   get toolOutputs() {
     return Array.from(this.outputs, id => this.tools.get(id)!);
@@ -96,6 +107,32 @@ export class ChatStream {
       case 'text-end':
         this.emit({ type: 'text-end' });
         break;
+      case 'reasoning-start': case 'reasoning-delta': case 'reasoning-end': {
+        if (!this.options.chatEvents || typeof e.id !== 'string') break;
+        let part = this.reasoning.get(e.id);
+        if (!part) this.reasoning.set(e.id, part = { parts: [], opened: false, ended: false });
+        if (part.ended) break;
+        if (e.type === 'reasoning-end') {
+          part.ended = true;
+          this.emit({ type: 'reasoning-end', id: e.id });
+        } else if (e.type === 'reasoning-delta' && typeof e.delta === 'string') {
+          part.parts.push(e.delta);
+          if (!part.opened && /[\p{L}\p{N}]/u.test(e.delta)) {
+            part.opened = true;
+            this.reasoningOrder.push(e.id);
+          }
+          this.emit({ type: 'reasoning', id: e.id, delta: e.delta });
+        }
+        break;
+      }
+      case 'tool-input-start':
+        if (this.options.chatEvents && typeof e.toolCallId === 'string' && typeof e.toolName === 'string' &&
+            !this.runningTools.has(e.toolCallId)) {
+          this.emit({ type: 'tool-start', toolCallId: e.toolCallId, name: e.toolName });
+          if (this.outputs.has(e.toolCallId)) this.emit({ type: 'tool-end', toolCallId: e.toolCallId });
+          else this.runningTools.add(e.toolCallId);
+        }
+        break;
       case 'tool-input-available':
         if (typeof e.toolCallId === 'string' && typeof e.toolName === 'string') {
           const earlier = this.tools.get(e.toolCallId);
@@ -106,6 +143,7 @@ export class ChatStream {
         break;
       case 'tool-output-available':
         if (typeof e.toolCallId === 'string') {
+          if (this.runningTools.delete(e.toolCallId)) this.emit({ type: 'tool-end', toolCallId: e.toolCallId });
           const tool = this.tools.get(e.toolCallId) ?? { toolCallId: e.toolCallId, name: '', input: null };
           tool.output = e.output;
           this.tools.set(e.toolCallId, tool);
@@ -174,6 +212,8 @@ export class ChatStream {
       if (error instanceof KaiError) throw error;
       throw new KaiError('NETWORK', 'The connection failed while receiving the stream.');
     } finally {
+      for (const toolCallId of this.runningTools) this.emit({ type: 'tool-end', toolCallId });
+      this.runningTools.clear();
       for (const tool of this.tools.values()) if (tool.name) this.emitTool(tool);
     }
   }

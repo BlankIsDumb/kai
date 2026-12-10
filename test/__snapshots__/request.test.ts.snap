@@ -1,0 +1,12 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`ask stream JSON preserves the bytes of interleaved reasoning, tools and partial words 1`] = `
+"{"type":"start","model":"gpt-6-1-sol","effort":"medium"}
+{"type":"warning","message":"Server function not found: settings."}
+{"type":"text","delta":"par"}
+{"type":"tool","name":"read_file","input":{"path":"b.txt"},"output":{"content":"B"}}
+{"type":"text","delta":"tial"}
+{"type":"tool","name":"read_file","input":{"path":"a.txt"},"output":{"content":"A"}}
+{"type":"result","ok":true,"model":"gpt-6-1-sol","modelUsed":null,"effort":"medium","threadId":null,"text":"partial","finishReason":"stop","truncated":false,"toolCalls":[{"toolCallId":"a","name":"read_file","input":{"path":"a.txt"},"output":{"content":"A"}},{"toolCallId":"b","name":"read_file","input":{"path":"b.txt"},"output":{"content":"B"}}],"pulled":[],"attachments":[],"quota":{"before":{"daily":{"usedPercent":83.17219999999999,"remainingPercent":16.82780000000001,"resetAt":1795485600000,"status":"available"},"weekly":{"usedPercent":0,"remainingPercent":100,"resetAt":1795971600000,"status":"available"},"combined":{"usedPercent":13.862033333333335,"remainingPercent":86.13796666666667,"resetAt":1795485600000,"status":"available"}},"after":{"daily":{"usedPercent":84.37219999999999,"remainingPercent":16.82780000000001,"resetAt":1795485600000,"status":"available"},"weekly":{"usedPercent":0,"remainingPercent":100,"resetAt":1795971600000,"status":"available"},"combined":{"usedPercent":14.062033333333334,"remainingPercent":86.13796666666667,"resetAt":1795485600000,"status":"available"}}},"cost":{"dailyPct":1.2,"weeklyPct":0,"combinedPct":0.2,"split":"daily"},"usage":null,"estimate":{"dailyPct":1.3004,"combinedPct":0.2167333333333333,"weeklyDrawPct":0,"usd":{"low":0.005004,"likely":0.013004,"high":0.029755},"tokens":{"fresh":2502,"cached":0,"output":800},"basis":"seed"},"durationSec":0,"warnings":["Server function not found: settings."],"error":null}
+"
+`;

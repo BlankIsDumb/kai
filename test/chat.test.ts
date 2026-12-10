@@ -278,8 +278,8 @@ test('formatted chat prints a status and continuation bar and keeps slash comman
   expect(tty.log.stdout).toMatch(/\n\n── [^\n]+\npong\n/u);
   expect(tty.log.stderr).toMatch(/\n— .* tok/u);
   const headers = tty.log.stdout.match(/── [^\n]+─\n/gu)?.length;
-  await tty.send('/reasoning');
-  expect(tty.log.stdout).toContain('Reasoning: off\n');
+  await tty.send('/thinking');
+  expect(tty.log.stdout).toContain('Thinking: off\n');
   expect(tty.log.stdout.match(/── [^\n]+─\n/gu)).toHaveLength(headers!);
   await tty.send('//literal');
   expect(api.chats[1]?.message.parts[0]?.text).toBe('/literal');
@@ -319,7 +319,7 @@ test('formatted chat keeps thinking hidden across tools and applies /reasoning t
   expect(output).not.toContain('private line');
   expect(output.indexOf('── ')).toBeLessThan(output.indexOf('· web_search'));
   expect(output.indexOf('· read_file sample.txt')).toBeLessThan(output.indexOf('public answer'));
-  expect(tty.log.stdout).toContain('thinking hidden (use /reasoning on to show it)');
+  expect(tty.log.stdout).toContain('thinking hidden (use /thinking on to show it)');
   expect(tty.log.stdout).toContain('public answer\n');
   await tty.send('/reasoning on');
   await tty.send('shown');
@@ -332,11 +332,46 @@ test('formatted chat keeps thinking hidden across tools and applies /reasoning t
   await tty.send('/select ' + threadId);
   expect(tty.log.stdout.slice(beforeSelect)).toContain('fixture history reasoning');
   await tty.send('/reasoning off');
-  expect(tty.log.stdout).toContain('Reasoning: off\n');
+  expect(tty.log.stdout).toContain('Thinking: off\n');
   await tty.quit();
   const reopened = await api.open({ raw: false, reasoning: true, select: threadId });
   expect(reopened.log.stdout).toContain('fixture history reasoning');
   await reopened.quit();
+});
+
+test.each([false, true])('line mode drops an incomplete reasoning word at the first answer text (raw=%s)', async raw => {
+  const api = await setup();
+  const redact = Http.prototype.redact;
+  vi.spyOn(Http.prototype, 'redact').mockImplementation(function (this: Http, value) {
+    this.hide('fixtureSECRET');
+    return redact.call(this, value);
+  });
+  api.options.events = [{ type: 'reasoning-delta', id: 'think', delta: 'explanation fixtureSEC' },
+    { type: 'text-delta', id: 'text', delta: 'answer line\n' },
+    { type: 'reasoning-delta', id: 'think', delta: 'RET' }, { type: 'reasoning-end', id: 'think' }]
+    .map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n';
+  const tty = await api.open({ raw, reasoning: true });
+  await tty.send('question');
+  expect(tty.log.stdout).toContain('explanation');
+  expect(tty.log.stdout).toContain('answer line');
+  expect(tty.log.all).not.toContain('fixtureSEC');
+  await tty.send('/thinking last');
+  expect(tty.log.stdout).toContain('explanation [redacted]');
+  await tty.quit();
+});
+
+test('line /cost rereads quota and Economy Mode for consecutive commands', async () => {
+  const api = await setup();
+  const tty = await api.open();
+  await tty.send('/cost');
+  expect(tty.log.stdout).toContain('Economy Mode: off');
+  api.economy.enabled = true;
+  api.economy.title = 'Fixture economy';
+  const from = tty.log.stdout.length;
+  await tty.send('/cost');
+  expect(tty.log.stdout.slice(from)).toMatch(/This session:[^\n]+\ntoday /u);
+  expect(tty.log.stdout.slice(from)).toContain('Economy Mode: on — Fixture economy');
+  await tty.quit();
 });
 
 test('live chat draws a held table at text-end before a tool and later text', async () => {
@@ -745,11 +780,15 @@ test('slash settings stay local, list commands cache a generation, /select resol
   await tty.send('/help');
   const help = tty.log.stdout.slice(tty.log.stdout.indexOf('/help     Show commands and keys.')).split('\n');
   expect(help[0]).toBe('/help     Show commands and keys.');
-  expect(help[3]).toBe("/reasoning Show or hide the model's thinking.");
-  expect(help[7]).toBe('/history  Show the last 10 messages, or specify a count.');
-  expect(help[11]).toBe('/clear    Clear the screen. The chat itself is kept.');
-  expect(help.slice(0, 14).map(line => line.search(/\s\S/) + 1)).toEqual([10, 10, 10, 11, ...Array(10).fill(10)]);
-  expect(help.slice(14, 16)).toEqual([
+  expect(help[3]).toBe("/thinking Show or hide the model's thinking, or show its last reasoning.");
+  expect(help[8]).toBe('/history  Show the last 10 messages, or specify a count.');
+  expect(help[12]).toBe('/clear    Clear the screen. The chat itself is kept.');
+  expect(help[6]).toMatch(/^\/copy +\S/);
+  expect(help[7]).toMatch(/^\/retry +\S/);
+  expect(help[14]).toBe('/quit     Exit the session.');
+  expect(help.join('\n')).not.toMatch(/^\/(reasoning|quota)\b/m);
+  expect(help.slice(0, 15).map(line => line.search(/\s\S/) + 1)).toEqual(Array(15).fill(10));
+  expect(help.slice(15, 17)).toEqual([
     'Enter sends · \\ at line end continues · Ctrl-C stops an answer or clears the line · Ctrl-D or /exit quits',
     'Use // for a literal slash.',
   ]);
@@ -776,6 +815,12 @@ test('slash settings stay local, list commands cache a generation, /select resol
   expect(tty.log.stdout).toContain('Web search: off');
   expect(tty.log.stdout).toContain('Web search: on');
   await tty.send('/quota');
+  expect(tty.log.stderr).toContain('Unknown command /quota. Did you mean /cost?');
+  await tty.send('/reasoning last');
+  expect(tty.log.stderr).toContain('Usage: /reasoning [on|off]');
+  const costStart = tty.log.stdout.length;
+  await tty.send('/cost');
+  expect(tty.log.stdout.slice(costStart)).toMatch(/This session: [^\n]+\ntoday    \[.*\] 16.828% remaining/);
   expect(tty.log.stdout).toMatch(/today    \[.*\] 16.828% remaining/);
   expect(tty.log.stdout).toContain('Economy Mode: on');
   await tty.send('/unknown');
@@ -1945,8 +1990,8 @@ test('skips a staged folder entry when a parent is redirected outside the attach
 });
 
 test.each([
-  ['/files', 'workspaceFiles'], ['/pull', 'messages'], ['/list', 'threadList'],
-  ['/select ' + threadId, 'thread'], ['/history', 'thread'], ['/quota', 'quota'], ['/cost', 'quota'],
+  ['/files', 'workspaceFiles'], ['/pull fixture.txt', 'workspaceFiles'], ['/list', 'threadList'],
+  ['/select ' + threadId, 'thread'], ['/history', 'thread'], ['/cost', 'economy'], ['/cost', 'quota'],
 ] as const)('Ctrl-C cancels %s and returns to the prompt', async (command, kind) => {
   const api = await setup();
   const tty = await api.open({ select: threadId });

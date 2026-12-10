@@ -101,8 +101,8 @@ kai chat --line
 ```
 
 Chat has two interfaces. The **full interface** (the default) keeps a framed input box and a status bar at the
-bottom of the terminal. Everything else (your messages, answers, notes and command output) goes to the terminal's
-normal scrollback, so you can scroll back and copy as usual. On start, the screen is moved up into the scrollback,
+bottom of the terminal. Finished answers, messages and notes go to the terminal's normal scrollback. The input area
+can show a preview of prose as it arrives and the name of an active tool. On start, the screen is moved up into the scrollback,
 and on exit the box and status bar are erased and a session line stays. The status bar shows the model, effort, web
 search, today's and the week's allowance and this session's spend; parts drop when the window is narrow. Answers wrap
 at the width `display.width` sets. The window title shows the chat's title while chat runs.
@@ -133,7 +133,7 @@ The **line interface** is the plain prompt. It is used with `--line` or `--raw`,
 
 | Command | What it does |
 |---|---|
-| `/help [command]` | Show commands and keys or get details for one command. |
+| `/help [command]` | Show commands and keys or get details for one command. Opens a panel in the full interface. |
 | `/attach [paths…]` | Stage local files or Git-tracked folders for the next send, or list what's staged. |
 | `/detach <path>` or `/detach --all` | Remove a staged path or clear the staging list. |
 | `/files` | List workspace files. |
@@ -141,10 +141,11 @@ The **line interface** is the plain prompt. It is used with `--line` or `--raw`,
 | `/autopull [on\|off]` | Show or save the automatic download setting. |
 | `/model [id]` | Show model estimates or select a model by ID or unique substring. |
 | `/effort [low\|medium\|high]` | Show or change reasoning effort. |
-| `/reasoning [on\|off]` | Show or set whether to display thinking and history reasoning for this session. |
+| `/thinking [on\|off\|last]` | Show or set thinking display for this session, or print the last answer's reasoning. |
 | `/web [on\|off]` | Toggle or set web search. |
-| `/quota` | Refresh today's allowance and the weekly reserve, and show the total and Economy Mode. |
-| `/cost` | Show session spending and refresh both quota pots. |
+| `/cost` | Refresh today's allowance, the weekly reserve, the total and Economy Mode. Shows session spending and quota in a panel in the full interface. |
+| `/copy [n]` | Copy the last answer or its nth fenced code block, starting at 1. |
+| `/retry` | Send the last submitted message and recheck its accepted files. Send or detach any staged files first. |
 | `/history [n]` | Show the last n messages. The default is 10 and the range is 1–500. |
 | `/list`, `/list --more`, `/list --search <text>` | List, page through or search chats. |
 | `/select <chat>` | Switch chats by ID or recent list number. |
@@ -157,6 +158,8 @@ The **line interface** is the plain prompt. It is used with `--line` or `--raw`,
 /attach "project notes.md" src
 /pull --to output report.md
 /autopull on
+/thinking last
+/copy 1
 Explain @src/cli.ts and @"notes with spaces.md"
 ```
 
@@ -166,10 +169,12 @@ Keys in the full interface:
 |---|---|
 | Enter | Send the message. While an answer or a command is running, Enter queues it instead (one message). |
 | Ctrl+J, `\` + Enter, Alt+Enter | Insert a new line. Shift+Enter also works where the terminal reports it. |
-| Up, Down | Move between rows of the box; on its first or last row, recall input from this session. |
+| Up, Down | Move through suggestions or scroll a panel. In the box, move between rows or recall session input at the edges. |
+| Tab, Shift+Tab | Move through suggestions. Tab also opens suggestions in a path argument or picks a single match. |
+| PageUp, PageDown | Scroll a panel by a page. |
 | Left, Right, Ctrl+Left, Ctrl+Right, Home, End | Move by character, by word, or to the start or end of the row. |
 | Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K, Ctrl+W | Start or end of the line; delete to its start or end; delete the word before the cursor. |
-| Esc | Pull a queued message back into the box. Otherwise, during an answer, press it twice to stop the answer; after the answer it cuts short the cost lookup; it cancels a cancellable command. |
+| Esc | Close suggestions or a panel. Pull a queued message back, stop the answer with two presses, or cancel a command such as `/cost` or `/copy`. |
 | Ctrl+C | Clear the box. On an empty box it stops what is running (twice during an answer); with nothing running, press it twice to exit. |
 | Ctrl+D | On an empty box with nothing running, exit. After an answer has finished streaming, exit once its cost is read. |
 | Ctrl+L | Redraw the screen. |
@@ -180,7 +185,19 @@ box (`queued message kept`) and nothing is sent. A slash command can't be queued
 dim `sending:` row until it is sent; files staged with `/attach` show in an `attached:` row. Questions such as a cost
 confirmation replace the box until you answer: `y` sends, `n`, Enter or Esc doesn't, and Ctrl+C cancels the message.
 Short notices, such as setting changes or `Press Esc again to stop`, replace the right part of the status bar for a
-few seconds. Tab does nothing in the full interface yet.
+few seconds. Type `/` for command suggestions or `@` to complete a local path. Enter picks the visible selection.
+A command choice can run the command or fill in its name so you can supply an argument. A file choice fills in the
+path. Help and cost panels close on any key other than the scroll keys. Ctrl+C and Ctrl+D also perform their usual
+action. In a small window, panel contents go to scrollback. A host terminal may move covered rows into scrollback
+when it shrinks its viewport before kai receives the resize event.
+
+`/thinking on` shows live reasoning and a short duration after it folds. `/thinking last` prints the reasoning
+events from the last answer, including reasoning loaded with `--select`. `/reasoning on` and `/reasoning off` still
+work as aliases. The `--reasoning` flag starts with thinking on. Use `/cost` in place of `/quota`.
+
+`/copy` tries the OS clipboard first. The full interface can fall back to sending the text to the terminal's
+clipboard using OSC 52, if the terminal supports it. `/retry` reuses the exact prompt sent to the site and the
+accepted files from that send. It uses the current chat and settings.
 
 In the line interface, Enter sends. End a line with one backslash to continue on the next line. Ctrl-C stops an answer
 or clears the input. Ctrl-D or two Ctrl-C presses at an empty prompt exit. Up and Down recall input from this session.

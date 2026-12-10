@@ -72,7 +72,7 @@ function visibleText(text: string, full: boolean | undefined, dim: Style['dim'])
     ' more characters: use --full]')];
 }
 
-function partText(parts: MessagePart[], type: 'text' | 'reasoning') {
+export function partText(parts: MessagePart[], type: 'text' | 'reasoning') {
   return parts.flatMap(part => part.type === type && typeof part.text === 'string' && part.text ? [part.text] : []).join('\n');
 }
 

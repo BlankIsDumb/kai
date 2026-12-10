@@ -45,6 +45,8 @@ export interface ChatUI {
   confirm(question: string, signal: AbortSignal): Promise<boolean>;
   beginAnswer(model: string, reasoning: boolean, needsLines?: () => boolean): void;
   endAnswer(): void;
+  thinkingLast(intervals: string[]): void;
+  terminalClipboard(text: string): string;
   footer(model: string, usage: Usage | null, durationSec: number, charge: Charge, pots: PotSizes, effort: string): void;
   stopped(usage: Usage | null): void;
   /** The blank row that ends a turn's output. */
@@ -105,6 +107,8 @@ export class LineUI implements ChatUI {
   }
 
   endAnswer() { this.render.endAnswer(); }
+  thinkingLast(intervals: string[]) { this.render.thinkingLast(intervals); }
+  terminalClipboard() { return 'Could not copy: no terminal clipboard'; }
 
   footer(model: string, usage: Usage | null, durationSec: number, charge: Charge, pots: PotSizes) {
     this.render.footer(model, usage, durationSec, charge, pots);
@@ -117,7 +121,7 @@ export class LineUI implements ChatUI {
     const render = this.render;
     render.out(renderHistory(thread, messages, { limit, full, reasoning, style: render.terminalStyle, redact: render.redact,
       longWords: render.longWords,
-      terminal: render.rendered ? { width: render.width(), style: render.terminalStyle, hint: '/reasoning on' } : undefined,
+      terminal: render.rendered ? { width: render.width(), style: render.terminalStyle, hint: '/thinking on' } : undefined,
     }).join('\n'));
   }
 

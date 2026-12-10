@@ -139,6 +139,13 @@ export class Editor {
   get display() { return segmentsDisplay(this.segments); }
   get text() { return segmentsText(this.segments); }
 
+  /** Read-only view in editor units. A paste is an opaque object and breaks a completion token. */
+  get completionInput() { return { units: this.units as readonly Unit[], cursor: this.cursor }; }
+
+  replaceText(from: number, to: number, text: string) {
+    this.replace(from, to, Array.from(text));
+  }
+
   layout(width: number) {
     const rows = layoutUnits(this.units, width, this.cursor, this.endOnRow);
     return { rows, cursor: cursorAt(rows, this.cursor) };

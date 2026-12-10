@@ -11,6 +11,7 @@ import type { Effort } from '../config.js';
 import { allSettledOrThrow, failure, KaiError } from '../errors.js';
 import type { Paths } from '../paths.js';
 import { unquote } from '../render/markdown.js';
+import type { Submission } from '../tui/editor.js';
 import { abortable } from '../util/abortable.js';
 import type { ChatReferences } from '../util/chatref.js';
 import { inputGuard } from '../util/files.js';
@@ -23,6 +24,7 @@ import { takeLock } from '../util/lock.js';
 import { hasSavedCharge, readUsageSnapshot } from '../util/usage-reread.js';
 import { savedLine, saveWorkspace, titleForPull, writtenFiles, writtenLine } from '../util/workspace.js';
 import { resolveMessageAttachments } from './attachments.js';
+import { withoutLeadingThinking, type LastAnswer } from './last-answer.js';
 import { chatEstimates } from './slash.js';
 import type { ChatUI } from './ui.js';
 
@@ -31,6 +33,7 @@ export type ChatState = AnswerContext & {
   threadId: string | null; previousStopped: Set<string>; imageStatus: ImageStatus; confirmCost: boolean; budgetNotices: Set<string>;
   dailyRemaining: number; dailyAtStart: number; estimates: Estimates; economy: Economy | undefined;
   weeklyRemaining: number; weeklyAtStart: number; pots: PotSizes;
+  totalAtStart: number;
   count: number; usdMicros: number; unknownCost: number; reloadBeforeTurn: boolean;
   // Session tokens of sent turns, each counted once when first known (the full interface's status bar).
   tokens: number;
@@ -39,7 +42,12 @@ export type ChatState = AnswerContext & {
   pendingUsage: { threadId: string; ids: string[]; price?: boolean; tokens?: boolean }[];
   title: string; base: string; staged: LocalAttachment[]; autopull: boolean;
   lastWritten: ReturnType<typeof writtenFiles> | null;
+  workspaceSeen?: Map<string, { size?: number }>;
+  lastAnswer?: LastAnswer;
+  lastSent?: RetryRecord;
 };
+
+export type RetryRecord = { submission: Submission; prompt: string; files: LocalAttachment[] };
 
 export type ChatServices = {
   auth: Auth; data: SiteData; discovery: Discovery; threads: Threads; refs: ChatReferences; storage: Paths; ui: ChatUI;
@@ -50,6 +58,8 @@ type TurnDeps = ChatServices & {
   force: boolean; allowSwap: boolean;
   // Set once the first chat transport attempt starts: the one fact every later outcome uses.
   outcome?: { sent: boolean };
+  submission?: Submission;
+  replay?: RetryRecord;
 };
 
 export type TurnResult = { sent: false } | { sent: true; before: Quota; usage: Usage | null; stopped: boolean };
@@ -135,7 +145,7 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     if (sendComplete) accounting.abort();
     else turn.abort();
   };
-  const stream = new ChatStream(ui.event, ui.redact);
+  const stream = new ChatStream(ui.event, ui.redact, { chatEvents: true });
   const originalThread = state.threadId;
   let release: (() => Promise<void>) | undefined;
   let sent: { before: Quota; checked: ReturnType<typeof preflight>; startedAt: number; timerStart: number } | undefined;
@@ -160,7 +170,8 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     await abortable(auth.ensure(signal), signal);
     state.reloadBeforeTurn = false;
     signal.throwIfAborted();
-    const resolved = await resolveMessageAttachments(state.base, text, state.staged, ui, signal);
+    const staged = deps.replay ? deps.replay.files.map(file => ({ ...file })) : state.staged;
+    const resolved = await resolveMessageAttachments(state.base, text, staged, ui, signal, !deps.replay);
     text = resolved.prompt;
     const attachments = resolved.files.map(({ file }) => file);
     const [quota, rawEstimates, economy, history] = await abortable(allSettledOrThrow([
@@ -249,6 +260,9 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
       if (transported) return;
       transported = true;
       if (deps.outcome) deps.outcome.sent = true;
+      if (deps.submission) state.lastSent = {
+        submission: deps.submission, prompt: text, files: resolved.files.map(({ local }) => ({ ...local })),
+      };
       ui.userMessage(files.map(file => file.filename));
       state.staged.length = 0;
     };
@@ -263,6 +277,8 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
     sendComplete = true;
     if (sent) durationSec = round((performance.now() - sent.timerStart) / 1000);
     if (sent) {
+      const text = stream.answerText;
+      if (transported && text) state.lastAnswer = { text: withoutLeadingThinking(text), reasoning: stream.reasoningText };
       // Display errors still take the normal accounting path and release the request lock.
       try { ui.endAnswer(); } catch (error) { caught ??= { error }; }
     }
@@ -379,6 +395,10 @@ export async function runTurn(state: ChatState, text: string, deps: TurnDeps): P
   state.threadId = threadId;
   if (stream.text || stream.toolOutputs.some(({ name }) => name === 'write_file' || name === 'edit_file')) {
     state.lastWritten = writes;
+  }
+  if (writes.length) {
+    state.workspaceSeen ??= new Map();
+    for (const file of writes) state.workspaceSeen.set(file.path, file);
   }
   if (stopped && threadId) state.previousStopped.add(threadId);
   const measuredContext = answerContext(usage, endedAt);

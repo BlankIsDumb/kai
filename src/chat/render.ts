@@ -1,20 +1,24 @@
 import type { ChatEvent } from '../api/sse.js';
 import { readObject } from '../errors.js';
-import { safeMetadata } from '../render/markdown.js';
+import { safeMetadata, stripControls } from '../render/markdown.js';
 import { RawTextBuffer } from '../render/raw-text.js';
 import { StreamRenderer } from '../render/stream.js';
 import { hasColor, themeStyle, type Theme } from '../render/theme.js';
-import { answerHeader, ellipsize, plainStyle, usableWidth, type LongWords } from '../render/width.js';
+import { answerHeader, ellipsize, paint, plainStyle, usableWidth, type LongWords } from '../render/width.js';
 import type { PotSizes, spend } from '../util/estimate.js';
 import { formatPercent, formatUsd, type Usage } from '../util/history.js';
 import type { ChatIO } from './input.js';
+import { dimRows, savedThinkingRows } from './preview.js';
 
 const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 const noControls = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
+type LineThinking = { prefix: string[]; pending?: RawTextBuffer; stream?: StreamRenderer };
 
 export class ChatRenderer {
   readonly terminalStyle;
   readonly stderrStyle;
+  private readonly thinkingStyle;
+  private thinking?: { parts: Map<string, LineThinking>; needsLines?: () => boolean; needsNewline: boolean };
   private spinner: ReturnType<typeof setInterval> | undefined;
   private spinnerStatus?: string;
   private needsNewline = false;
@@ -25,6 +29,7 @@ export class ChatRenderer {
   constructor(readonly io: ChatIO, readonly redact: (text: string) => string, readonly quiet = false,
     readonly rendered = false, theme: Theme = 'default', raw = false, readonly longWords: LongWords = 'keep') {
     this.terminalStyle = raw ? plainStyle : themeStyle(theme, io.stdout);
+    this.thinkingStyle = raw ? themeStyle(theme, io.stdout) : this.terminalStyle;
     this.stderrStyle = themeStyle(theme, io.stderr);
   }
 
@@ -43,19 +48,21 @@ export class ChatRenderer {
   }
 
   beginAnswer(model: string, reasoning: boolean, needsLines?: () => boolean) {
+    this.thinking = reasoning ? { parts: new Map(), needsLines, needsNewline: false } : undefined;
     if (!this.rendered) {
       this.rawText = new RawTextBuffer(needsLines);
       return;
     }
     this.answerOutput = false;
     this.answer = { model, stream: new StreamRenderer({
-      width: this.width, style: this.terminalStyle, reasoning, hint: '/reasoning on', redact: this.redact,
+      width: this.width, style: this.terminalStyle, reasoning, hint: '/thinking on', redact: this.redact,
       longWords: this.longWords,
     }) };
     if (this.spinner === undefined) this.startSpinner();
   }
 
   endAnswer() {
+    this.endThinking(false);
     this.flushRawText();
     this.rawText = undefined;
     if (!this.answer) return;
@@ -66,6 +73,66 @@ export class ChatRenderer {
       // A released hold stops its spinner even when the final flush emits no rows.
       this.holdSpinner();
     }
+  }
+
+  thinkingLast(intervals: string[]) {
+    const rows = savedThinkingRows(intervals, { width: this.width, style: this.thinkingStyle, redact: this.redact,
+      reasoning: true, hint: '/thinking on', longWords: this.longWords });
+    this.out(rows.map(row => paint(row, this.thinkingStyle)).join('\n'));
+  }
+
+  private thinkingDelta(id: string, delta: string) {
+    const thinking = this.thinking;
+    if (!thinking) return;
+    let part = thinking.parts.get(id);
+    if (!part) thinking.parts.set(id, part = { prefix: [] });
+    if (!part.pending) {
+      part.prefix.push(delta);
+      if (!/[\p{L}\p{N}]/u.test(delta)) return;
+      part.pending = new RawTextBuffer(thinking.needsLines);
+      if (this.rendered) part.stream = new StreamRenderer({ width: this.width, style: this.thinkingStyle,
+        reasoning: true, hint: '/thinking on', redact: this.redact, longWords: this.longWords });
+      delta = part.prefix.join('');
+      part.prefix = [];
+    }
+    this.writeThinking(part, part.pending.push(delta));
+  }
+
+  private writeThinking(part: LineThinking, text: string) {
+    if (!text) return;
+    const safe = this.redact(stripControls(this.redact(text.replace(/\r\n?/gu, '\n'))));
+    if (part.stream) this.printThinkingRows(part.stream.pushRows(safe));
+    else if (safe) {
+      this.stopSpinner();
+      this.io.stdout.write(this.thinkingStyle.dim(safe));
+      this.thinking!.needsNewline = !safe.endsWith('\n');
+    }
+  }
+
+  private printThinkingRows(rows: ReturnType<StreamRenderer['pushRows']>) {
+    if (!rows.length) return;
+    this.stopSpinner();
+    this.io.stdout.write(dimRows(rows).map(row => paint(row, this.thinkingStyle)).join('\n') + '\n');
+  }
+
+  private endThinking(cutoff: boolean, id?: string) {
+    const thinking = this.thinking;
+    if (!thinking) return;
+    const finish = (part: LineThinking) => {
+      // The renderer only received released text. A cutoff drops the unconfirmed tail in either mode.
+      if (!cutoff && part.pending) this.writeThinking(part, part.pending.flush());
+      if (part.stream) this.printThinkingRows(part.stream.endRows());
+    };
+    if (id !== undefined) {
+      const part = thinking.parts.get(id);
+      if (part) finish(part);
+      thinking.parts.delete(id);
+    } else {
+      thinking.parts.forEach(finish);
+      this.thinking = undefined;
+    }
+    if (thinking.needsNewline) this.io.stdout.write('\n');
+    thinking.needsNewline = false;
   }
 
   private header() {
@@ -165,6 +232,9 @@ export class ChatRenderer {
   }
 
   event = (event: ChatEvent) => {
+    if (event.type === 'reasoning') { this.thinkingDelta(event.id, event.delta); return; }
+    if (event.type === 'reasoning-end') { this.endThinking(false, event.id); return; }
+    if (event.type === 'text' && event.delta) this.endThinking(true);
     if (this.answer) {
       if (event.type === 'model') this.answer.model = event.modelUsed;
       if (event.type === 'text' || event.type === 'text-end') {

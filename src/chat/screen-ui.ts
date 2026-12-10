@@ -9,11 +9,14 @@ import { answerWidth, displayWidth, ellipsize, paint, rowText, span, wrap,
   type LongWords, type Row, type Span, type WidthSetting } from '../render/width.js';
 import { Editor, pasteLabel, rowSpans, type Submission } from '../tui/editor.js';
 import { KeyDecoder, type KeyEvent, type Timers } from '../tui/keys.js';
-import { Screen, type Geometry, type LiveFrame } from '../tui/screen.js';
+import { geometry, Screen, splitRow, type Geometry, type LiveFrame } from '../tui/screen.js';
 import { tuning, type PotSizes } from '../util/estimate.js';
 import { formatPercent, type Usage } from '../util/history.js';
 import { formatSize } from '../util/workspace.js';
-import { parseSlash } from './slash.js';
+import { ChatCompletion, insertion } from './completion.js';
+import { clipboardText } from './clipboard.js';
+import { dimRows, prosePreview, savedThinkingRows } from './preview.js';
+import { parseSlash, retryRefusal } from './slash.js';
 import type { ChatState } from './turn.js';
 import type { Charge, ChatUI, Phase } from './ui.js';
 import type { ChatIO } from './input.js';
@@ -28,10 +31,14 @@ const lineControls = /[\x00-\x1f\x7f-\x9f\p{Zl}\p{Zp}]/gu;
 
 type Activity = { label: string; status: string | undefined; timer: boolean; start: number };
 type Prompt = { question: string; drawnAt?: number; answer: (yes: boolean) => void };
+type Panel = { rows: Row[]; offset: number; shown: number; max: number; drawnAt?: number };
+type ThinkingPart = { prefix: string[]; opened?: number; folded: boolean; stream?: StreamRenderer; rows: Row[] };
 type DoublePress = { key: 'escape' | 'ctrl-c'; at: number };
 export type ScreenUIOptions = {
   redact: (text: string) => string; quiet?: boolean; theme: Theme; longWords: LongWords; widthSetting: WidthSetting;
   timers?: Timers;
+  redactOverlap?: (text: string, from: number, to: number) => boolean;
+  redactHasLineBreak?: () => boolean;
 };
 
 /** Fits spans into `width` cells, cutting the last span that doesn't fit with …. */
@@ -67,6 +74,10 @@ export class ScreenUI implements ChatUI {
   private readonly timers: Timers;
   private readonly widthSetting: WidthSetting;
   private state?: ChatState;
+  private completion?: ChatCompletion;
+  private panel?: Panel;
+  private readonly redactOverlap?: ScreenUIOptions['redactOverlap'];
+  private readonly redactHasLineBreak?: () => boolean;
   private phase: Phase = 'idle';
   private command?: { name: string; cancellable: boolean };
   private interrupt?: () => void;
@@ -75,11 +86,15 @@ export class ScreenUI implements ChatUI {
   private sending?: Submission;
   private prompt?: Prompt;
   private act?: Activity;
+  private readonly runningTools = new Map<string, string>();
   private actTimer: unknown;
   private spin = 0;
   private notice?: { text: string; timer: unknown };
   private press?: DoublePress;
-  private answer?: { stream: StreamRenderer; model: string };
+  private answer?: {
+    stream: StreamRenderer; model: string; needsLines?: () => boolean; showThinking: boolean;
+    thinking: Map<string, ThinkingPart>; opened: ThinkingPart[];
+  };
   private answerOutput = false;
   private early: Row[] = [];
   private lastBlank = true;
@@ -96,6 +111,8 @@ export class ScreenUI implements ChatUI {
 
   constructor(private readonly io: ChatIO, options: ScreenUIOptions) {
     this.redact = options.redact;
+    this.redactOverlap = options.redactOverlap;
+    this.redactHasLineBreak = options.redactHasLineBreak;
     this.quiet = !!options.quiet;
     this.longWords = options.longWords;
     this.widthSetting = options.widthSetting;
@@ -113,8 +130,9 @@ export class ScreenUI implements ChatUI {
     this.decoder = new KeyDecoder(event => this.key(event), { timers: this.timers });
   }
 
-  attach(state: ChatState) {
+  attach(state: ChatState, listCache?: string) {
     this.state = state;
+    if (listCache !== undefined) this.completion = new ChatCompletion(state, listCache, this.redact, () => this.screen.invalidate());
   }
 
   // ── Lifecycle ────────────────────────────────────────────────────────────────────────────────────────────
@@ -126,7 +144,13 @@ export class ScreenUI implements ChatUI {
 
   private readonly onData = (chunk: Buffer | string) => this.decoder.write(chunk);
   private readonly onEnd = () => this.decoder.end();
-  private readonly onResize = () => this.screen.resized();
+  private readonly onResize = () => {
+    if (this.hostGeometry().tier !== 'normal') {
+      this.completion?.close();
+      this.panel = undefined;
+    }
+    this.screen.resized();
+  };
   private readonly onStreamError = (error: unknown) => this.fail(error);
 
   private fail(error: unknown) {
@@ -150,7 +174,7 @@ export class ScreenUI implements ChatUI {
       // An asynchronous write failure (a closed terminal) fails the session; its teardown falls back to the
       // best-effort restore.
       this.io.stdout.on('error', this.onStreamError);
-      this.updateTitle();
+      this.screen.setTitle(this.title());
     } catch (error) {
       // Give back whatever was taken; the caller reports the error on stderr.
       this.close();
@@ -189,6 +213,8 @@ export class ScreenUI implements ChatUI {
     this.closing = true;
     this.closed = true;
     this.phase = 'closing';
+    this.completion?.close();
+    this.panel = undefined;
     this.stopTimers();
     this.decoder.destroy();
     this.io.stdin.off('data', this.onData);
@@ -215,6 +241,7 @@ export class ScreenUI implements ChatUI {
     if (this.notice) this.timers.clearTimeout(this.notice.timer);
     this.notice = undefined;
     this.act = undefined;
+    this.runningTools.clear();
     this.press = undefined;
   }
 
@@ -326,7 +353,7 @@ export class ScreenUI implements ChatUI {
   private tick() {
     if (this.actTimer !== undefined) this.timers.clearTimeout(this.actTimer);
     this.actTimer = undefined;
-    if (!this.act || this.closed) return;
+    if ((!this.act && !this.runningTools.size && !this.visibleThinking()) || this.closed) return;
     this.actTimer = this.timers.setTimeout(() => {
       this.spin++;
       this.screen.invalidate();
@@ -374,10 +401,10 @@ export class ScreenUI implements ChatUI {
 
   // ── Answers ──────────────────────────────────────────────────────────────────────────────────────────────
 
-  beginAnswer(model: string, reasoning: boolean) {
+  beginAnswer(model: string, reasoning: boolean, needsLines?: () => boolean) {
     this.answerOutput = false;
-    this.answer = { model, stream: new StreamRenderer({
-      width: () => this.width(), style: this.terminalStyle, reasoning, hint: '/reasoning on', redact: this.redact,
+    this.answer = { model, needsLines, showThinking: reasoning, thinking: new Map(), opened: [], stream: new StreamRenderer({
+      width: () => this.width(), style: this.terminalStyle, reasoning, hint: '/thinking on', redact: this.redact,
       longWords: this.longWords,
     }) };
     if (!this.act) this.activity();
@@ -393,20 +420,107 @@ export class ScreenUI implements ChatUI {
   endAnswer() {
     if (!this.answer) return;
     try {
+      this.foldThinking();
       this.answerRows(this.answer.stream.endRows());
     } finally {
       this.answer = undefined;
+      this.screen.invalidate();
+      if (this.runningTools.size) {
+        this.runningTools.clear();
+        this.tick();
+        this.screen.invalidate();
+      }
       this.hold();
     }
   }
 
+  thinkingLast(intervals: string[]) {
+    this.append(savedThinkingRows(intervals, { width: () => this.width(), style: this.terminalStyle,
+      reasoning: true, hint: '/thinking on', redact: this.redact, longWords: this.longWords }));
+  }
+
+  terminalClipboard(text: string) {
+    const bytes = Buffer.from(clipboardText(text, this.redact), 'utf8');
+    if (bytes.length > 100_000) return "Too long for the terminal's clipboard";
+    this.screen.sendClipboard(bytes);
+    return "Sent to the terminal's clipboard (not confirmed)";
+  }
+
+  private visibleThinking() {
+    const parts = this.answer?.opened;
+    if (!parts) return;
+    for (let i = parts.length - 1; i >= 0; i--) if (!parts[i]!.folded) return parts[i];
+  }
+
+  private thinkingDelta(id: string, delta: string) {
+    const answer = this.answer!;
+    let part = answer.thinking.get(id);
+    if (!part) answer.thinking.set(id, part = { prefix: [], folded: false, rows: [] });
+    if (part.folded) return;
+    if (part.opened === undefined) {
+      if (answer.showThinking) part.prefix.push(delta);
+      if (!/[\p{L}\p{N}]/u.test(delta)) return;
+      part.opened = Date.now();
+      answer.opened.push(part);
+      if (answer.showThinking) {
+        part.stream = new StreamRenderer({ width: () => this.width(), style: this.terminalStyle,
+          reasoning: true, hint: '/thinking on', redact: this.redact, longWords: this.longWords });
+        delta = part.prefix.join('');
+        part.prefix = [];
+      }
+      this.tick();
+    }
+    if (part.stream) part.rows = [...part.rows, ...dimRows(part.stream.pushRows(delta))].slice(-tuning.thinkingRows);
+    this.screen.invalidate();
+  }
+
+  private foldThinking(id?: string) {
+    const answer = this.answer;
+    if (!answer) return;
+    const parts = id === undefined ? answer.opened : [answer.thinking.get(id)];
+    let changed = false;
+    for (const part of parts) {
+      if (!part || part.folded) continue;
+      part.folded = true;
+      part.stream = undefined;
+      part.rows = [];
+      part.prefix = [];
+      if (part.opened === undefined) continue;
+      changed = true;
+      if (answer.showThinking) {
+        const seconds = Math.max(0, Math.floor((Date.now() - part.opened) / 1000));
+        this.append([[span('· thought for ' + seconds + ' s', 'dim')]]);
+      }
+    }
+    if (changed) {
+      this.tick();
+      this.screen.invalidate();
+    }
+  }
+
   readonly event = (event: ChatEvent) => {
+    if (this.closed) return;
+    if (event.type === 'tool-start' || event.type === 'tool-end') {
+      if (!this.answer) return;
+      if (event.type === 'tool-start') {
+        this.foldThinking();
+        this.runningTools.set(event.toolCallId, event.name);
+      }
+      else this.runningTools.delete(event.toolCallId);
+      this.tick();
+      this.screen.invalidate();
+      return;
+    }
     if (this.answer) {
+      if (event.type === 'reasoning') { this.thinkingDelta(event.id, event.delta); return; }
+      if (event.type === 'reasoning-end') { this.foldThinking(event.id); return; }
       if (event.type === 'model') this.answer.model = event.modelUsed;
       if (event.type === 'text' || event.type === 'text-end') {
+        if (event.type === 'text' && event.delta) this.foldThinking();
         const stream = this.answer.stream;
         this.answerRows(event.type === 'text' ? stream.pushRows(event.delta) : stream.textEndRows());
         this.hold();
+        this.screen.invalidate();
         return;
       }
     }
@@ -455,7 +569,7 @@ export class ScreenUI implements ChatUI {
   history(thread: Thread, messages: Message[], limit: number | undefined, reasoning: boolean, full?: boolean) {
     this.endActivity();
     this.append(renderHistoryRows(thread, messages, { limit, full, reasoning, redact: this.redact, longWords: this.longWords,
-      terminal: { width: this.width(), hint: '/reasoning on' } }));
+      terminal: { width: this.width(), hint: '/thinking on' } }));
   }
 
   /** The user's rows at the send boundary; the pending row goes in the same frame. */
@@ -495,7 +609,11 @@ export class ScreenUI implements ChatUI {
   setPhase(phase: Phase) {
     if (this.closing && phase !== 'closing') return;
     if (phase !== 'command') this.command = undefined;
-    if (phase !== this.phase) this.press = undefined;
+    if (phase !== this.phase) {
+      this.press = undefined;
+      this.completion?.close();
+      this.panel = undefined;
+    }
     this.phase = phase;
     this.screen.invalidate();
   }
@@ -509,6 +627,39 @@ export class ScreenUI implements ChatUI {
   pending(submission: Submission | undefined) {
     this.sending = submission;
     this.screen.invalidate();
+  }
+
+  private hostGeometry() {
+    return geometry(this.io.stdout.columns ?? 80, this.io.stdout.rows ?? 24);
+  }
+
+  showPanel(rows: Row[], queueWillDrain: boolean) {
+    if (this.closed) return;
+    if (queueWillDrain || this.hostGeometry().tier !== 'normal' || this.phase !== 'idle') {
+      this.append(rows);
+      return;
+    }
+    this.completion?.close();
+    this.panel = { rows, offset: 0, shown: 0, max: 0 };
+    this.screen.invalidate();
+  }
+
+  private panelKey(event: KeyEvent) {
+    const panel = this.panel;
+    if (!panel || !this.screen.hasCurrentFrame(panel.drawnAt)) return false;
+    if (event.type === 'key') {
+      const delta = { up: -1, down: 1, pageup: -panel.shown, pagedown: panel.shown };
+      if (event.name === 'up' || event.name === 'down' || event.name === 'pageup' || event.name === 'pagedown') {
+        panel.offset = Math.min(panel.max, Math.max(0, panel.offset + delta[event.name]));
+        return true;
+      }
+      if (event.name === 'ctrl-c' || event.name === 'ctrl-d') {
+        this.panel = undefined;
+        return false;
+      }
+    }
+    this.panel = undefined;
+    return true;
   }
 
   takeQueued() {
@@ -563,8 +714,7 @@ export class ScreenUI implements ChatUI {
             resolve(yes);
           },
         };
-        this.phase = 'confirming';
-        this.press = undefined;
+        this.setPhase('confirming');
         // Take ownership of the keys now, but arm normal answers only after a
         // frame containing this prompt has reached the stream at the current geometry.
         try {
@@ -576,7 +726,7 @@ export class ScreenUI implements ChatUI {
       });
     } finally {
       this.prompt = undefined;
-      if (!this.closing) this.phase = previous;
+      if (!this.closing) this.setPhase(previous);
       this.screen.invalidate();
     }
   }
@@ -618,6 +768,10 @@ export class ScreenUI implements ChatUI {
     }
     if (this.closing) return false;
     if (this.prompt && this.phase === 'confirming') return this.confirmKey(event);
+    if (this.panelKey(event) || this.popupKey(event)) {
+      this.screen.invalidate();
+      return false;
+    }
     const width = this.textWidth();
     switch (event.type) {
       case 'text': this.editor.insertText(event.text); break;
@@ -646,8 +800,61 @@ export class ScreenUI implements ChatUI {
           default: break;
         }
     }
+    if (this.screen.size.tier === 'normal' && !this.closing && this.phase !== 'confirming') {
+      this.completion?.update(this.editor.completionInput);
+    }
     this.screen.invalidate();
     return false;
+  }
+
+  private popupKey(event: KeyEvent) {
+    const popup = this.completion;
+    if (!popup || event.type !== 'key' || this.screen.size.tier !== 'normal') return false;
+    const input = this.editor.completionInput;
+    if (event.name === 'escape' && popup.active) {
+      popup.dismiss(input);
+      return true;
+    }
+    if (!popup.active) {
+      if (event.name === 'tab') { popup.update(input, true); return true; }
+      return false;
+    }
+    if (event.name === 'up' || event.name === 'down' || event.name === 'shift-tab') {
+      if (!popup.open) return false;
+      popup.move(event.name === 'down' ? 1 : -1);
+      return true;
+    }
+    if (event.name !== 'enter' && event.name !== 'tab') return false;
+    const pick = popup.pick(generation => this.screen.hasCurrentFrame(generation));
+    if (pick.kind === 'none') return event.name === 'tab';
+    if (pick.kind === 'refuse') {
+      this.showNotice("Can't insert that here");
+      return true;
+    }
+    if (event.name === 'tab' && !popup.single) {
+      popup.move(1);
+      return true;
+    }
+    const text = insertion(pick);
+    const { from, to } = pick.target;
+    if (pick.entry.action === 'run' && this.busy) {
+      this.busyCommandNotice();
+      return true;
+    }
+    const expanded = input.units.map(unit => typeof unit === 'string' ? unit : unit.text);
+    const before = expanded.slice(0, from).join('');
+    const prospective = before + text + expanded.slice(to).join('');
+    if (this.refuseRetry(prospective)) return true;
+    if (this.redactOverlap?.(prospective, before.length, before.length + text.length)) {
+      this.showNotice("Can't insert that here");
+      return true;
+    }
+    this.editor.replaceText(from, to, text);
+    if (pick.entry.action === 'run') {
+      popup.close();
+      this.enter();
+    } else popup.update(this.editor.completionInput, pick.entry.action === 'folder');
+    return true;
   }
 
   private textWidth() {
@@ -661,14 +868,13 @@ export class ScreenUI implements ChatUI {
 
   private enter() {
     if (!this.busy) {
-      const result = this.editor.enter();
+      const result = this.editor.enter(submission => !this.refuseRetry(submission.text));
       if (typeof result === 'object') this.onSubmit?.(result);
       return;
     }
     const result = this.editor.enter(submission => {
       if (parseSlash(submission.text).kind === 'command') {
-        this.showNotice(this.phase === 'command' && this.command ? 'wait for /' + this.command.name + ' to finish'
-          : 'finish the answer first');
+        this.busyCommandNotice();
         return false;
       }
       if (this.queued) {
@@ -678,6 +884,19 @@ export class ScreenUI implements ChatUI {
       return true;
     });
     if (typeof result === 'object') this.queued = result;
+  }
+
+  private refuseRetry(text: string) {
+    if (!this.state || !/^\s*\/retry\s*$/iu.test(text)) return false;
+    const refusal = retryRefusal(this.state);
+    if (!refusal) return false;
+    this.showNotice(refusal);
+    return true;
+  }
+
+  private busyCommandNotice() {
+    this.showNotice(this.phase === 'command' && this.command ? 'wait for /' + this.command.name + ' to finish'
+      : 'finish the answer first');
   }
 
   private doublePress(key: DoublePress['key'], prompt: string, action: () => void) {
@@ -718,7 +937,7 @@ export class ScreenUI implements ChatUI {
         else this.interrupt?.();
         return;
       case 'command':
-        if (this.queued) this.pullBack();
+        if (this.queued && this.command?.name !== 'copy') this.pullBack();
         else this.commandBusy();
         return;
       default:
@@ -777,10 +996,10 @@ export class ScreenUI implements ChatUI {
 
   // ── The live region ──────────────────────────────────────────────────────────────────────────────────────
 
-  private updateTitle() {
+  private title() {
     const title = this.state?.title.trim() ? unquote(safeMetadata(this.state.title, this.redact)) : 'new chat';
     const text = this.redact(stripControls(ellipsize('kai · ' + title, 60)).replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
-    this.screen.setTitle(text);
+    return text;
   }
 
   private submissionRow(submission: Submission): Row {
@@ -800,6 +1019,15 @@ export class ScreenUI implements ChatUI {
   }
 
   private activityRow(width: number): Row | undefined {
+    const tool = Array.from(this.runningTools.values()).at(-1);
+    if (tool !== undefined) {
+      return clip([span(frames[this.spin % frames.length]!, 'user'), span(' using ' + this.metadata(tool), 'dim')], width);
+    }
+    const thinking = this.visibleThinking();
+    if (thinking?.opened !== undefined && !this.answer?.showThinking) {
+      const seconds = Math.floor((Date.now() - thinking.opened) / 1000);
+      return clip([span(frames[this.spin % frames.length]!, 'user'), span(' thinking ' + seconds + 's', 'dim')], width);
+    }
     const act = this.act;
     if (!act) return;
     const seconds = Math.floor((Date.now() - act.start) / 1000);
@@ -814,7 +1042,7 @@ export class ScreenUI implements ChatUI {
     return clip([span('attached: ' + names, 'dim')], width);
   }
 
-  private statusRow(width: number): Row {
+  private statusRow(width: number, overlay?: Row): Row {
     const state = this.state;
     if (!state) return [];
     const sep = span('  │  ', 'frame');
@@ -826,14 +1054,14 @@ export class ScreenUI implements ChatUI {
       span(percent(state.weeklyRemaining))];
     const notice = this.notice?.text;
     let right: Row = notice ? [sep, span(notice, 'notice')]
-      : [sep, span((state.usdMicros / 1e6).toFixed(4) + ' USD this session', 'dim')];
+      : overlay ? [sep, ...overlay] : [sep, span((state.usdMicros / 1e6).toFixed(4) + ' USD this session', 'dim')];
     const tokens = state.tokens > 0 ? [span(' · ' + (state.tokens < 1000 ? state.tokens + ' tok'
       : (state.tokens / 1000).toFixed(1) + 'k tok'), 'dim')] : [];
-    let parts = { effort, web, tokens: notice ? [] : tokens };
+    let parts = { effort, web, tokens: notice || overlay ? [] : tokens };
     const assemble = (name: string): Row => [span(' ' + name, 'user'), ...parts.effort, ...parts.web, ...quota, ...right,
       ...parts.tokens];
     const fits = () => rowWidth(assemble(model)) <= width;
-    const drops: (() => void)[] = notice
+    const drops: (() => void)[] = notice || overlay
       ? [() => { parts = { ...parts, web: [] }; }, () => { parts = { ...parts, effort: [] }; }, () => { quota = []; }]
       : [() => { parts = { ...parts, tokens: [] }; }, () => { right = []; }, () => { parts = { ...parts, web: [] }; },
         () => { parts = { ...parts, effort: [] }; }];
@@ -841,7 +1069,8 @@ export class ScreenUI implements ChatUI {
       if (fits()) break;
       drop();
     }
-    if (!fits() && notice) right = clip([sep, span(notice, 'notice')], Math.max(6, width - displayWidth(' ' + model) - 1));
+    if (!fits() && notice) right = clip(right, Math.max(6, width - displayWidth(' ' + model) - 1));
+    if (!fits() && !notice && overlay && rowWidth(right) + 2 > width) return clip(overlay, width);
     if (fits()) return assemble(model);
     const rest = rowWidth(assemble('')) - 1;
     const cut = ellipsize(model, Math.max(1, width - 1 - rest));
@@ -860,25 +1089,43 @@ export class ScreenUI implements ChatUI {
     return rows.slice(0, max);
   }
 
+  private panelFrame(width: number, space: number) {
+    const panel = this.panel;
+    if (!panel || space <= 0) return;
+    const height = Math.min(20, space);
+    const rule = height > 1;
+    const physical = panel.rows.flatMap(row => wrap(redactRow(row, this.redact), width, 'break')
+      .flatMap(row => splitRow(redactRow(row, this.redact), width).map(part => part.row)));
+    const shown = height - Number(rule);
+    const max = Math.max(0, physical.length - shown);
+    const offset = Math.min(panel.offset, max);
+    const rows = physical.slice(offset, offset + shown);
+    if (rule) rows.unshift([span('─'.repeat(width), 'frame')]);
+    return { rows, max, onDraw: (generation: number) => {
+      if (this.panel !== panel) return;
+      Object.assign(panel, { shown, max, offset, drawnAt: generation });
+    } };
+  }
+
   private compose(g: Geometry): LiveFrame {
     if (this.closed) return { rows: [] };
-    this.updateTitle();
-    if (g.tier === 'none') return { rows: [] };
+    const title = this.title();
+    if (g.tier === 'none') return { rows: [], title };
     const prompt = this.prompt;
     const onDraw = prompt && ((generation: number) => {
       if (this.prompt === prompt) prompt.drawnAt = generation;
     });
     const width = g.width;
-    const status = redactRow(this.statusRow(width), this.redact);
     if (g.tier === 'minimal') {
+      const status = redactRow(this.statusRow(width), this.redact);
       if (this.prompt) {
         const row = redactRow(clip([span('[y/N] ', 'dim'), span(this.prompt.question)], width), this.redact);
-        return { rows: [row, status], cursor: { row: 0, col: Math.min(width, rowWidth(row)) }, onDraw };
+        return { rows: [row, status], cursor: { row: 0, col: Math.min(width, rowWidth(row)) }, onDraw, title };
       }
       const { rows, cursor } = this.editor.layout(Math.max(1, width - 2));
       const row: Row = this.editor.empty ? [span('> ', 'user'), ...clip([span(hint, 'dim')], width - 2)]
         : [span('> ', 'user'), ...rowSpans(rows[cursor.row]!)];
-      return { rows: [row, status], cursor: { row: 0, col: Math.min(width - 1, 2 + cursor.col) } };
+      return { rows: [row, status], cursor: { row: 0, col: Math.min(width - 1, 2 + cursor.col) }, title };
     }
 
     const text = Math.max(1, width - 6);
@@ -916,6 +1163,18 @@ export class ScreenUI implements ChatUI {
     if (count() > max) drop('activity');
     if (count() > max) visible = Math.max(1, max - 3 - optional.length);
     while (count() > max && optional.length) optional.pop();
+    const previewRoom = Math.min(tuning.previewRows, Math.max(0, max - count()));
+    const answer = this.answer;
+    const thinking = answer?.showThinking ? this.visibleThinking() : undefined;
+    let preview: Row[] = [];
+    if (answer && previewRoom && !this.redactHasLineBreak?.()) {
+      const available = answerWidth(width, this.widthSetting);
+      if (thinking) {
+        preview = [...thinking.rows.map(row => redactRow(row, this.redact)),
+          ...prosePreview(thinking.stream?.pendingProse(), available, this.redact, !!answer.needsLines?.(), true)]
+          .slice(-Math.min(previewRoom, tuning.thinkingRows));
+      } else preview = prosePreview(answer.stream.pendingProse(), available, this.redact, !!answer.needsLines?.()).slice(-previewRoom);
+    }
 
     // A question taller than the room left is cut with … so its [y/N] stays visible.
     if (this.prompt && content.length > visible) content = this.promptRows(this.prompt.question, Math.max(1, width - 4), visible);
@@ -923,15 +1182,15 @@ export class ScreenUI implements ChatUI {
     // Keep the cursor's row inside the window.
     let first = 0;
     if (cursorRow !== undefined) {
-      if (cursorRow < this.boxScroll) this.boxScroll = cursorRow;
-      if (cursorRow >= this.boxScroll + visible) this.boxScroll = cursorRow - visible + 1;
-      this.boxScroll = Math.max(0, Math.min(this.boxScroll, content.length - visible));
-      first = this.boxScroll;
+      let scroll = this.boxScroll;
+      if (cursorRow < scroll) scroll = cursorRow;
+      if (cursorRow >= scroll + visible) scroll = cursorRow - visible + 1;
+      first = Math.max(0, Math.min(scroll, content.length - visible));
     } else first = 0;
     const shown = this.prompt ? content.slice(0, visible) : content.slice(first, first + visible);
 
     const frame = (text: string) => span(text, 'frame');
-    const rows: Row[] = optional.map(item => redactRow(item.row, this.redact));
+    const rows: Row[] = [...preview, ...optional.map(item => redactRow(item.row, this.redact))];
     rows.push([frame('╭' + '─'.repeat(Math.max(0, width - 2)) + '╮')]);
     shown.forEach((row, index) => {
       if (this.prompt) {
@@ -945,14 +1204,23 @@ export class ScreenUI implements ChatUI {
       rows.push([frame('│ '), lead, ...body, span(' '.repeat(Math.max(0, text - rowWidth(body)))), frame(' │')]);
     });
     rows.push([frame('╰' + '─'.repeat(Math.max(0, width - 2)) + '╯')]);
-    rows.push(status);
+    const space = g.rows - rows.length - 1;
+    const panel = this.panelFrame(width, space);
+    const popup = this.prompt || panel ? undefined : this.completion?.frame(width, space);
+    const keys = panel ? [...(panel.max ? [span('↑↓'), span(' scroll · ', 'dim')] : []), span('any key'), span(' to close', 'dim')]
+      : popup ? [span('↑↓ tab'), span(' move · ', 'dim'), span('enter'), span(' pick · ', 'dim'),
+        span('esc'), span(' close', 'dim')] : undefined;
+    rows.push(redactRow(this.statusRow(width, keys), this.redact));
     let cursor: LiveFrame['cursor'];
     if (this.prompt) {
       const last = shown.length - 1;
-      cursor = { row: optional.length + 1 + last, col: Math.min(width - 2, 2 + rowWidth(shown[last] ?? [])) };
+      cursor = { row: preview.length + optional.length + 1 + last, col: Math.min(width - 2, 2 + rowWidth(shown[last] ?? [])) };
     } else if (cursorRow !== undefined) {
-      cursor = { row: optional.length + 1 + (cursorRow - first), col: 4 + cursorCol };
+      cursor = { row: preview.length + optional.length + 1 + (cursorRow - first), col: 4 + cursorCol };
     }
-    return { rows, cursor, onDraw };
+    return { rows, cursor, title, overlay: panel?.rows ?? popup?.rows, onOverlayDraw: panel?.onDraw ?? popup?.onDraw, onDraw: generation => {
+      if (cursorRow !== undefined) this.boxScroll = first;
+      onDraw?.(generation);
+    } };
   }
 }

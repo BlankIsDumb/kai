@@ -2,15 +2,21 @@
 
 An unofficial cli wrapper for [ai.KMITL](https://ai.kmitl.ac.th), the KMITL AI chat.
 
-- **Use your own KMITL account.** The site allows individual use only, so don't share credentials or sessions.
-- **Follow the site's rules:** educational and personal use, and the weekly quota.
-- **Credentials stay on your machine,** in the OS keychain only if you choose `--save`. kai sends them only to KMITL's own sign-in page.
-- **Report problems with kai here, not to KDMC.** Report security issues in the site itself privately to kdmc@kmitl.ac.th.
+Talk to ai.kmitl right from your terminal, plus some nice qol features for other agents to call. Credentials are stored on your device only.
 
-**kai is not made, endorsed or supported by KMITL or KDMC.** this tool is made for personal agentic usage and educational purposes only.
+**kai is not made, endorsed or supported by KMITL or KDMC.** This tool is made for personal agentic use and educational purposes only.
 
 ## Features
-TBA
+
+![kai chat listing its own features: chat in the terminal, formatted answers, one-shot prompts, files both ways, budget-aware, tools for agents, and your chats anywhere](docs/images/kai-chat.png)
+
+## Version History
+
+Older versions are tagged; check out a tag, for example `git checkout v0.0.1`, to use one.
+
+- **0.0.3** (2026-12-10): the new `kai chat` interface, formatted answers, `kai check`, and a budget guard that knows about both the daily and weekly pots.
+- **0.0.2** (2026-12-04): kai review rework.
+- **0.0.1** (2026-11-27): initial functional version.
 
 ## Install
 
@@ -70,6 +76,13 @@ kai quota
 | --- | --- | --- |
 | `display.theme` | `default`, `light`, `basic` | `default` |
 | `display.longWords` | `keep`, `break` | `keep` |
+
+## Rules
+
+Claude insisted I add these
+- **Use your own KMITL account.** The site allows individual use only, so don't share credentials or sessions.
+- **Follow the site's rules:** educational and personal use, and the weekly quota.
+- **Report problems with kai here, not to KDMC.** Report security issues in the site itself privately to kdmc@kmitl.ac.th.
 
 ## License
 

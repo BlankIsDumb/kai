@@ -360,6 +360,26 @@ test.each([false, true])('line mode drops an incomplete reasoning word at the fi
   await tty.quit();
 });
 
+test.each([false, true])('line reasoning buffers a late secret containing a space (raw=%s)', raw => {
+  const { io, log } = terminal('› ');
+  let secret = '';
+  const render = new ChatRenderer(io, text => secret ? text.replaceAll(secret, '[redacted]') : text,
+    false, !raw, 'basic', raw);
+  render.beginAnswer('fixture-model', true, () => secret.includes(' '));
+  try {
+    render.event({ type: 'reasoning', id: 'reason', delta: 'ordinary phrase ' });
+    secret = 'fixture SECRET';
+    render.event({ type: 'reasoning', id: 'reason', delta: 'fixture ' });
+    render.event({ type: 'text', delta: 'answer line\n' });
+    render.event({ type: 'reasoning', id: 'reason', delta: 'SECRET' });
+  } finally {
+    render.endAnswer();
+  }
+  expect(log.stdout).toContain('ordinary phrase');
+  expect(log.stdout).toContain('answer line');
+  expect(log.stdout).not.toMatch(/\b(?:fixture(?!-model)|SECRET)\b/u);
+});
+
 test('line /cost rereads quota and Economy Mode for consecutive commands', async () => {
   const api = await setup();
   const tty = await api.open();

@@ -9,6 +9,11 @@ const identity: Redact = text => text;
 export const stripControls = (text: string) => text.replace(
   /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '',
 );
+// A preview can end between bytes of an escape. Keep the entire unfinished
+// suffix out of both block classification and the search for release points.
+export const stripPendingControls = (text: string) => stripControls(text.replace(
+  /(?:(?:\x1b\[|\x9b)[0-?]*[ -/]*|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*\x1b?|\x1b[ -/]*)$/u, '',
+));
 // Tabs use a fixed four-space expansion before any container columns are measured.
 export const cleanLine = (text: string, redact: Redact = identity) =>
   redact(stripControls(redact(text)).replaceAll('\t', '    '));
@@ -612,7 +617,20 @@ type ListLevel = {
 type ParagraphLine = { text: string; prefix: Row; hang: number; owner?: ListLevel; sourceBreak: boolean };
 type InlineHold = { lines: ParagraphLine[]; text: string; opener: InlineOpener };
 type SourceLine = { text: string; chars: number; sourceBreak: boolean };
-export type PendingProse = { text: string; indent: { hang: number; quote: number }; prefix: string };
+export type PendingProse = { text: string; indent: { hang: number; quote: number }; prefix: string; padding?: string };
+
+export function withoutPendingComments(text: string) {
+  if (!text.includes('<!--')) return text;
+  let visible = '';
+  let end = 0;
+  for (const token of angleTokens(text, undefined, 0, inlineTags)) {
+    if (token.kind !== 'comment') continue;
+    visible += text.slice(end, token.start);
+    end = token.end;
+  }
+  visible += text.slice(end);
+  return visible.includes('<!--') ? undefined : visible;
+}
 const displayOpen = /^( *)(\\\[|\$\$)\s*$/u;
 const displayLine = /^( *)(\\\[|\$\$)(.*)(\\\]|\$\$)([.,;:]?)\s*$/u;
 const closers: Record<string, string> = { '\\[': '\\]', $$: '$$' };
@@ -793,33 +811,50 @@ export class MarkdownParser {
 
   /** Read the current source line without advancing a block, inline hold, or pending CR. */
   pendingProse(): PendingProse | undefined {
-    return this.pendingLine(this.chunks.join(''), 0, '');
+    return this.pendingLine(stripPendingControls(this.chunks.join('')));
   }
 
-  private pendingLine(source: string, depth: number, prefix: string): PendingProse | undefined {
+  private pendingLine(source: string): PendingProse | undefined {
     if (!source || this.ended || this.thinking || this.hiddenOnLine || this.fence || this.display || this.comment ||
         this.hold || this.candidate || this.table) return;
-    const indent = leadingSpaces(source);
-    const bare = source.slice(indent);
-    if (!bare || bare.startsWith('\t')) return;
-    const quote = this.quotePrefix(source);
-    if (quote && depth < 8) {
-      const child = this.quote?.child;
-      const nested = child ?? this;
-      const rest = source.slice(quote.length);
-      const result = nested.pendingLine(rest, depth + 1, prefix + quote);
-      if (result) result.indent.hang += (this.quote?.owner ?? this.listAt(indent))?.hang ?? 0;
-      return result;
+    const rendered = source.replaceAll('\t', '    ');
+    const indent = leadingSpaces(rendered);
+    const bare = rendered.slice(indent);
+    if (!bare.trim()) return;
+    // Container columns are measured after expanding tabs, but keep source
+    // tabs for the whole-text redaction and release checks.
+    const sourceOffset = (column: number) => {
+      let offset = 0;
+      while (column > 0) column -= source[offset++] === '\t' ? 4 : 1;
+      return column === 0 ? offset : undefined;
+    };
+    const quote = this.quotePrefix(rendered);
+    const quoted = this.quoteLine(rendered, indent, false, quote);
+    if (quoted || quote) {
+      const owner = quoted ? this.quote?.owner : this.listAt(indent);
+      const child = quoted ? this.quote!.child : this.quoteChild(owner);
+      const offset = sourceOffset(quoted ? rendered.length - quoted.text.length : quote!.length);
+      if (offset === undefined) return;
+      const inner = child.pendingLine(source.slice(offset));
+      if (!inner) return;
+      const hang = owner?.hang ?? 0;
+      return { text: inner.text, prefix: source.slice(0, offset) + inner.prefix,
+        indent: { hang: hang + inner.indent.hang, quote: 1 + inner.indent.quote },
+        padding: ' '.repeat(hang) + '│ ' + (inner.padding ?? '') };
     }
-    if (this.quote?.child.lazyQuoteLine(source)) return this.quote.child.pendingLine(source, depth + 1, prefix);
-    const list = listStart.exec(source);
+    const list = listStart.exec(rendered);
     const owner = this.paragraph?.owner ?? this.listAt(indent);
     if (!list && (this.code && indent >= this.code.column || !this.paragraph && indent >= (owner?.contentColumn ?? 0) + 4)) return;
-    const text = list ? list[3]! : bare;
+    const content = list ? list[3]! : bare;
+    if (fenceStart.test(rendered) || atxStart.test(content) || ruleLine.test(content) || setextLine.test(content) ||
+        tableStart.test(content) || this.displayBoundary(content) || wholeTag(content.trimEnd())) return;
     // Block prefixes may still become an opener. Decline a preview until the suffix disambiguates it.
-    if (!text.trim() || /^(?:[<>|`~\\]|\$\$|\$\s*$|#{1,6}(?:\s|$)|[-*+=_]+\s*$|\d+[.)]?$)/u.test(text)) return;
-    const hang = list ? source.length - text.length : owner?.hang ?? Math.min(indent, 8, Math.floor(this.options.width() / 3));
-    return { text, indent: { hang, quote: depth }, prefix: prefix + source.slice(0, source.length - text.length) };
+    if (!content.trim() || /^(?:[<>|`~\\]|\$\$|\$\s*$|#{1,6}(?:\s|$)|[-*+=_]+\s*$|\d+[.)]?$)/u.test(content)) return;
+    const column = rendered.length - content.length;
+    const offset = sourceOffset(column);
+    if (offset === undefined) return;
+    const hang = list ? column : owner?.hang ?? Math.min(indent, 8, Math.floor(this.options.width() / 3));
+    return { text: source.slice(offset), indent: { hang, quote: 0 }, prefix: source.slice(0, offset), padding: ' '.repeat(hang) };
   }
 
   private complete(sourceBreak: boolean) {
@@ -1016,6 +1051,24 @@ export class MarkdownParser {
     return this.depth < 8 && this.options.width() >= 12 ? quoteStart.exec(text)?.[0] : undefined;
   }
 
+  private quoteChild(owner: ListLevel | undefined) {
+    const hang = owner?.hang ?? 0;
+    return new MarkdownParser({ ...this.options,
+      width: () => Math.max(owner ? 1 : 10, this.options.width() - hang - 2),
+    }, this.depth + 1);
+  }
+
+  private quoteLine(text: string, indent: number, blank: boolean, quote: string | undefined) {
+    const active = this.quote;
+    if (!active) return;
+    // A blank can end quote prose and let an indented code block take ownership.
+    if (active.blank && !blank && indent >= 4 && indent >= (this.listAt(indent)?.contentColumn ?? 0) + 4) return;
+    const column = active.owner?.contentColumn ?? 0;
+    if (quote && indent >= column) return { text: text.slice(quote.length), unmarkedBlank: false };
+    const relative = text.slice(Math.min(indent, column));
+    if (blank || active.child.lazyQuoteLine(relative)) return { text: relative, unmarkedBlank: blank };
+  }
+
   private hasQuotedBlock() {
     let child = this.quote?.child;
     while (child?.quote) child = child.quote.child;
@@ -1173,17 +1226,10 @@ export class MarkdownParser {
     }
     const blank = !bare;
     const quote = bare.startsWith('>') ? this.quotePrefix(text) : undefined;
-    const activeQuote = this.quote;
-    if (activeQuote) {
-      // Either kind of blank ends quote prose. Check code in this container
-      // before the child can consume an indented marker as another quote line.
-      const startsCode = activeQuote.blank && !blank && indent >= 4 &&
-        indent >= (this.listAt(indent)?.contentColumn ?? 0) + 4;
-      const column = activeQuote.owner?.contentColumn ?? 0;
-      const marked = quote && indent >= column;
-      const relative = text.slice(Math.min(indent, column));
-      if (!startsCode && (marked || blank || activeQuote.child.lazyQuoteLine(relative))) {
-        this.feedQuote(marked ? text.slice(quote.length) : relative, chars, sourceBreak, !marked && blank);
+    if (this.quote) {
+      const quoted = this.quoteLine(text, indent, blank, quote);
+      if (quoted) {
+        this.feedQuote(quoted.text, chars, sourceBreak, quoted.unmarkedBlank);
         return breakBlank;
       }
       this.closeQuote();
@@ -1256,10 +1302,7 @@ export class MarkdownParser {
     if (quote) {
       this.endParagraph();
       const owner = this.dedent(indent);
-      const hang = owner?.hang ?? 0;
-      const child = new MarkdownParser({ ...this.options,
-        width: () => Math.max(owner ? 1 : 10, this.options.width() - hang - 2),
-      }, this.depth + 1);
+      const child = this.quoteChild(owner);
       this.quote = { child, owner, blank: false };
       this.feedQuote(text.slice(quote.length), chars, sourceBreak);
       return;

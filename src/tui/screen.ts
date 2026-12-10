@@ -12,10 +12,9 @@ export type LiveFrame = {
   rows: Row[]; cursor?: { row: number; col: number }; title?: string;
   overlay?: Row[];
   onDraw?: (generation: number) => void;
-  onOverlayDraw?: (generation: number) => void;
+  onOverlayDraw?: (generation: number, rows: readonly Row[]) => void;
 };
-type Physical = { id: number; start: number; row: Row };
-type Covered = { y: number; part?: Physical; logical?: Row };
+type Physical = { id: number; start: number; row: Row; logical: Row };
 type WriteCallback = (error?: Error | null) => void;
 type Output = { write(data: string, callback?: WriteCallback): unknown };
 
@@ -31,6 +30,7 @@ const CLEAR_ROW = '\x1b[2K';
 const controls = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 const maxModelRows = 500;
 const clearViewport = Symbol('clear viewport');
+const rowRange = (first: number, last: number) => Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => first + i);
 
 const realTimers: Timers = {
   setTimeout: (callback, ms) => setTimeout(callback, ms),
@@ -285,7 +285,7 @@ export class Screen {
       if (!this.resizing) this.resized();
       return;
     }
-    const { generation, frame: { out, live, title, overlayComplete } } = composed;
+    const { generation, frame: { out, live, title, drawnOverlay } } = composed;
     const footprint = this.footprint(generation);
     this.trimModel();
     this.write(SYNC_ON + HIDE_CURSOR + out, error => {
@@ -293,7 +293,7 @@ export class Screen {
       this.painted = footprint;
       if (this.closed || generation !== this.resizeGeneration) return;
       live.onDraw?.(generation);
-      if (overlayComplete) live.onOverlayDraw?.(generation);
+      if (drawnOverlay?.length === live.overlay?.length && drawnOverlay?.length) live.onOverlayDraw?.(generation, drawnOverlay);
     });
     this.submitted = footprint;
     this.submittedGeneration = generation;
@@ -345,10 +345,10 @@ export class Screen {
   }
 
   private footprint(generation: number) {
-    const bottom = this.geometry.rows - this.liveHeight;
-    const covered: Covered[] = [];
-    for (let y = bottom - this.overlayDrawn + 1; y <= bottom; y++) covered.push(this.coveredRow(y));
-    return { geometry: this.geometry, liveHeight: this.liveHeight, conversationHeight: this.viewport.length, generation, covered };
+    // Scrolling and repainting replace the viewport array; appends preserve
+    // its existing rows. Keep the frame's length so later appends stay out.
+    return { geometry: this.geometry, liveHeight: this.liveHeight, overlayHeight: this.overlayDrawn,
+      viewport: this.viewport, conversationHeight: this.viewport.length, generation };
   }
 
   private cancelFrame() {
@@ -380,7 +380,7 @@ export class Screen {
     row = redactRow(row, this.options.redact);
     const id = this.nextId++;
     this.model.set(id, row);
-    return splitRow(row, this.geometry.width).map(part => ({ id, start: part.start, row: part.row }));
+    return splitRow(row, this.geometry.width).map(part => ({ id, ...part, logical: row }));
   }
 
   private trimModel() {
@@ -406,17 +406,32 @@ export class Screen {
     return out;
   }
 
-  private coveredRow(y: number): Covered {
-    const part = this.viewport[y - 1];
-    return { y, part, logical: part && this.model.get(part.id) };
-  }
-
-  private uncoveredRow(covered: Covered, width: number) {
-    const { part, logical } = covered;
-    if (!part || !logical) return;
-    const safe = redactRow(logical, this.options.redact);
-    const start = this.redactedOffset(logical, safe, part.start);
-    return splitRow(sliceRow(safe, start), width)[0]?.row;
+  private restoreRows(ys: number[], viewport: Physical[], width: number, bestEffort = false) {
+    let out = '';
+    let id: number | undefined;
+    let first = 0;
+    let split: ReturnType<typeof splitRow> = [];
+    for (const y of ys) {
+      const part = viewport[y - 1];
+      try {
+        if (part && part.id !== id) {
+          id = part.id;
+          first = y;
+          while (viewport[first - 2]?.id === id) first--;
+          // Map the first visible offset once (the preceding rows may have
+          // scrolled away). All other rows index into this same split.
+          split = [];
+          const safe = redactRow(part.logical, this.options.redact);
+          const start = this.redactedOffset(part.logical, safe, viewport[first - 1]!.start);
+          split = splitRow(sliceRow(safe, start), width);
+        }
+        out += this.draw(y, part ? split[y - first]?.row : undefined);
+      } catch (error) {
+        if (!bestEffort) throw error;
+        out += this.at(y, 1) + CLEAR_ROW;
+      }
+    }
+    return out;
   }
 
   private redactedOffset(original: Row, safe: Row, offset: number) {
@@ -433,11 +448,8 @@ export class Screen {
 
   private restoreOverlay() {
     if (!this.overlayDrawn) return '';
-    let out = '';
     const bottom = this.geometry.rows - this.liveHeight;
-    for (let y = bottom - this.overlayDrawn + 1; y <= bottom; y++) {
-      out += this.draw(y, this.uncoveredRow(this.coveredRow(y), this.geometry.width));
-    }
+    const out = this.restoreRows(rowRange(bottom - this.overlayDrawn + 1, bottom), this.viewport, this.geometry.width);
     this.overlayDrawn = 0;
     return out;
   }
@@ -446,12 +458,13 @@ export class Screen {
     const bottom = this.geometry.rows - this.liveHeight;
     const height = Math.min(overlay.length, bottom);
     let out = '';
-    const shown = overlay.slice(overlay.length - height);
+    const shown = overlay.slice(overlay.length - height)
+      .map(row => splitRow(redactRow(row, this.options.redact), this.geometry.width)[0]!.row);
     shown.forEach((row, index) => {
-      out += this.draw(bottom - height + 1 + index, splitRow(redactRow(row, this.options.redact), this.geometry.width)[0]!.row);
+      out += this.draw(bottom - height + 1 + index, row);
     });
     this.overlayDrawn = height;
-    return out;
+    return { out, shown };
   }
 
   // Appends rows in batches of at most rows − L: into the padding when it has room, else scrolling first.
@@ -530,7 +543,7 @@ export class Screen {
           this.model.set(id, row);
         }
         for (const part of splitRow(sliceRow(row, from), this.geometry.width)) {
-          rows.push({ id, start: from + part.start, row: part.row });
+          rows.push({ id, start: from + part.start, row: part.row, logical: row });
         }
       }
     }
@@ -582,14 +595,18 @@ export class Screen {
     live.rows.slice(0, height).forEach((row, index) => {
       out += this.draw(top + index, splitRow(row, this.geometry.width)[0]!.row);
     });
-    if (overlay?.length && !this.overlayDrawn) out += this.drawOverlay(overlay);
+    let drawnOverlay: Row[] | undefined;
+    if (overlay?.length && !this.overlayDrawn) {
+      const drawn = this.drawOverlay(overlay);
+      out += drawn.out;
+      if (live.overlay === overlay) drawnOverlay = drawn.shown;
+    }
     const title = live.title ?? this.title;
     if (title !== undefined && title !== this.titleShown) {
       out += '\x1b]0;' + title + '\x07';
     }
     const cursor = live.cursor && height ? this.at(top + live.cursor.row, live.cursor.col + 1) + SHOW_CURSOR : '';
-    const overlayComplete = !!live.overlay?.length && live.overlay.length === this.overlayDrawn;
-    return { out: out + cursor + SYNC_OFF, live, title, overlayComplete };
+    return { out: out + cursor + SYNC_OFF, live, title, drawnOverlay };
   }
 
   /**
@@ -664,21 +681,22 @@ export class Screen {
     this.resizeTimer = undefined;
     if (!this.started || this.restored) return;
     this.restored = true;
-    // Frame composition updates the model before writing. Restore the footprint of
-    // the last successful write if a later frame (including close) failed.
+    // A submitted frame may be on screen before its callback. Repair the
+    // rows used by either frame, using the latest submitted conversation.
     const { rows, width } = this.measure();
-    const footprint = this.painted ?? this.submitted;
+    const footprint = this.submitted ?? this.painted;
     let out = SYNC_OFF;
     if (footprint) {
-      const bottom = footprint.geometry.rows;
-      for (const covered of footprint.covered) {
-        if (covered.y > rows) continue;
-        try { out += this.draw(covered.y, this.uncoveredRow(covered, width)); }
-        catch { out += this.at(covered.y, 1) + CLEAR_ROW; }
+      const affected = new Set<number>();
+      for (const frame of [this.painted, this.submitted]) {
+        if (!frame) continue;
+        const bottom = frame.geometry.rows;
+        for (const y of rowRange(bottom - frame.liveHeight - frame.overlayHeight + 1, Math.min(rows, bottom))) {
+          affected.add(y);
+        }
       }
-      for (let y = Math.max(1, bottom - footprint.liveHeight + 1); y <= Math.min(rows, bottom); y++) {
-        out += this.at(y, 1) + CLEAR_ROW;
-      }
+      out += this.restoreRows([...affected].sort((a, b) => a - b),
+        footprint.viewport.slice(0, footprint.conversationHeight), width, true);
     }
     out += this.cursorAfterLast(rows, footprint?.conversationHeight ?? 0) + SHOW_CURSOR + POP_TITLE + PASTE_OFF;
     try {

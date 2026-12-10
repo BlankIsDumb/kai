@@ -15,7 +15,7 @@ import { formatPercent, type Usage } from '../util/history.js';
 import { formatSize } from '../util/workspace.js';
 import { ChatCompletion, insertion } from './completion.js';
 import { clipboardText } from './clipboard.js';
-import { dimRows, prosePreview, savedThinkingRows } from './preview.js';
+import { prosePreview, savedThinkingRows, thinkingPreview } from './preview.js';
 import { parseSlash, retryRefusal } from './slash.js';
 import type { ChatState } from './turn.js';
 import type { Charge, ChatUI, Phase } from './ui.js';
@@ -32,7 +32,7 @@ const lineControls = /[\x00-\x1f\x7f-\x9f\p{Zl}\p{Zp}]/gu;
 type Activity = { label: string; status: string | undefined; timer: boolean; start: number };
 type Prompt = { question: string; drawnAt?: number; answer: (yes: boolean) => void };
 type Panel = { rows: Row[]; offset: number; shown: number; max: number; drawnAt?: number };
-type ThinkingPart = { prefix: string[]; opened?: number; folded: boolean; stream?: StreamRenderer; rows: Row[] };
+type ThinkingPart = { source: string[]; opened?: number; folded: boolean };
 type DoublePress = { key: 'escape' | 'ctrl-c'; at: number };
 export type ScreenUIOptions = {
   redact: (text: string) => string; quiet?: boolean; theme: Theme; longWords: LongWords; widthSetting: WidthSetting;
@@ -132,7 +132,8 @@ export class ScreenUI implements ChatUI {
 
   attach(state: ChatState, listCache?: string) {
     this.state = state;
-    if (listCache !== undefined) this.completion = new ChatCompletion(state, listCache, this.redact, () => this.screen.invalidate());
+    if (listCache !== undefined) this.completion = new ChatCompletion(state, listCache, this.redact, () => this.width(),
+      () => this.screen.invalidate());
   }
 
   // ── Lifecycle ────────────────────────────────────────────────────────────────────────────────────────────
@@ -455,22 +456,15 @@ export class ScreenUI implements ChatUI {
   private thinkingDelta(id: string, delta: string) {
     const answer = this.answer!;
     let part = answer.thinking.get(id);
-    if (!part) answer.thinking.set(id, part = { prefix: [], folded: false, rows: [] });
+    if (!part) answer.thinking.set(id, part = { source: [], folded: false });
     if (part.folded) return;
+    if (answer.showThinking) part.source.push(delta);
     if (part.opened === undefined) {
-      if (answer.showThinking) part.prefix.push(delta);
       if (!/[\p{L}\p{N}]/u.test(delta)) return;
       part.opened = Date.now();
       answer.opened.push(part);
-      if (answer.showThinking) {
-        part.stream = new StreamRenderer({ width: () => this.width(), style: this.terminalStyle,
-          reasoning: true, hint: '/thinking on', redact: this.redact, longWords: this.longWords });
-        delta = part.prefix.join('');
-        part.prefix = [];
-      }
       this.tick();
     }
-    if (part.stream) part.rows = [...part.rows, ...dimRows(part.stream.pushRows(delta))].slice(-tuning.thinkingRows);
     this.screen.invalidate();
   }
 
@@ -482,9 +476,7 @@ export class ScreenUI implements ChatUI {
     for (const part of parts) {
       if (!part || part.folded) continue;
       part.folded = true;
-      part.stream = undefined;
-      part.rows = [];
-      part.prefix = [];
+      part.source = [];
       if (part.opened === undefined) continue;
       changed = true;
       if (answer.showThinking) {
@@ -650,7 +642,7 @@ export class ScreenUI implements ChatUI {
     if (event.type === 'key') {
       const delta = { up: -1, down: 1, pageup: -panel.shown, pagedown: panel.shown };
       if (event.name === 'up' || event.name === 'down' || event.name === 'pageup' || event.name === 'pagedown') {
-        panel.offset = Math.min(panel.max, Math.max(0, panel.offset + delta[event.name]));
+        panel.offset = Math.min(panel.max, Math.max(0, Math.min(panel.offset, panel.max) + delta[event.name]));
         return true;
       }
       if (event.name === 'ctrl-c' || event.name === 'ctrl-d') {
@@ -1103,7 +1095,7 @@ export class ScreenUI implements ChatUI {
     if (rule) rows.unshift([span('─'.repeat(width), 'frame')]);
     return { rows, max, onDraw: (generation: number) => {
       if (this.panel !== panel) return;
-      Object.assign(panel, { shown, max, offset, drawnAt: generation });
+      Object.assign(panel, { shown, max, drawnAt: generation });
     } };
   }
 
@@ -1170,8 +1162,10 @@ export class ScreenUI implements ChatUI {
     if (answer && previewRoom && !this.redactHasLineBreak?.()) {
       const available = answerWidth(width, this.widthSetting);
       if (thinking) {
-        preview = [...thinking.rows.map(row => redactRow(row, this.redact)),
-          ...prosePreview(thinking.stream?.pendingProse(), available, this.redact, !!answer.needsLines?.(), true)]
+        // A newly registered secret may span multiple wrapped rows. Redact the
+        // interval before rebuilding any rows, including on spinner-only frames.
+        preview = thinkingPreview(thinking.source.join(''), { width: () => available, style: this.terminalStyle,
+          reasoning: true, hint: '/thinking on', redact: this.redact, longWords: this.longWords }, !!answer.needsLines?.())
           .slice(-Math.min(previewRoom, tuning.thinkingRows));
       } else preview = prosePreview(answer.stream.pendingProse(), available, this.redact, !!answer.needsLines?.()).slice(-previewRoom);
     }

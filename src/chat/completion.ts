@@ -2,8 +2,8 @@ import { readdir, stat } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { economySwapMessage } from '../commands/request.js';
 import { efforts } from '../config.js';
-import { redactRow, safeMetadata } from '../render/markdown.js';
-import { displayWidth, ellipsize, segments, span, type Row } from '../render/width.js';
+import { safeMetadata } from '../render/markdown.js';
+import { displayWidth, ellipsize, rowText, segments, span, type Row } from '../render/width.js';
 import { complete, completionWindow, type Match } from '../tui/complete.js';
 import type { Editor } from '../tui/editor.js';
 import { parseChatRef, readListSnapshot } from '../util/chatref.js';
@@ -20,7 +20,7 @@ type Target = {
 };
 type Entry = {
   name: string; insert: string; action: 'run' | 'insert' | 'folder'; description?: string; current?: boolean;
-  blocked?: boolean; external?: string; local?: string;
+  blocked?: boolean; external?: string; local?: string; block?: number;
 };
 type Redact = (text: string) => string;
 type Pick = { kind: 'pick'; target: Target; entry: Entry } | { kind: 'refuse' } | { kind: 'none' };
@@ -93,10 +93,6 @@ function sourceEntries(target: Target, state: ChatState, redact: Redact): Entry[
     case 'thinking': return values(['on', 'off', 'last'], state.reasoning ? 'on' : 'off');
     case 'web': return values(['on', 'off'], state.web ? 'on' : 'off', true);
     case 'autopull': return values(['on', 'off'], state.autopull ? 'on' : 'off');
-    case 'copy': return [{ name: 'last answer', insert: '', action: 'run' },
-      ...answerBlocks(state.lastAnswer, redact).map<Entry>((block, index) => ({ name: String(index + 1),
-        insert: String(index + 1), action: 'run',
-        description: (block.language ? block.language + ' · ' : '') + block.first }))];
     case 'detach': return [...new Set(state.staged.flatMap(file => [file.path, file.name]))]
       .filter(name => allowedPath(name, source, redact)).map<Entry>(name => ({ name, insert: name, external: name, action: 'insert' }))
       .concat({ name: '--all', insert: '--all', action: 'insert' });
@@ -115,6 +111,7 @@ function sourceEntries(target: Target, state: ChatState, redact: Redact): Entry[
 export class ChatCompletion {
   private target?: Target;
   private matches: Match<Entry>[] = [];
+  private query = '';
   private selected?: Entry;
   private dismissed?: Editor['completionInput']['units'];
   private forced = false;
@@ -125,7 +122,7 @@ export class ChatCompletion {
   private snapshot?: ReturnType<typeof readListSnapshot>;
 
   constructor(private readonly state: ChatState, private readonly listCache: string, private readonly redact: Redact,
-    private readonly dirty: () => void) {}
+    private readonly width: () => number, private readonly dirty: () => void) {}
 
   close() {
     this.target = undefined;
@@ -146,7 +143,24 @@ export class ChatCompletion {
 
   private safe(entry: Entry) { return entry.external === undefined || admissible(entry.external, this.redact); }
 
-  private available() { return this.matches.filter(match => this.safe(match.entry)); }
+  private blocks() {
+    return this.target?.source === 'copy' ? answerBlocks(this.state.lastAnswer, this.redact, this.width()) : [];
+  }
+
+  private available(blocks = this.blocks()) {
+    if (this.target?.source !== 'copy') return this.matches.filter(match => this.safe(match.entry));
+    // Copy numbering follows the current geometry, even if the user leaves
+    // the same popup open across a resize.
+    const entries: Entry[] = [{ name: 'last answer', insert: '', action: 'run' }, ...blocks.map<Entry>((_block, index) =>
+      ({ name: String(index + 1), insert: String(index + 1), action: 'run', block: index }))];
+    return complete(entries, this.query, entry => this.name(entry));
+  }
+
+  private isSelected(entry: Entry) {
+    return entry === this.selected || this.target?.source === 'copy' && entry.insert === this.selected?.insert;
+  }
+
+  private name(entry: Entry) { return safeMetadata(entry.name, this.redact); }
 
   get open() { return this.available().length > 0; }
   get active() { return this.target !== undefined; }
@@ -162,9 +176,15 @@ export class ChatCompletion {
     this.revision++;
     this.matches = [];
     this.selected = undefined;
+    if (target.source === 'copy') {
+      this.query = target.query;
+      this.dirty();
+      return;
+    }
     const apply = (entries: Entry[], query = target.query) => {
       if (this.target !== target) return;
-      this.matches = complete(entries.filter(entry => this.safe(entry)), query, entry => entry.name);
+      this.query = query;
+      this.matches = complete(entries.filter(entry => this.safe(entry)), query, entry => this.name(entry));
       this.selected = (!query && target.source === 'model' ? this.matches.find(({ entry }) => entry.current)?.entry : undefined)
         ?? this.matches[0]?.entry;
       if (!this.matches.length) this.close();
@@ -174,7 +194,7 @@ export class ChatCompletion {
       this.snapshot ??= readListSnapshot(this.listCache);
       void this.snapshot.then(({ cache }) => apply((cache?.items ?? []).flatMap(item => {
         try { if (parseChatRef(item.id, this.redact) !== item.id) return []; } catch { return []; }
-        const name = item.n + ' · ' + safeMetadata(item.title, this.redact);
+        const name = item.n + ' · ' + item.title;
         return [{ name, insert: item.id, external: item.id, action: 'run', description: day(item.updatedAt) }];
       })));
     } else if (target.source === 'attach' || target.source === 'mention' || target.source === 'destination') {
@@ -199,7 +219,7 @@ export class ChatCompletion {
   move(by: number) {
     const available = this.available();
     if (!available.length) return;
-    const index = available.findIndex(({ entry }) => this.selected === entry);
+    const index = available.findIndex(({ entry }) => this.isSelected(entry));
     this.selected = available[(Math.max(index, 0) + by + available.length) % available.length]!.entry;
     this.revision++;
   }
@@ -214,19 +234,28 @@ export class ChatCompletion {
   get single() { return this.available().length === 1; }
 
   frame(width: number, space: number) {
-    const entries = this.available();
-    if (!entries.length || space < 1) return;
-    const selected = Math.max(0, entries.findIndex(({ entry }) => entry === this.selected));
+    if (space < 1) return;
+    const blocks = this.blocks();
+    const entries = this.available(blocks);
+    if (!entries.length) return;
+    const selected = Math.max(0, entries.findIndex(({ entry }) => this.isSelected(entry)));
     const selectedEntry = entries[selected]!.entry;
     const { count, start, rule, above, below } = completionWindow(entries.length, selected, Math.min(11, space));
-    const visible = entries.slice(start, start + count);
-    const column = Math.max(...visible.map(({ entry }) => displayWidth(entry.name))) + 5;
+    const visible = entries.slice(start, start + count).map(({ entry }) => ({ entry, name: this.name(entry) }));
+    const column = Math.max(...visible.map(({ name }) => displayWidth(name))) + 5;
     const rows: Row[] = [];
+    let selectedRow = 0;
+    let selectedLabel = '';
     if (rule) rows.push([span('─'.repeat(width), 'frame')]);
     if (above) rows.push([span(' ↑ ' + start + ' more', 'dim')]);
-    for (const { entry, positions } of visible) {
+    for (const { entry, name: safeName } of visible) {
       const row: Row = [entry === selectedEntry ? span(' › ', 'user') : span('   ')];
-      const name = ellipsize(entry.name, width - 3);
+      const positions = complete([safeName], this.query, name => name)[0]?.positions ?? [];
+      const name = ellipsize(safeName, width - 3);
+      if (entry === selectedEntry) {
+        selectedRow = rows.length;
+        selectedLabel = ' › ' + name;
+      }
       Array.from(segments(name)).forEach(({ segment }, index) => {
         row.push(positions.includes(index) && segment !== '…' ? span(segment, 'bold', 'user') : span(segment));
       });
@@ -235,7 +264,11 @@ export class ChatCompletion {
         let left = width - column;
         const current = entry.current ? 'current' : '';
         const blocked = entry.blocked ? 'blocked in Economy Mode' : '';
-        const description = entry.description ?? (entry.local ? this.sizes.get(entry.local) : undefined) ?? '';
+        const block = entry.block === undefined ? undefined : blocks[entry.block];
+        // Redact the de-indented block before shortening it to a label.
+        const description = block
+          ? (block.language ? block.language + ' · ' : '') + this.redact(block.text).split('\n', 1)[0]!
+          : entry.description ?? (entry.local ? this.sizes.get(entry.local) : undefined) ?? '';
         const fields = [span(safeMetadata(description, this.redact), 'dim'), span(blocked, 'warning'), span(current, 'user')]
           .filter(field => field.text);
         // Keep the current marker visible even when the description has to be shortened.
@@ -248,13 +281,14 @@ export class ChatCompletion {
           left -= displayWidth(text);
         }
       }
-      rows.push(redactRow(row, this.redact));
+      rows.push(row);
     }
     if (below) rows.push([span(' ↓ ' + (entries.length - start - count) + ' more', 'dim')]);
     const revision = this.revision;
-    return { rows, onDraw: (generation: number) => {
+    return { rows, onDraw: (generation: number, drawn: readonly Row[]) => {
       if (this.revision !== revision) return;
-      this.drawn = { revision, generation, entry: selectedEntry };
+      this.drawn = rowText(drawn[selectedRow] ?? []).startsWith(selectedLabel)
+        ? { revision, generation, entry: selectedEntry } : undefined;
       const cache = this.sizes;
       for (const { entry } of visible) {
         if (width < 59 || !entry.local || cache.has(entry.local)) continue;

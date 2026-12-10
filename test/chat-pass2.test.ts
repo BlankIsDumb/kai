@@ -7,8 +7,10 @@ import { Http } from '../src/api/http.js';
 import { codeBlocks } from '../src/chat/code-blocks.js';
 import { clipboardText, copyClipboard } from '../src/chat/clipboard.js';
 import { prosePreview } from '../src/chat/preview.js';
+import { ScreenUI } from '../src/chat/screen-ui.js';
 import { MarkdownParser } from '../src/render/markdown.js';
 import { rowText } from '../src/render/width.js';
+import * as history from '../src/util/history.js';
 import { cleanup, deferred, fakeSite, fns, openFull, serverFn, sse, threadId } from './chat-site.js';
 import { frameText } from './tui-harness.js';
 
@@ -46,6 +48,19 @@ const answer = (id: string, delta: string) => ({ type: 'text-delta', id, delta }
 const reason = (id: string, delta: string) => ({ type: 'reasoning-delta', id, delta });
 const endReason = (id: string) => ({ type: 'reasoning-end', id });
 
+function afterDispatchedTurn(site: Awaited<ReturnType<typeof fakeSite>>) {
+  const settled = deferred();
+  const takeQueued = ScreenUI.prototype.takeQueued;
+  vi.spyOn(ScreenUI.prototype, 'takeQueued').mockImplementation(function (this: ScreenUI) {
+    const queued = takeQueued.call(this);
+    // The dispatcher takes the queue after clearing the pending turn. The
+    // answer footer can already be visible while that turn writes history.
+    if (site.chats.length === 1) settled.resolve();
+    return queued;
+  });
+  return settled.promise;
+}
+
 function child(result: number | 'ENOENT' | 'hold') {
   const chunks: Buffer[] = [];
   const proc = Object.assign(new EventEmitter(), {
@@ -59,7 +74,8 @@ function child(result: number | 'ENOENT' | 'hold') {
   return { proc, bytes: () => Buffer.concat(chunks) };
 }
 
-async function held(site: Awaited<ReturnType<typeof fakeSite>>) {
+async function held(site: Awaited<ReturnType<typeof fakeSite>>, flags?: Parameters<typeof openFull>[1],
+  terminal?: Parameters<typeof openFull>[2]) {
   const started = deferred<ReadableStreamDefaultController<Uint8Array>>();
   site.options.hook = (url, init) => url.pathname === '/api/chat' ? new Response(new ReadableStream<Uint8Array>({
     start(controller) {
@@ -67,7 +83,7 @@ async function held(site: Awaited<ReturnType<typeof fakeSite>>) {
       started.resolve(controller);
     },
   }), { headers: { 'content-type': 'text/event-stream' } }) : undefined;
-  const chat = await openFull(site);
+  const chat = await openFull(site, flags, terminal);
   await chat.ready();
   chat.type('fixture prompt\r');
   const controller = await chat.within(started.promise, 'the held stream');
@@ -99,11 +115,31 @@ test('pending prose shows root, list and quote text without changing committed r
   }
 });
 
+test.each([
+  ['control-prefixed fence', '', '\x1b[31m~~~python ', [], []],
+  ['inline comment', '', 'ordinary <!-- private --> visible ', ['ordinary  visible'], ['ordinary  visible']],
+  ['unclosed inline comment', '', 'ordinary <!-- private ', [], ['ordinary <!-- private']],
+  ['quote in a list', '- item\n', '  > nested words ', ['  │ nested words'], ['  │ nested words']],
+  ['list in a quote in a list', '- item\n  > - inner\n', '  >   nested words ', ['  │   nested words'], ['  │   nested words']],
+] as const)('preview matches committed layout for %s', (_name, setup, pending, expectedPreview, expectedCommit) => {
+  const parser = new MarkdownParser({ width: () => 50, reasoning: false, hint: '' });
+  parser.push(setup);
+  expect(parser.push(pending)).toEqual([]);
+  expect(prosePreview(parser.pendingProse(), 50, text => text, false).map(rowText)).toEqual(expectedPreview);
+  expect(parser.push('\n').map(rowText)).toEqual(expectedCommit);
+});
+
 test('preview redacts before the cap, keeps ASCII release boundaries and honors late registrations', () => {
-  const prose = { text: 'x'.repeat(600) + ' fixtureTOKEN' + ' ' + 'x'.repeat(3988) + ' ordinary phrase ',
+  const suffix = ' ordinary phrase ';
+  const insideSecret = 'START fixtureLEAK ';
+  // At exactly 4,000 characters from the end, a premature cap would keep
+  // the space inside the secret as a release boundary and show fixtureLEAK.
+  const prose = { text: 'discard fixture' + insideSecret + 'x'.repeat(4000 - insideSecret.length - suffix.length) + suffix,
     indent: { hang: 0, quote: 0 }, prefix: '' };
-  expect(prosePreview(prose, 55, text => text.replaceAll('fixtureTOKEN', '[redacted]'), false).map(rowText).join(' '))
-    .not.toMatch(/fixture|TOKEN/);
+  const capped = prosePreview(prose, 55, text => text.replaceAll('fixtureSTART fixtureLEAK', '[redacted]'), false)
+    .map(rowText).join(' ');
+  expect(capped).not.toMatch(/fixture|START|LEAK/u);
+  expect(capped).toContain('ordinary phrase');
   const fragment = { ...prose, text: 'ordinary phrase alpha\u00a0' };
   expect(prosePreview(fragment, 50, text => text, false).map(rowText)).toEqual(['ordinary phrase']);
   expect(prosePreview(fragment, 50, text => text, true)).toEqual([]);
@@ -130,6 +166,88 @@ test('preview marks frames dirty after the answer spinner stops and removes the 
   expect(await chat.quit()).toBe(0);
 });
 
+test('preview releases after stripping a complete CSI and withholds an unfinished escape', () => {
+  const redact = (text: string) => text.replaceAll('fixtureTOKEN', '[redacted]');
+  const render = (text: string) => prosePreview({ text, indent: { hang: 0, quote: 0 }, prefix: '' },
+    60, redact, false).map(rowText);
+  expect.soft(render('ordinary fixture\x1b[1 qTOKEN')).toEqual(['ordinary']);
+  expect.soft(render('ordinary fixture\x1b[')).toEqual(['ordinary']);
+  expect.soft(render('ordinary fixture\x1b[1 ')).toEqual(['ordinary']);
+  expect(render('ordinary fixture\x1b[1 qTOKEN text ')).toEqual(['ordinary [redacted] text']);
+});
+
+function captureHttp() {
+  let http: Http;
+  const redact = Http.prototype.redact;
+  vi.spyOn(Http.prototype, 'redact').mockImplementation(function (this: Http, text) {
+    http = this;
+    return redact.call(this, text);
+  });
+  return (value: string) => http.hide(value);
+}
+
+test('a spinner repaint redacts a late secret spanning wrapped thinking rows', async () => {
+  const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const hide = captureHttp();
+  const { chat, send, end } = await held(site, { reasoning: true }, { columns: 20 });
+  send(reason('thinking', 'fixtureSTART fixtureEND\n'));
+  await chat.waitFor(screen => screen.includes('fixtureSTART') && screen.includes('fixtureEND'));
+  hide('fixtureSTART fixtureEND');
+  const from = chat.term.frames.length;
+  await chat.waitFor(() => chat.term.frames.length > from);
+  const painted = chat.term.frames.slice(from).map(frameText).join('\n');
+  expect(painted).toContain('[redacted]');
+  expect(painted).not.toMatch(/fixtureSTART|fixtureEND/u);
+  end();
+  await chat.waitFor((_screen, all) => all.includes('· thought for') && all.includes('cost unkn'));
+  await chat.within(settled, 'the reasoning turn to settle');
+  expect(await chat.quit()).toBe(0);
+});
+
+test('a resized select popup sanitizes a cached title before clipping it', async () => {
+  const site = await fakeSite();
+  const hide = captureHttp();
+  await writeFile(site.storage.listCache, JSON.stringify({ mode: 'recent', query: null, cursor: null,
+    isDone: true, savedAt: new Date().toISOString(), items: [
+      { n: 1, id: threadId, title: 'xxxxxxxxxxxxfixtureSECRET', updatedAt: 1700000000000 },
+    ] }));
+  const chat = await openFull(site);
+  await chat.ready();
+  chat.type('/select ');
+  await chat.waitFor(screen => screen.includes('› 1 · xxxxxxxxxxxxfixtureSECRET'));
+  hide('fixtureSECRET');
+  await chat.term.resize(25, 24);
+  chat.stdout.emit('resize');
+  await chat.waitFor(screen => /› 1 · x{12}\S*…/u.test(screen));
+  expect(await chat.view()).toContain('› 1 · xxxxxxxxxxxx[red…');
+  chat.type('\x03');
+  expect(await chat.quit()).toBe(0);
+});
+
+test('a resized copy popup sanitizes the whole block before clipping its first line', async () => {
+  const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const hide = captureHttp();
+  const prefix = 'u'.repeat(43);
+  site.options.events = sse({ type: 'start', messageId: site.messageId },
+    answer('one', '~~~\n' + prefix + 'fixtureFIRST\nfixtureLAST\n~~~\n'), '[DONE]');
+  const chat = await openFull(site, {}, { columns: 100 });
+  await chat.ready();
+  chat.type('copy description\r');
+  await chat.within(settled, 'the copy fixture turn to settle');
+  chat.type('/copy ');
+  const blockRow = (screen: string) => screen.split('\n').find(row => /^ +1 +u{43}/u.test(row));
+  await chat.waitFor(screen => !!blockRow(screen)?.includes('fixtureFIRST'));
+  hide('fixtureFIRST\nfixtureLAST');
+  await chat.term.resize(65, 24);
+  chat.stdout.emit('resize');
+  await chat.waitFor(screen => !!blockRow(screen)?.endsWith('…'));
+  expect(blockRow(await chat.view())).toContain(prefix + '[red…');
+  chat.type('\x03');
+  expect(await chat.quit()).toBe(0);
+});
+
 test('reasoning folds overlapping intervals once, keeps late deltas private, and ignores punctuation-only IDs', async () => {
   const site = await fakeSite();
   const chat = await openFull(site, { reasoning: true });
@@ -151,9 +269,45 @@ test('reasoning folds overlapping intervals once, keeps late deltas private, and
 test('clipboard scanner follows quote and list fences, ignores indented code and preserves tab bytes', () => {
   const source = '    starts indented\n    ``` fake\n    remains indented\n\n' +
     '> ````js\n> \tfirst\n> ```\n> ````\n\n- item\n  ~~~python\n  \tsecond\n  ~~~~\n\n```sh\nend';
-  expect(codeBlocks(source).map(block => [block.language, block.text, block.lines])).toEqual([
+  expect(codeBlocks(source, 100).map(block => [block.language, block.text, block.lines])).toEqual([
     ['js', '\tfirst\n```\n', 2], ['python', '\tsecond\n', 1], ['sh', 'end', 1],
   ]);
+});
+
+test.each([
+  ['unfinished CSI', 'before\x1b[1', 'before'],
+  ['C0 abort inside CSI', '\x1b[1\x07;31mhello', ';31mhello'],
+  ['ESC and C1 forms', 'a\x1b(B\x9b1mb\x1b]0;title\x07\x9d0;title\x9cc\x1bPpayload\x1b\\\x98payload\x9cd', 'abcd'],
+  ['unfinished strings and ESC', 'a\x9fpayload\x1b', 'a'],
+  ['newline and tab', 'a\r\n\tb\r\x07\x7fc', 'a\n\tb\nc'],
+] as const)('clipboard strips %s', (_name, source, expected) => {
+  expect(clipboardText(source, text => text)).toBe(expected);
+});
+
+test('copy numbers change with the answer width while the popup stays open', async () => {
+  const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const quote = '> '.repeat(6);
+  const source = quote + '~~~deep\n' + quote + 'deep text\n' + quote + '~~~\n\n~~~root\nroot text\n~~~\n';
+  site.options.events = sse({ type: 'start', messageId: site.messageId }, answer('one', source), '[DONE]');
+  spawn.mockImplementation(() => child('ENOENT').proc);
+  const chat = await openFull(site);
+  await chat.ready();
+  chat.type('width fixture\r');
+  await chat.within(settled, 'the width fixture turn to settle');
+  chat.type('/copy ');
+  await chat.waitFor(screen => /2 +root · root text/u.test(screen));
+  await chat.term.resize(21, 24);
+  chat.stdout.emit('resize');
+  await chat.waitFor(screen => screen.includes('╭' + '─'.repeat(18) + '╮') && screen.includes('› last answer'));
+  const popup = (await chat.view()).split('\n');
+  expect(popup).toContain('   1');
+  expect.soft(popup).not.toContain('   2');
+  chat.type('\x03/copy 1\r');
+  const payloads = () => chat.term.oscPayloads.filter(payload => payload.startsWith('c;'));
+  await chat.waitFor(() => payloads().length === 1);
+  expect(Buffer.from(payloads()[0]!.slice(2), 'base64').toString('utf8')).toBe('root text\n');
+  expect(await chat.quit()).toBe(0);
 });
 
 test.each([
@@ -203,6 +357,7 @@ test('a timed-out clipboard tool is killed before Linux falls back to xclip', as
 
 test('OSC 52, numbered picks and saved multipart text share sanitized copy bytes', async () => {
   const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
   const text = '<think>hidden</think>\n> ```txt\n> \tfixture\x1b[31mTOKEN\n> ```';
   const next = '- item\n  ~~~js\n  second block\n  ~~~';
   const assistant = site.messages[1]!;
@@ -220,7 +375,7 @@ test('OSC 52, numbered picks and saved multipart text share sanitized copy bytes
     Buffer.from(payload.slice(2), 'base64').toString('utf8'));
   await chat.ready();
   chat.type('fixture copy\r');
-  await chat.turns(1);
+  await chat.within(settled, 'the multipart fixture turn to settle');
   chat.type('/copy\r');
   await chat.waitFor(screen => screen.includes('Sent to the terminal'));
   expect(payloads()).toEqual(['\n> ```txt\n> \t[redacted]\n> ```\n' + next]);
@@ -231,6 +386,15 @@ test('OSC 52, numbered picks and saved multipart text share sanitized copy bytes
   chat.type('\r');
   await chat.waitFor(() => payloads().length === 2);
   expect(payloads()[1]).toBe('\t[redacted]\n');
+  chat.type('/copy ');
+  await chat.waitFor(screen => screen.includes('› last answer'));
+  chat.type('\x1b[B\x1b[B');
+  await chat.waitFor(screen => screen.includes('› 2'));
+  chat.type('\r');
+  await chat.waitFor(() => payloads().length === 3);
+  chat.type('/copy 2\r');
+  await chat.waitFor(() => payloads().length === 4);
+  expect(payloads().slice(2)).toEqual(['second block\n', 'second block\n']);
   expect(chat.term.frames.map(frameText).join('\n')).not.toContain('fixtureTOKEN');
   expect(await chat.quit()).toBe(0);
 
@@ -410,6 +574,15 @@ test('pull after --select has a cached last write and preserves a completed loca
 
 test('help scrolls physical rows, closes in minimal mode and falls back once when a queue is draining', async () => {
   const site = await fakeSite();
+  const settled = afterDispatchedTurn(site);
+  const historyStarted = deferred();
+  const finishHistory = deferred();
+  const appendHistory = history.appendHistory;
+  vi.spyOn(history, 'appendHistory').mockImplementation(async (...args) => {
+    historyStarted.resolve();
+    await finishHistory.promise;
+    return appendHistory(...args);
+  });
   const chat = await openFull(site, {}, { columns: 45, rows: 12 });
   await chat.ready();
   chat.type('/help\r');
@@ -426,9 +599,15 @@ test('help scrolls physical rows, closes in minimal mode and falls back once whe
   await chat.ready();
   chat.type('/help\r');
   chat.type('queued after help\r');
-  await chat.turns(1);
-  expect(site.chats[0]?.message.parts.at(-1)?.text).toBe('queued after help');
-  expect((await chat.term.all()).filter(line => line.includes('Start a message with a literal slash.'))).toHaveLength(1);
+  try {
+    await chat.within(historyStarted.promise, 'the queued turn to enter history accounting');
+    await chat.turns(1);
+    expect(site.chats[0]?.message.parts.at(-1)?.text).toBe('queued after help');
+    expect((await chat.term.all()).filter(line => line.includes('Start a message with a literal slash.'))).toHaveLength(1);
+  } finally {
+    finishHistory.resolve();
+  }
+  await chat.within(settled, 'the queued turn to settle');
   chat.type('/help\r');
   await chat.waitFor(screen => screen.includes('any key to close'));
   chat.type('\x03');

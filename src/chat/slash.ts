@@ -329,7 +329,7 @@ export async function dispatchSlash(
       let text = answer;
       let success = 'Copied the last answer';
       if (arg !== undefined) {
-        const blocks = answerBlocks(state.lastAnswer, render.redact);
+        const blocks = answerBlocks(state.lastAnswer, render.redact, render.width());
         if (args.length !== 1 || !/^\d+$/u.test(arg) || Number(arg) < 1) usage('/copy [1–' + blocks.length + ']');
         const block = blocks[Number(arg) - 1];
         if (!block) { setting('No code block ' + arg + ' in the last answer.'); return; }

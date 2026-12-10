@@ -534,6 +534,49 @@ test('live frame overlay restores late-redacted rows on ordinary close, scroll, 
   expect((await term.viewport()).join('\n')).toContain('fixture popup');
 });
 
+test.each([false, true])('overlay restores a wrapped logical row once after late redaction (emergency=%s)', async emergency => {
+  let overlay: Row[] | undefined = plainRows(numbered('popup', 3));
+  let redact = false;
+  const secret = 'x'.repeat(40);
+  const { term, screen } = setup(20, 10, 1, {
+    live: g => ({ ...box(1)(g), overlay }),
+    redact: text => redact ? text.replaceAll(secret, '[redacted]') : text,
+  });
+  screen.start();
+  screen.append(plainRows([...numbered('row', 3), 'before-' + secret + '--after']));
+  screen.flushNow();
+  expect((await term.viewport()).slice(3, 6)).toEqual(numbered('popup', 3));
+  redact = true;
+  if (emergency) screen.restoreSync();
+  else {
+    overlay = undefined;
+    screen.flushNow();
+  }
+  expect((await term.viewport()).slice(0, 6)).toEqual([...numbered('row', 3), 'before-[redacted]--', 'after', '']);
+});
+
+test('emergency restore clears a submitted overlay already on screen before its write callback', async () => {
+  let overlay: Row[] | undefined;
+  const { term, screen } = setup(80, 10, 1, { live: g => ({ ...box(1)(g), overlay }) });
+  const conversation = numbered('row', 6);
+  screen.start();
+  screen.append(plainRows(conversation));
+  screen.flushNow();
+  expect((await term.viewport()).slice(0, 6)).toEqual(conversation);
+  const write = term.output.write;
+  let release: (() => void) | undefined;
+  vi.spyOn(term.output, 'write').mockImplementationOnce((data, callback) => write(data, () => {
+    release = callback;
+  }));
+  overlay = plainRows(numbered('popup', 3));
+  screen.flushNow();
+  expect((await term.viewport()).slice(3, 6)).toEqual(numbered('popup', 3));
+  expect(release).toBeTypeOf('function');
+  screen.restoreSync();
+  expect(await term.viewport()).toEqual([...conversation, '', '', '', '']);
+  release?.();
+});
+
 test('a host height shrink can move covered rows before the settled reset, which adds none', async () => {
   const overlay = plainRows(numbered('fixture popup', 10));
   const { term, screen, timers } = setup(80, 18, 1, { live: g => ({ ...box(1)(g), overlay: overlay.slice(-g.rows + 4) }) });

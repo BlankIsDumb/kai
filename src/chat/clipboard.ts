@@ -1,9 +1,47 @@
 import { spawn } from 'node:child_process';
 
-const escapes = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|$)|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|$)|\x1b[ -/]*[0-~]/gu;
+function stripClipboardControls(text: string) {
+  let state: 'text' | 'escape' | 'intermediate' | 'csi' | 'osc' | 'string' = 'text';
+  let stringEscape = false;
+  let out = '';
+  for (const char of text) {
+    const byte = char.charCodeAt(0);
+    if (state === 'osc' || state === 'string') {
+      // OSC also accepts BEL. The other control strings end only at ST.
+      if (char === '\x9c' || stringEscape && char === '\\' || state === 'osc' && char === '\x07') state = 'text';
+      stringEscape = char === '\x1b';
+      continue;
+    }
+    if (state === 'csi') {
+      if (byte >= 0x20 && byte <= 0x3f) continue;
+      state = 'text';
+      if (char !== '\x1b' && byte <= 0x7f) continue;
+      // A C0 aborts the CSI. ESC and C1 introducers can start a new
+      // sequence here, so let the text-state dispatch handle those bytes.
+    }
+    if (state === 'escape' || state === 'intermediate') {
+      if (state === 'escape' && (char === '[' || char === ']' || /^[PX^_]$/u.test(char))) {
+        state = char === '[' ? 'csi' : char === ']' ? 'osc' : 'string';
+        continue;
+      }
+      if (byte >= 0x20 && byte <= 0x2f) {
+        state = 'intermediate';
+        continue;
+      }
+      state = 'text';
+      if (char !== '\x1b' && byte <= 0x7f) continue;
+    }
+    if (char === '\x1b') state = 'escape';
+    else if (char === '\x9b') state = 'csi';
+    else if (char === '\x9d') state = 'osc';
+    else if (/^[\x90\x98\x9e\x9f]$/u.test(char)) state = 'string';
+    else if (char === '\n' || char === '\t' || byte >= 0x20 && (byte < 0x7f || byte > 0x9f)) out += char;
+  }
+  return out;
+}
 
 export function clipboardText(text: string, redact: (text: string) => string) {
-  return redact(redact(text).replace(/\r\n?/gu, '\n').replace(escapes, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/gu, ''));
+  return redact(stripClipboardControls(redact(text).replace(/\r\n?/gu, '\n')));
 }
 
 const setClipboard = '[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())';

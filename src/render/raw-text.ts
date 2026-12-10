@@ -5,16 +5,14 @@ export function lastRelease(text: string, linesOnly: boolean) {
 
 export class RawTextBuffer {
   private pending: string[] = [];
-  private lineBoundaries?: boolean;
 
   constructor(private readonly needsLines = () => false) {}
 
   push(delta: string) {
     if (!delta) return '';
-    this.lineBoundaries ??= this.needsLines();
     // A raw secret containing a newline can still span releases. Keep CR and other
     // stripped controls inside the pending text so they can't hide a joined secret.
-    const end = lastRelease(delta, this.lineBoundaries);
+    const end = lastRelease(delta, this.needsLines());
     if (end === -1) {
       this.pending.push(delta);
       return '';

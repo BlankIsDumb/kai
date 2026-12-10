@@ -18,7 +18,7 @@ import { runGit } from '../src/util/review.js';
 import {
   accountingDelay, cleanup, deferred, fakeSite, fns, openFull, serverFn, sse, stream, threadId, token, unfinishedAnswer,
 } from './chat-site.js';
-import { emulator, frameText, manualTimers } from './tui-harness.js';
+import { emulator, frameText, manualTimers, numbered, plainRows } from './tui-harness.js';
 
 const gate = vi.hoisted(() => ({ name: '', started: () => {}, release: Promise.resolve() }));
 
@@ -58,7 +58,8 @@ afterEach(async () => {
 const textOf = (site: Awaited<ReturnType<typeof fakeSite>>) => site.chats.map(chat => chat.message.parts.at(-1)?.text);
 const lines = async (chat: Awaited<ReturnType<typeof openFull>>) => (await chat.term.all()).map(line => line.trimEnd());
 
-function withScreen(columns: number, rows: number, holdWrite?: (bytes: string, write: () => void) => void) {
+function withScreen(columns: number, rows: number, holdWrite?: (bytes: string, write: () => void) => void,
+  redact = (text: string) => text) {
   const term = emulator(columns, rows);
   const timers = manualTimers();
   const stdin = new PassThrough();
@@ -73,7 +74,7 @@ function withScreen(columns: number, rows: number, holdWrite?: (bytes: string, w
     columns: { get: () => term.size.columns }, rows: { get: () => term.size.rows },
   });
   const io = { stdin, stdout, stderr: new PassThrough() } as unknown as ChatIO;
-  const ui = new ScreenUI(io, { timers, redact: text => text, theme: 'default', longWords: 'keep', widthSetting: 'auto' });
+  const ui = new ScreenUI(io, { timers, redact, theme: 'default', longWords: 'keep', widthSetting: 'auto' });
   ui.start();
   ui.ready();
   const resize = async (width: number) => {
@@ -213,17 +214,127 @@ test('held popup frame does not own Enter or Tab until its selected entry is del
   } finally { ui.close(); }
 });
 
+test('PageDown survives delivery of an older panel frame', async () => {
+  let hold = false;
+  let release: (() => void) | undefined;
+  const { ui, stdin, term, timers } = withScreen(80, 10, (bytes, write) => {
+    if (hold && frameText(bytes).includes('panel 01')) {
+      release = write;
+      hold = false;
+    } else write();
+  });
+  try {
+    await term.settle();
+    ui.showPanel(plainRows(numbered('panel', 15)), false);
+    timers.advance(32);
+    expect((await term.viewport()).filter(row => row.startsWith('panel '))).toEqual(numbered('panel', 5));
+    hold = true;
+    ui.out('conversation update under panel');
+    timers.advance(32);
+    expect(release).toBeTypeOf('function');
+    stdin.write('\x1b[6~');
+    release!();
+    await term.settle();
+    timers.advance(32);
+    expect((await term.viewport()).filter(row => row.startsWith('panel '))).toEqual(numbered('panel', 5, 6));
+  } finally { ui.close(); }
+});
+
+test('a delivered popup row with a redacted selection label leaves Enter to the editor', async () => {
+  const { ui, stdin, term, timers } = withScreen(80, 8, undefined,
+    text => text.replaceAll(' › /cost', '[redacted]'));
+  const submit = vi.fn();
+  ui.onSubmit = submit;
+  ui.attach({ title: '', model: 'fixture-model', effort: 'medium', usdMicros: 0, estimates: {}, pots: { weeklyUsd: 5 } } as ChatState,
+    'fixture-list-cache.json');
+  try {
+    await term.settle();
+    stdin.write('/cos');
+    timers.advance(32);
+    expect((await term.viewport()).join('\n')).toContain('[redacted]');
+    stdin.write('\r');
+    expect(submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: '/cos' }));
+  } finally { ui.close(); }
+});
+
+test('same-chunk partial effort and Enter submit as typed before high is delivered', async () => {
+  const site = await fakeSite();
+  const chat = await openFull(site);
+  await chat.ready();
+  chat.type('/effort hi\r');
+  await chat.waitFor((_screen, all) => all.includes('Usage: /effort'));
+  chat.type('/effort hi');
+  await chat.waitFor(screen => screen.includes('› high'));
+  chat.type('\r');
+  await chat.waitFor(screen => screen.includes('Effort: high'));
+  expect(await chat.quit()).toBe(0);
+});
+
+test('Esc dismisses a popup across cursor movement and several streaming spinner frames', async () => {
+  const { ui, stdin, term, timers } = withScreen(80, 24);
+  ui.attach({ title: '', model: 'fixture-model', effort: 'medium', usdMicros: 0, estimates: {}, pots: { weeklyUsd: 5 } } as ChatState,
+    'fixture-list-cache.json');
+  try {
+    ui.setPhase('streaming');
+    ui.beginAnswer('fixture-model', false);
+    stdin.write('/co');
+    timers.advance(32);
+    expect((await term.viewport()).join('\n')).toContain('› /copy');
+    stdin.write('\x1b');
+    timers.advance(80);
+    expect((await term.viewport()).join('\n')).not.toContain('› /copy');
+    const from = term.frames.length;
+    stdin.write('\x1b[D\x1b[C');
+    for (let i = 0; i < 3; i++) {
+      timers.advance(110);
+      await term.settle();
+    }
+    const frames = term.frames.slice(from).map(frameText);
+    expect(new Set(frames.map(frame => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?= thinking)/u.exec(frame)?.[0]).filter(Boolean)).size)
+      .toBeGreaterThanOrEqual(3);
+    expect(frames.join('\n')).not.toMatch(/› \/copy|↑↓ tab move/u);
+  } finally { ui.close(); }
+});
+
+test('Enter refuses a newly registered secret in an already delivered entry before repaint', async () => {
+  let secret = '';
+  const { ui, stdin, term, timers } = withScreen(80, 24, undefined,
+    text => secret ? text.replaceAll(secret, '[redacted]') : text);
+  const submit = vi.fn();
+  ui.onSubmit = submit;
+  ui.attach({ title: '', model: 'fixture-model', effort: 'medium', usdMicros: 0,
+    estimates: { 'fixture-candidate': { weeklyPercent: 1, weeklyPercentPer100kTokens: 1 } },
+    pots: { weeklyUsd: 5 } } as ChatState, 'fixture-list-cache.json');
+  try {
+    stdin.write('/model fi');
+    timers.advance(32);
+    expect((await term.viewport()).join('\n')).toContain('› fixture-candidate');
+    secret = 'fixture-candidate';
+    const before = term.frames.length;
+    stdin.write('\r');
+    expect(term.frames).toHaveLength(before);
+    expect(submit).not.toHaveBeenCalled();
+    expect(ui.editor.text).toBe('/model fi');
+    timers.advance(32);
+    expect((await term.viewport()).join('\n')).toContain("Can't insert that here");
+  } finally { ui.close(); }
+});
+
 test('popup picks only delivered selections in an 80 by 8 viewport', async () => {
   const site = await fakeSite();
-  const chat = await openFull(site, {}, { rows: 8 });
+  const models = numbered('fixture-model', 10).map(name => name.replace(' ', '-'));
+  site.options.hook = url => url.pathname === '/_serverFn/' + fns.estimates
+    ? serverFn({ estimates: Object.fromEntries(models.map(id => [id, { weeklyPercent: 1, weeklyPercentPer100kTokens: 1 }])) })
+    : undefined;
+  const chat = await openFull(site, { model: models[0] }, { rows: 8 });
   await chat.ready();
-  chat.type('/model ');
-  await chat.waitFor(screen => screen.includes('› gpt-6-1-sol'));
-  chat.type('\x1b[B');
-  await chat.waitFor(screen => /› (?!gpt-6-1-sol)\S+/u.test(screen));
-  const selected = /› (\S+)/u.exec(await chat.view())?.[1];
+  chat.type('/model fixture-model-');
+  await chat.waitFor(screen => screen.includes('› fixture-model-01'));
+  expect(await chat.view()).not.toContain('fixture-model-06');
+  chat.type('\x1b[B'.repeat(5));
+  await chat.waitFor(screen => screen.includes('› fixture-model-06'));
   chat.type('\r');
-  await chat.waitFor(screen => screen.includes('Model: ' + selected));
+  await chat.waitFor(screen => screen.includes('Model: fixture-model-06'));
   expect(site.chats).toHaveLength(0);
   expect(await chat.quit()).toBe(0);
 });
